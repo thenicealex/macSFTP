@@ -1,3 +1,5 @@
+import Image from "next/image";
+
 const localFiles = [
   ["Applications", "Folder", "—", "Today, 09:41"],
   ["Documents", "Folder", "—", "Yesterday"],
@@ -81,7 +83,7 @@ function AppPreview() {
           <span className="window-tab"><b /> staging <small>×</small></span>
           <span className="new-tab" aria-hidden="true">＋</span>
         </div>
-        <span className="command-hint">⌘ K</span>
+        <span className="command-hint">⇧⌘ P</span>
       </div>
       <div className="pane-grid">
         <FilePane label="LOCAL" path="~/Projects/macSFTP/site" files={localFiles} />
@@ -112,7 +114,7 @@ export default function Home() {
     <main>
       <nav className="site-nav" aria-label="Primary navigation">
         <a className="brand" href="#top" aria-label="macSFTP home">
-          <img src="/app-icon.png" alt="" width="34" height="34" />
+          <Image src="/app-icon.png" alt="" width={34} height={34} priority />
           <span>macSFTP</span>
         </a>
         <div className="nav-links">
@@ -129,7 +131,7 @@ export default function Home() {
         <p className="hero-copy">A focused SFTP client for macOS. Browse locally and remotely, move files with confidence, and keep every connection decision explicit.</p>
         <div className="hero-actions">
           <a className="primary-button" href="#workspace">Explore the workspace <span>↘</span></a>
-          <span className="release-note">Open source · MIT<br /><small>Unsigned app bundle</small></span>
+          <span className="release-note">Open source · MIT<br /><small>Build from source</small></span>
         </div>
       </header>
 
@@ -178,7 +180,7 @@ export default function Home() {
       </section>
 
       <footer>
-        <a className="brand footer-brand" href="#top"><img src="/app-icon.png" alt="" width="32" height="32" /><span>macSFTP</span></a>
+        <a className="brand footer-brand" href="#top"><Image src="/app-icon.png" alt="" width={32} height={32} /><span>macSFTP</span></a>
         <p>A native macOS SFTP client.</p>
         <a href="#top">Back to top ↑</a>
       </footer>
