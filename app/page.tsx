@@ -116,7 +116,7 @@ export default function Home() {
       <Motion />
       <nav className="site-nav" aria-label="Primary navigation">
         <a className="brand" href="#top" aria-label="macSFTP home">
-          <Image src="/app-icon.png" alt="" width={34} height={34} priority />
+          <Image src="/app-icon.png" alt="" width={34} height={34} priority unoptimized />
           <span>macSFTP</span>
         </a>
         <div className="nav-links">
@@ -133,7 +133,7 @@ export default function Home() {
           <span className="orbit-node local-node">⌘<small>LOCAL</small></span>
           <span className="orbit-node remote-node">▤<small>REMOTE</small></span>
           <span className="packet packet-one">.txt</span><span className="packet packet-two">.zip</span><span className="packet packet-three">.rs</span>
-          <div className="orbit-center"><Image src="/app-icon.png" alt="" width={68} height={68} priority /></div>
+          <div className="orbit-center"><Image src="/app-icon.png" alt="" width={68} height={68} priority unoptimized /></div>
         </div>
         <div className="hero-kicker"><span>Native macOS</span><i /> Built in Rust</div>
         <h1><span>Your files.</span><br /><em>Across the wire.</em></h1>
@@ -190,7 +190,7 @@ export default function Home() {
       </section>
 
       <footer>
-        <a className="brand footer-brand" href="#top"><Image src="/app-icon.png" alt="" width={32} height={32} /><span>macSFTP</span></a>
+        <a className="brand footer-brand" href="#top"><Image src="/app-icon.png" alt="" width={32} height={32} unoptimized /><span>macSFTP</span></a>
         <p>A native macOS SFTP client.</p>
         <a href="#top">Back to top ↑</a>
       </footer>
