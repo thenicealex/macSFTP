@@ -1,4 +1,5 @@
 import Image from "next/image";
+import Motion from "./motion";
 
 const localFiles = [
   ["Applications", "Folder", "—", "Today, 09:41"],
@@ -112,6 +113,7 @@ function AppPreview() {
 export default function Home() {
   return (
     <main>
+      <Motion />
       <nav className="site-nav" aria-label="Primary navigation">
         <a className="brand" href="#top" aria-label="macSFTP home">
           <Image src="/app-icon.png" alt="" width={34} height={34} priority />
@@ -122,33 +124,41 @@ export default function Home() {
           <a href="#principles">Principles</a>
           <a href="#build">Build</a>
         </div>
-        <a className="nav-cta" href="#workspace">See the workspace <span>↓</span></a>
+        <a className="nav-cta" href="https://github.com/thenicealex/macSFTP/releases/latest">Get macSFTP <span>↗</span></a>
       </nav>
 
       <header className="hero" id="top">
+        <div className="transfer-orbit" aria-hidden="true">
+          <div className="orbit orbit-one" /><div className="orbit orbit-two" /><div className="orbit orbit-three" />
+          <span className="orbit-node local-node">⌘<small>LOCAL</small></span>
+          <span className="orbit-node remote-node">▤<small>REMOTE</small></span>
+          <span className="packet packet-one">.txt</span><span className="packet packet-two">.zip</span><span className="packet packet-three">.rs</span>
+          <div className="orbit-center"><Image src="/app-icon.png" alt="" width={68} height={68} priority /></div>
+        </div>
         <div className="hero-kicker"><span>Native macOS</span><i /> Built in Rust</div>
-        <h1>Your files.<br /><em>Across the wire.</em></h1>
+        <h1><span>Your files.</span><br /><em>Across the wire.</em></h1>
         <p className="hero-copy">A focused SFTP client for macOS. Browse locally and remotely, move files with confidence, and keep every connection decision explicit.</p>
         <div className="hero-actions">
           <a className="primary-button" href="#workspace">Explore the workspace <span>↘</span></a>
           <span className="release-note">Open source · MIT<br /><small>Build from source</small></span>
         </div>
+        <div className="hero-bottom"><span>SFTP / SSH / KEYCHAIN</span><a href="#workspace">SCROLL TO EXPLORE <span>↓</span></a><span>OPEN SOURCE · MIT</span></div>
       </header>
 
       <section className="workspace-stage" id="workspace">
         <div className="stage-label"><span>THE WORKSPACE</span><span>Local ↔ Remote</span></div>
-        <AppPreview />
+        <div className="workspace-reveal" data-reveal><AppPreview /></div>
       </section>
 
       <section className="capabilities" id="capabilities">
-        <div className="section-intro">
+        <div className="section-intro" data-reveal>
           <span className="eyebrow">BUILT FOR THE WORK</span>
           <h2>Fast paths.<br />Clear states.</h2>
           <p>macSFTP keeps the whole job in one window: connection tabs up top, file panes at the center, transfers below.</p>
         </div>
         <div className="capability-list">
           {capabilities.map((capability) => (
-            <article key={capability.number}>
+            <article key={capability.number} data-reveal>
               <span>{capability.number}</span>
               <div><h3>{capability.title}</h3><p>{capability.body}</p></div>
               <i aria-hidden="true">↗</i>
@@ -158,19 +168,19 @@ export default function Home() {
       </section>
 
       <section className="principles" id="principles">
-        <div className="principles-copy">
+        <div className="principles-copy" data-reveal>
           <span className="eyebrow">DESIGNED TO STAY OUT OF THE WAY</span>
           <h2>Native where it matters.<br /><em>Explicit where it counts.</em></h2>
         </div>
         <div className="principle-grid">
-          <div><span>⌘</span><h3>Keyboard ready</h3><p>Stable actions, practical shortcuts, and a command palette keep repeat work quick.</p></div>
-          <div><span>◇</span><h3>Multiple contexts</h3><p>Keep separate servers in tabs or open another window while transfers remain visible.</p></div>
-          <div><span>✓</span><h3>Security by default</h3><p>OpenSSH-compatible host verification and Keychain-backed credentials protect the connection path.</p></div>
-          <div><span>↕</span><h3>Transfer control</h3><p>Progress, conflicts, cancellation, and retries are first-class states—not background surprises.</p></div>
+          <div data-reveal><span>⌘</span><h3>Keyboard ready</h3><p>Stable actions, practical shortcuts, and a command palette keep repeat work quick.</p></div>
+          <div data-reveal><span>◇</span><h3>Multiple contexts</h3><p>Keep separate servers in tabs or open another window while transfers remain visible.</p></div>
+          <div data-reveal><span>✓</span><h3>Security by default</h3><p>OpenSSH-compatible host verification and Keychain-backed credentials protect the connection path.</p></div>
+          <div data-reveal><span>↕</span><h3>Transfer control</h3><p>Progress, conflicts, cancellation, and retries are first-class states—not background surprises.</p></div>
         </div>
       </section>
 
-      <section className="build-section" id="build">
+      <section className="build-section" id="build" data-reveal>
         <div>
           <span className="eyebrow">OPEN SOURCE · MACOS</span>
           <h2>Built close to the metal.</h2>
@@ -184,6 +194,7 @@ export default function Home() {
         <p>A native macOS SFTP client.</p>
         <a href="#top">Back to top ↑</a>
       </footer>
+      <div className="footer-wordmark" aria-hidden="true">macSFTP<span>↗</span></div>
     </main>
   );
 }
