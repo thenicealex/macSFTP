@@ -1545,8 +1545,6 @@ impl crate::workspace::Workspace {
                                 .gap_2()
                                 .p_3()
                                 .rounded(theme.sizes.button_radius)
-                                .border_1()
-                                .border_color(theme.colors.border)
                                 .bg(theme.colors.surface)
                                 .child(info_row(
                                     "Server Address",
@@ -1691,8 +1689,6 @@ impl crate::workspace::Workspace {
                                 .gap_2()
                                 .p_3()
                                 .rounded(theme.sizes.button_radius)
-                                .border_1()
-                                .border_color(theme.colors.border)
                                 .bg(theme.colors.surface)
                                 .child(detail_row("Incoming File", source.into()))
                                 .child(detail_row("Destination", destination.into()))

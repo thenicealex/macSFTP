@@ -155,8 +155,14 @@ impl Workspace {
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .px_2()
-                .py_1()
+                .px_2p5()
+                .py_1p5()
+                .border_l_2()
+                .border_color(if is_selected {
+                    theme.colors.accent
+                } else {
+                    gpui_kit::transparent_black()
+                })
                 .rounded(theme.sizes.button_radius)
                 .bg(background)
                 .when(!is_selected, |row| {
@@ -189,7 +195,9 @@ impl Workspace {
                             .px_1p5()
                             .py_0p5()
                             .rounded(px(4.0))
-                            .bg(theme.colors.element_active)
+                            .border_1()
+                            .border_color(theme.colors.border)
+                            .bg(theme.colors.surface)
                             .text_role(&theme, theme.typography.shortcut)
                             .text_color(theme.colors.text_muted)
                             .child(binding),
@@ -251,7 +259,9 @@ impl Workspace {
                                 .gap_2()
                                 .px_3()
                                 .pt_3()
-                                .pb_2()
+                                .pb_2p5()
+                                .border_b_1()
+                                .border_color(theme.colors.border)
                                 .child(
                                     div()
                                         .flex()

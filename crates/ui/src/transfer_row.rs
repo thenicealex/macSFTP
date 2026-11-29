@@ -126,6 +126,12 @@ impl RenderOnce for TransferRow {
             ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "detail".into());
         let title_id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "title".into());
 
+        let direction_color = if self.progress.is_some() {
+            theme.colors.accent
+        } else {
+            theme.colors.text_muted
+        };
+
         div()
             .id(self.id)
             .flex()
@@ -134,7 +140,7 @@ impl RenderOnce for TransferRow {
             .justify_center()
             .w_full()
             .h(theme.sizes.transfer_row_height)
-            .px_2()
+            .px_3()
             .gap_1()
             .rounded(theme.sizes.button_radius)
             .hover(|style| style.bg(theme.colors.element_hover))
@@ -143,14 +149,14 @@ impl RenderOnce for TransferRow {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(direction_icon, theme.colors.text_muted))
+                    .child(icon(direction_icon, direction_color))
                     .child(
                         div()
                             .id(title_id)
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_role(theme, theme.typography.secondary)
+                            .text_role(theme, theme.typography.body_medium)
                             .text_color(theme.colors.text)
                             .tooltip(text_tooltip(self.title.clone()))
                             .child(self.title),

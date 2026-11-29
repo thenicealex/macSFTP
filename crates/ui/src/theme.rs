@@ -288,35 +288,36 @@ impl Theme {
         cx.refresh_windows();
     }
 
-    /// macOS Dark is the default palette for dark appearance (macOS Sonoma / Sequoia HIG).
+    /// Precision Developer Dark palette: deep carbon canvas, stepped zinc surfaces,
+    /// crisp hairline borders, and calibrated cobalt accent.
     pub fn macos_dark() -> Self {
         Self {
             appearance: Appearance::Dark,
             colors: ThemeColors {
-                background: rgb(0x1e1e1e).into(),
-                surface: rgb(0x262628).into(),
-                elevated_surface: rgb(0x2c2c2e).into(),
-                border: rgb(0x38383a).into(),
-                border_focused: rgb(0x0a84ff).into(),
-                text: rgb(0xf5f5f7).into(),
-                text_muted: rgb(0x8e8e93).into(),
-                text_disabled: rgb(0x636366).into(),
+                background: rgb(0x111214).into(),
+                surface: rgb(0x17191c).into(),
+                elevated_surface: rgb(0x1f2226).into(),
+                border: rgb(0x282b30).into(),
+                border_focused: rgb(0x4f8ff7).into(),
+                text: rgb(0xedeef0).into(),
+                text_muted: rgb(0x8b919a).into(),
+                text_disabled: rgb(0x4d5259).into(),
                 text_on_accent: rgb(0xffffff).into(),
-                input_placeholder: rgb(0x8e8e93).into(),
-                input_caret: rgb(0x0a84ff).into(),
-                input_selection: hsla(214.0 / 360.0, 1.0, 0.60, 0.35),
-                element_hover: hsla(0.0, 0.0, 1.0, 0.06),
-                element_active: hsla(0.0, 0.0, 1.0, 0.10),
-                element_selected: hsla(211.0 / 360.0, 1.0, 0.52, 0.20),
+                input_placeholder: rgb(0x8b919a).into(),
+                input_caret: rgb(0x4f8ff7).into(),
+                input_selection: hsla(217.0 / 360.0, 0.91, 0.60, 0.30),
+                element_hover: hsla(220.0 / 360.0, 0.14, 0.90, 0.055),
+                element_active: hsla(220.0 / 360.0, 0.14, 0.90, 0.095),
+                element_selected: hsla(217.0 / 360.0, 0.91, 0.60, 0.15),
                 switch_knob: rgb(0xffffff).into(),
-                accent: rgb(0x0a84ff).into(),
-                error: rgb(0xff453a).into(),
-                warning: rgb(0xff9f0a).into(),
-                success: rgb(0x30d158).into(),
-                info: rgb(0x64d2ff).into(),
-                scrollbar_thumb: hsla(0.0, 0.0, 1.0, 0.25),
-                scrollbar_thumb_hover: hsla(0.0, 0.0, 1.0, 0.40),
-                scrollbar_thumb_active: hsla(0.0, 0.0, 1.0, 0.55),
+                accent: rgb(0x3b82f6).into(),
+                error: rgb(0xef4444).into(),
+                warning: rgb(0xf59e0b).into(),
+                success: rgb(0x22c55e).into(),
+                info: rgb(0x38bdf8).into(),
+                scrollbar_thumb: hsla(220.0 / 360.0, 0.10, 0.90, 0.22),
+                scrollbar_thumb_hover: hsla(220.0 / 360.0, 0.10, 0.90, 0.38),
+                scrollbar_thumb_active: hsla(220.0 / 360.0, 0.10, 0.90, 0.52),
                 scrollbar_track: hsla(0.0, 0.0, 0.0, 0.0),
             },
             fonts: default_fonts(),
@@ -330,35 +331,36 @@ impl Theme {
         Self::macos_dark()
     }
 
-    /// macOS Light is the default palette for light appearance (macOS Sonoma / Sequoia HIG).
+    /// Precision Developer Light palette: architectural paper canvas, cool stone
+    /// chrome, crisp hairline borders, and cobalt accent.
     pub fn macos_light() -> Self {
         Self {
             appearance: Appearance::Light,
             colors: ThemeColors {
-                background: rgb(0xffffff).into(),
-                surface: rgb(0xf5f5f7).into(),
+                background: rgb(0xfcfcfd).into(),
+                surface: rgb(0xf3f4f6).into(),
                 elevated_surface: rgb(0xffffff).into(),
-                border: rgb(0xd1d1d6).into(),
-                border_focused: rgb(0x007aff).into(),
-                text: rgb(0x1d1d1f).into(),
-                text_muted: rgb(0x86868b).into(),
-                text_disabled: rgb(0xc7c7cc).into(),
+                border: rgb(0xe2e4e8).into(),
+                border_focused: rgb(0x2563eb).into(),
+                text: rgb(0x111318).into(),
+                text_muted: rgb(0x646973).into(),
+                text_disabled: rgb(0xa1a7b3).into(),
                 text_on_accent: rgb(0xffffff).into(),
-                input_placeholder: rgb(0x86868b).into(),
-                input_caret: rgb(0x007aff).into(),
-                input_selection: hsla(211.0 / 360.0, 1.0, 0.50, 0.25),
-                element_hover: hsla(0.0, 0.0, 0.0, 0.05),
-                element_active: hsla(0.0, 0.0, 0.0, 0.09),
-                element_selected: hsla(211.0 / 360.0, 1.0, 0.50, 0.14),
+                input_placeholder: rgb(0x646973).into(),
+                input_caret: rgb(0x2563eb).into(),
+                input_selection: hsla(221.0 / 360.0, 0.83, 0.53, 0.22),
+                element_hover: hsla(220.0 / 360.0, 0.20, 0.10, 0.045),
+                element_active: hsla(220.0 / 360.0, 0.20, 0.10, 0.08),
+                element_selected: hsla(221.0 / 360.0, 0.83, 0.53, 0.11),
                 switch_knob: rgb(0xffffff).into(),
-                accent: rgb(0x007aff).into(),
-                error: rgb(0xff3b30).into(),
-                warning: rgb(0xff9500).into(),
-                success: rgb(0x34c759).into(),
-                info: rgb(0x0071a4).into(),
-                scrollbar_thumb: hsla(0.0, 0.0, 0.0, 0.28),
-                scrollbar_thumb_hover: hsla(0.0, 0.0, 0.0, 0.42),
-                scrollbar_thumb_active: hsla(0.0, 0.0, 0.0, 0.56),
+                accent: rgb(0x2563eb).into(),
+                error: rgb(0xdc2626).into(),
+                warning: rgb(0xd97706).into(),
+                success: rgb(0x16a34a).into(),
+                info: rgb(0x0284c7).into(),
+                scrollbar_thumb: hsla(220.0 / 360.0, 0.15, 0.15, 0.24),
+                scrollbar_thumb_hover: hsla(220.0 / 360.0, 0.15, 0.15, 0.40),
+                scrollbar_thumb_active: hsla(220.0 / 360.0, 0.15, 0.15, 0.54),
                 scrollbar_track: hsla(0.0, 0.0, 0.0, 0.0),
             },
             fonts: default_fonts(),
@@ -471,17 +473,17 @@ fn default_typography() -> ThemeTypography {
 
 fn default_sizes() -> ThemeSizes {
     ThemeSizes {
-        tab_bar_height: px(34.0),
-        path_bar_height: px(32.0),
-        table_header_height: px(26.0),
-        file_row_height: px(26.0),
-        transfer_row_height: px(44.0),
+        tab_bar_height: px(36.0),
+        path_bar_height: px(34.0),
+        table_header_height: px(28.0),
+        file_row_height: px(28.0),
+        transfer_row_height: px(46.0),
         status_bar_height: px(26.0),
         scrollbar_width: px(10.0),
         button_height: px(26.0),
         button_min_width: px(UI_FONT_SIZE * 1.5),
         button_padding_x: px(UI_FONT_SIZE * 0.75),
-        button_radius: px(5.0),
+        button_radius: px(6.0),
         button_focus_ring: px(3.0),
         modal_radius: px(10.0),
         // Component expands the 22px icon control to fit its padded 16px child.
@@ -491,7 +493,7 @@ fn default_sizes() -> ThemeSizes {
         input_height: px(UI_FONT_SIZE * 1.5),
         input_padding_x: px(8.0),
         input_padding_y: px(2.0),
-        input_radius: px(5.0),
+        input_radius: px(6.0),
         input_focus_ring: px(3.0),
     }
 }
@@ -699,10 +701,10 @@ mod tests {
     fn dark_appearance_defaults_to_macos_dark_tokens() {
         let theme = Theme::dark();
 
-        assert_eq!(theme.colors.background, rgb(0x1e1e1e).into());
-        assert_eq!(theme.colors.text, rgb(0xf5f5f7).into());
-        assert_eq!(theme.colors.accent, rgb(0x0a84ff).into());
-        assert_eq!(theme.colors.error, rgb(0xff453a).into());
+        assert_eq!(theme.colors.background, rgb(0x111214).into());
+        assert_eq!(theme.colors.text, rgb(0xedeef0).into());
+        assert_eq!(theme.colors.accent, rgb(0x3b82f6).into());
+        assert_eq!(theme.colors.error, rgb(0xef4444).into());
         assert_eq!(theme.colors.text_on_accent, rgb(0xffffff).into());
     }
 
@@ -710,10 +712,10 @@ mod tests {
     fn light_appearance_defaults_to_macos_light_tokens() {
         let theme = Theme::light();
 
-        assert_eq!(theme.colors.background, rgb(0xffffff).into());
-        assert_eq!(theme.colors.text, rgb(0x1d1d1f).into());
-        assert_eq!(theme.colors.accent, rgb(0x007aff).into());
-        assert_eq!(theme.colors.error, rgb(0xff3b30).into());
+        assert_eq!(theme.colors.background, rgb(0xfcfcfd).into());
+        assert_eq!(theme.colors.text, rgb(0x111318).into());
+        assert_eq!(theme.colors.accent, rgb(0x2563eb).into());
+        assert_eq!(theme.colors.error, rgb(0xdc2626).into());
         assert_eq!(theme.colors.text_on_accent, rgb(0xffffff).into());
     }
 

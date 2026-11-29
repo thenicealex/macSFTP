@@ -76,7 +76,12 @@ impl crate::workspace::Workspace {
                     div()
                         .flex()
                         .items_center()
-                        .gap_2p5()
+                        .gap_2()
+                        .child(div().w(px(2.0)).h(px(14.0)).rounded_full().bg(if selected {
+                            theme.colors.accent
+                        } else {
+                            gpui_kit::transparent_black()
+                        }))
                         .child(icon(
                             icon_name,
                             if selected {
@@ -1837,7 +1842,7 @@ fn settings_inset_divider(theme: &Theme) -> gpui_kit::AnyElement {
         .mx_4()
         .h(px(1.0))
         .bg(theme.colors.border)
-        .opacity(0.45)
+        .opacity(0.65)
         .into_any_element()
 }
 
