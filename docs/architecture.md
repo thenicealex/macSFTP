@@ -15,6 +15,7 @@ macSFTP 是使用 GPUI 和 `russh + russh-sftp` 构建的 macOS 原生 SFTP 客�
 - 密码、私钥、keyboard-interactive 和 SSH agent 认证；
 - 单跳 saved-profile jump host 和显式 ProxyCommand；
 - OpenSSH-compatible `known_hosts` 子集；
+- 按需读取 `~/.ssh/config` 并显式预填连接表单或导入为 Saved Profile；
 - 外部编辑器远程编辑与显式保存回传；
 - Profile、最近连接、窗口会话和残留临时文件持久化。
 
@@ -184,7 +185,7 @@ host-key mismatch 必须阻断连接，不提供一键覆盖。unknown key 可�
 
 Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读取 Keychain → 原子替换版本化 profiles 文件 → 未提交失败时补偿回滚 Keychain → 提交成功后 best-effort 删除孤立 secret，并把失败作为 warning 返回。
 
-- Profile 写入只有一个产品入口：Settings → Saved Connections 将编辑草稿转换为 `ProfileSaveRequest`，storage 通过 `ProfileStore::save_request` 提交。Connect 表单只选择已有 Profile 或建立临时连接，并通过 “Manage Connections…” 进入 Settings；禁止为 Connect 或其他 UI 增加并行的保存适配器。
+- Profile 写入只有一个产品入口：Settings → Saved Connections 将编辑草稿转换为 `ProfileSaveRequest`，storage 通过 `ProfileStore::save_request` 提交。Connect 表单只选择已有 Profile 或建立临时连接，并通过 “Manage Connections…” 进入 Settings；禁止为 Connect 或其他 UI 增加并行的保存适配器。从 `~/.ssh/config` 预填 Connect 表单只填充内存草稿，不自动保存；Settings → Saved Connections 从 `~/.ssh/config` 导入时同样经 `ProfileStore::save_request` 提交。读取与解析 `~/.ssh/config` 由 `platform` 在后台线程执行（不阻塞 GPUI 主线程），解析出的 `IdentityFile` / `IdentityAgent` 路径不进入默认日志。
 - `ProfileStore::save_request` 是唯一公开保存入口；更底层的 profile-file 写入只允许 storage 内部调用，测试夹具只能使用 `#[cfg(test)]` helper。Connect 中手工输入的 credential 只用于当前连接，不得因曾选择 Profile 而回写持久化状态。
 - `profiles.json` v5 删除了从未有生产消费者的 `group_id` 预留字段；读取 v4 时忽略该字段，并在下一次成功写入时升级为 v5。未来真正实现 Profile group/folder 时必须重新设计模型和 migration，不能复用历史占位语义。
 - 损坏或未来版本文件不能被空默认值静默覆盖。session 文件恢复失败时必须先保存原始 corrupt backup，成功后才重新开放 checkpoint。
@@ -437,6 +438,6 @@ App 和 UI 通过 workspace 的 `gpui-kit = "=0.7.3"`（gpui-pre snapshot）引�
 
 ## 15. 需要显式决策的扩展
 
-下列功能不能通过“预留字段/空 enum variant”提前设计；真正实施时再增加模型、migration 和测试：Profile group/folder、OpenSSH config 导入、多跳 jump-host、传输跨启动恢复、自动更新、内容哈希级远程编辑冲突检测。
+下列功能不能通过“预留字段/空 enum variant”提前设计；真正实施时再增加模型、migration 和测试：Profile group/folder、SSH config 多跳 ProxyJump / 运行时别名解析、多跳 jump-host、传输跨启动恢复、自动更新、内容哈希级远程编辑冲突检测。
 
 新增中等以上功能前，设计说明只需记录当前问题、所有权、持久化/安全边界、用户可见取舍和验证方式。功能交付后把仍有效的约束合并回本文，并删除已完成的逐步实施计划。

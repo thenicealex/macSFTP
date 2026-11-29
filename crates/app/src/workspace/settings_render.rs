@@ -951,6 +951,11 @@ impl crate::workspace::Workspace {
                             workspace.start_new_profile(cx);
                         }),
                     ),
+                    text_button("settings-empty-import-ssh-config", "Import SSH Config").on_click(
+                        cx.listener(|workspace, _event, _window, cx| {
+                            workspace.open_ssh_config_import(cx);
+                        }),
+                    ),
                 ],
             )
             .into_any_element()
@@ -966,7 +971,9 @@ impl crate::workspace::Workspace {
                 .into_any_element()
         };
 
-        let detail = if self.settings.profile_editor.is_some() {
+        let detail = if self.settings.ssh_config_import_open {
+            self.render_ssh_config_import_panel(window, cx)
+        } else if self.settings.profile_editor.is_some() {
             self.render_profile_editor(compact_editor, cx)
         } else if total_count == 0 {
             div()
@@ -1050,6 +1057,13 @@ impl crate::workspace::Workspace {
                             } else {
                                 total_count.to_string()
                             }),
+                    )
+                    .child(
+                        text_button("settings-import-ssh-config", "Import SSH Config…").on_click(
+                            cx.listener(|workspace, _event, _window, cx| {
+                                workspace.open_ssh_config_import(cx);
+                            }),
+                        ),
                     )
                     .child(macsftp_ui::scroll_area(
                         "settings-profile-list-scroll",
@@ -2107,4 +2121,258 @@ fn settings_switch_row(
         )
         .child(toggle)
         .into_any_element()
+}
+
+impl crate::workspace::Workspace {
+    fn render_ssh_config_import_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let theme = cx.theme().clone();
+        let loading = self.settings.ssh_config.loading;
+        let error = self.settings.ssh_config.error.clone();
+        let entries = self.settings.ssh_config.entries.clone();
+        let selected_count = entries
+            .iter()
+            .filter(|entry| {
+                self.settings
+                    .ssh_config_selected_aliases
+                    .contains(&entry.alias)
+            })
+            .count();
+
+        let body: gpui_kit::AnyElement = if loading {
+            div()
+                .py_4()
+                .text_role(&theme, theme.typography.secondary)
+                .text_color(theme.colors.text_muted)
+                .child("Reading ~/.ssh/config…")
+                .into_any_element()
+        } else if let Some(error) = error {
+            div()
+                .py_4()
+                .text_role(&theme, theme.typography.secondary)
+                .text_color(theme.colors.error)
+                .child(error)
+                .into_any_element()
+        } else if entries.is_empty() {
+            empty_state(
+                "No concrete Host entries found in ~/.ssh/config",
+                vec![
+                    text_button("settings-ssh-import-reload-empty", "Reload").on_click(
+                        cx.listener(|workspace, _event, _window, cx| {
+                            workspace.load_settings_ssh_config(cx);
+                        }),
+                    ),
+                ],
+            )
+            .into_any_element()
+        } else {
+            let rows = entries.iter().enumerate().map(|(index, entry)| {
+                let alias = entry.alias.clone();
+                let edit_alias = entry.alias.clone();
+                let selected = self
+                    .settings
+                    .ssh_config_selected_aliases
+                    .contains(&entry.alias);
+                let endpoint = entry.endpoint_label();
+                let auth_label = match entry.suggested_auth_kind() {
+                    macsftp_core::AuthMethodKind::PrivateKey => "Private Key",
+                    macsftp_core::AuthMethodKind::SshAgent => "SSH Agent",
+                    macsftp_core::AuthMethodKind::Password => "Password",
+                    macsftp_core::AuthMethodKind::KeyboardInteractive => "Keyboard Interactive",
+                };
+                div()
+                    .id(("settings-ssh-import-row", index))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(theme.sizes.button_radius)
+                    .bg(if selected {
+                        theme.colors.element_selected
+                    } else {
+                        theme.colors.background
+                    })
+                    .hover(|style| style.bg(theme.colors.element_hover))
+                    .child(
+                        div()
+                            .id(("settings-ssh-import-toggle", index))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .flex_1()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                                workspace.toggle_ssh_config_import_alias(&alias, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_role(&theme, theme.typography.mono)
+                                    .text_color(if selected {
+                                        theme.colors.accent
+                                    } else {
+                                        theme.colors.text_muted
+                                    })
+                                    .child(if selected { "[✓]" } else { "[ ]" }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_role(&theme, theme.typography.body_medium)
+                                            .text_color(theme.colors.text)
+                                            .child(entry.alias.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_role(&theme, theme.typography.secondary)
+                                            .text_color(theme.colors.text_muted)
+                                            .child(format!("{endpoint} · {auth_label}")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        text_button(("settings-ssh-import-edit", index), "Edit…").on_click(
+                            cx.listener(move |workspace, _event, _window, cx| {
+                                workspace.import_ssh_config_entry_into_editor(&edit_alias, cx);
+                            }),
+                        ),
+                    )
+            });
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .min_h_0()
+                .flex_1()
+                .child(macsftp_ui::scroll_area(
+                    "settings-ssh-import-scroll",
+                    div().flex().flex_col().gap_1().pr_1().children(rows),
+                    &self.settings.ssh_config_import_scroll,
+                    &self.settings.ssh_config_import_scrollbar,
+                    window,
+                    cx,
+                ))
+                .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .h_full()
+            .min_h_0()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_role(&theme, theme.typography.heading)
+                            .text_color(theme.colors.text)
+                            .child("Import from ~/.ssh/config"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                text_button("settings-ssh-import-reload", "Reload").on_click(
+                                    cx.listener(|workspace, _event, _window, cx| {
+                                        workspace.load_settings_ssh_config(cx);
+                                    }),
+                                ),
+                            )
+                            .child(
+                                text_button("settings-ssh-import-cancel", "Cancel").on_click(
+                                    cx.listener(|workspace, _event, _window, cx| {
+                                        workspace.close_ssh_config_import(cx);
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            .when_some(
+                self.settings.ssh_config_import_error.clone(),
+                |col, error| {
+                    col.child(
+                        div()
+                            .text_role(&theme, theme.typography.secondary)
+                            .text_color(theme.colors.error)
+                            .child(error),
+                    )
+                },
+            )
+            .child(body)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.colors.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                text_button("settings-ssh-import-select-all", "Select All")
+                                    .on_click(cx.listener(|workspace, _event, _window, cx| {
+                                        workspace.settings.ssh_config_selected_aliases = workspace
+                                            .settings
+                                            .ssh_config
+                                            .entries
+                                            .iter()
+                                            .map(|entry| entry.alias.clone())
+                                            .collect();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                text_button("settings-ssh-import-select-none", "Select None")
+                                    .on_click(cx.listener(|workspace, _event, _window, cx| {
+                                        workspace.settings.ssh_config_selected_aliases.clear();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        text_button(
+                            "settings-ssh-import-confirm",
+                            if selected_count > 0 {
+                                format!("Import Selected ({selected_count})")
+                            } else {
+                                "Import Selected".to_string()
+                            },
+                        )
+                        .primary(selected_count > 0)
+                        .when(selected_count > 0, |button| {
+                            button.on_click(cx.listener(|workspace, _event, _window, cx| {
+                                workspace.import_selected_ssh_config_hosts(cx);
+                            }))
+                        }),
+                    ),
+            )
+            .into_any_element()
+    }
 }

@@ -67,6 +67,10 @@ pub(crate) struct ConnectForm {
     pub(crate) profile_picker_open: bool,
     /// Filter text for the inline profile picker list.
     pub(crate) profile_picker_filter: InputState,
+    /// Whether the inline `~/.ssh/config` host picker is expanded.
+    pub(crate) ssh_config_picker_open: bool,
+    /// Cached `~/.ssh/config` entries for the Connect form picker.
+    pub(crate) ssh_config: crate::workspace::view_state::SshConfigPickerState,
     /// Whether the password field currently shows characters instead of
     /// bullets. Deliberately per-form: a fresh form always starts masked.
     pub(crate) show_password: bool,
@@ -99,6 +103,8 @@ impl ConnectForm {
             source_profile_id: None,
             profile_picker_open: false,
             profile_picker_filter: InputState::new(),
+            ssh_config_picker_open: false,
+            ssh_config: crate::workspace::view_state::SshConfigPickerState::default(),
             show_password: false,
             show_passphrase: false,
         }
@@ -248,12 +254,14 @@ impl ConnectForm {
         self.detach_from_profile();
         self.route = ResolvedConnectionRoute::Direct;
         self.profile_picker_open = false;
+        self.ssh_config_picker_open = false;
         self.profile_picker_filter = InputState::new();
     }
 
     /// Close the profile picker and clear its filter (Esc / after Manual).
     pub(crate) fn close_profile_picker(&mut self) {
         self.profile_picker_open = false;
+        self.ssh_config_picker_open = false;
         self.profile_picker_filter = InputState::new();
     }
 }
@@ -530,9 +538,111 @@ impl crate::workspace::Workspace {
         self.use_profile(profile_id, cx);
         if let Some(form) = &mut self.connect_form_ui.form {
             form.profile_picker_open = false;
+            form.ssh_config_picker_open = false;
             form.profile_picker_filter = InputState::new();
         }
         cx.notify();
+    }
+
+    /// Toggle the `~/.ssh/config` host picker in Connect, loading entries in the
+    /// background on first open.
+    pub(crate) fn toggle_connect_ssh_config_picker(&mut self, cx: &mut Context<Self>) {
+        let should_load = {
+            let Some(form) = &mut self.connect_form_ui.form else {
+                return;
+            };
+            form.ssh_config_picker_open = !form.ssh_config_picker_open;
+            if form.ssh_config_picker_open {
+                form.profile_picker_open = false;
+                form.profile_picker_filter = InputState::new();
+            }
+            form.ssh_config_picker_open && !form.ssh_config.loaded && !form.ssh_config.loading
+        };
+        if should_load {
+            self.load_connect_ssh_config(cx);
+        }
+        cx.notify();
+    }
+
+    /// Shared background loader for `~/.ssh/config` pickers (Connect & Settings).
+    pub(crate) fn spawn_load_ssh_config(
+        &mut self,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(
+            &mut Self,
+            Result<Vec<macsftp_core::SshConfigHostEntry>, macsftp_core::SshConfigLoadError>,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let load_task = cx
+            .background_executor()
+            .spawn(async move { macsftp_platform::load_default_ssh_config() });
+        cx.spawn(async move |workspace, cx| {
+            let result = load_task.await;
+            if let Err(error) = workspace.update(cx, |workspace, cx| {
+                apply(workspace, result, cx);
+                cx.notify();
+            }) {
+                warn!(%error, "workspace closed before SSH config load completed");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Reload `~/.ssh/config` for the Connect form picker in a background task.
+    pub(crate) fn load_connect_ssh_config(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.connect_form_ui.form else {
+            return;
+        };
+        if form.ssh_config.loading {
+            return;
+        }
+        form.ssh_config.loading = true;
+        form.ssh_config.error = None;
+        self.spawn_load_ssh_config(cx, |workspace, result, _cx| {
+            let Some(form) = &mut workspace.connect_form_ui.form else {
+                return;
+            };
+            form.ssh_config.loading = false;
+            form.ssh_config.loaded = true;
+            match result {
+                Ok(entries) => {
+                    form.ssh_config.entries = entries;
+                    form.ssh_config.error = None;
+                }
+                Err(error) => {
+                    form.ssh_config.entries.clear();
+                    form.ssh_config.error = Some(error.to_string().into());
+                }
+            }
+        });
+    }
+
+    /// Prefill Connect form fields from a selected `~/.ssh/config` host entry.
+    pub(crate) fn select_connect_ssh_config_host(&mut self, alias: &str, cx: &mut Context<Self>) {
+        let entry = self.connect_form_ui.form.as_ref().and_then(|form| {
+            form.ssh_config
+                .entries
+                .iter()
+                .find(|entry| entry.alias == alias)
+                .cloned()
+        });
+        let Some(entry) = entry else {
+            return;
+        };
+        if let Some(form) = &mut self.connect_form_ui.form {
+            form.detach_from_profile();
+            form.route = ResolvedConnectionRoute::Direct;
+            form.fields.prefill_from_ssh_config(&entry);
+            form.ssh_config_picker_open = false;
+            form.profile_picker_open = false;
+            form.error = None;
+        }
+        self.show_status(
+            format!("Prefilled from SSH config '{}'.", entry.alias).into(),
+            cx,
+        );
     }
 
     /// Profiles visible in the Connect picker under the current filter.

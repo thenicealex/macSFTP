@@ -3642,6 +3642,96 @@ impl fmt::Display for ErrorCode {
     }
 }
 
+/// One resolved concrete `Host` entry parsed from `~/.ssh/config`.
+///
+/// Wildcard-only blocks (such as `Host *`) are excluded from the selectable
+/// host list, while their matching directives are merged using OpenSSH's
+/// first-match-wins semantics before producing this entry.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SshConfigHostEntry {
+    pub alias: String,
+    pub host_name: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub identity_file: Option<LocalPath>,
+    pub identity_agent: Option<LocalPath>,
+}
+
+impl std::fmt::Debug for SshConfigHostEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SshConfigHostEntry")
+            .field("alias", &self.alias)
+            .field("host_name", &self.host_name)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("has_identity_file", &self.identity_file.is_some())
+            .field("has_identity_agent", &self.identity_agent.is_some())
+            .finish()
+    }
+}
+
+impl SshConfigHostEntry {
+    /// Human-readable `[user@]host:port` summary for picker rows.
+    pub fn endpoint_label(&self) -> String {
+        match &self.username {
+            Some(user) if !user.is_empty() => format!("{user}@{}:{}", self.host_name, self.port),
+            _ => format!("{}:{}", self.host_name, self.port),
+        }
+    }
+
+    /// Preferred authentication method kind inferred from parsed directives.
+    pub fn suggested_auth_kind(&self) -> AuthMethodKind {
+        if self.identity_file.is_some() {
+            AuthMethodKind::PrivateKey
+        } else {
+            AuthMethodKind::SshAgent
+        }
+    }
+
+    /// Build a `ConnectionProfile` template for importing this entry into
+    /// Saved Connections via `ProfileStore::save_request`.
+    pub fn to_auth_method(&self) -> AuthMethod {
+        if let Some(key_path) = &self.identity_file {
+            AuthMethod::PrivateKey {
+                key_path: key_path.clone(),
+                has_passphrase: false,
+                passphrase_ref: None,
+            }
+        } else {
+            AuthMethod::SshAgent {
+                socket_path: self.identity_agent.clone(),
+            }
+        }
+    }
+}
+
+/// Error returned when reading or parsing `~/.ssh/config` fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SshConfigLoadError {
+    HomeDirectoryUnavailable,
+    ReadFailed { detail: String },
+    ParseFailed { detail: String },
+}
+
+impl std::fmt::Display for SshConfigLoadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HomeDirectoryUnavailable => {
+                formatter.write_str("Could not determine the user home directory")
+            }
+            Self::ReadFailed { detail } => {
+                write!(formatter, "Could not read ~/.ssh/config: {detail}")
+            }
+            Self::ParseFailed { detail } => {
+                write!(formatter, "Could not parse ~/.ssh/config: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SshConfigLoadError {}
+
 #[cfg(test)]
 mod tests {
     use super::AppEvent;

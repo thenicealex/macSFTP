@@ -1034,6 +1034,168 @@ impl crate::workspace::Workspace {
             card = card.child(picker_panel);
         }
 
+        let ssh_config_picker_open = form.ssh_config_picker_open;
+        let ssh_config_loading = form.ssh_config.loading;
+        let ssh_config_error = form.ssh_config.error.clone();
+        let ssh_config_entries = form.ssh_config.entries.clone();
+        card =
+            card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex_none()
+                            .text_role(&theme, theme.typography.label)
+                            .text_color(theme.colors.text_muted)
+                            .child("SSH Config"),
+                    )
+                    .child(
+                        div()
+                            .id("ssh-config-picker-trigger")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .border_1()
+                            .border_color(theme.colors.border)
+                            .rounded(theme.sizes.input_radius)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|workspace, _event, _window, cx| {
+                                workspace.toggle_connect_ssh_config_picker(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_role(&theme, theme.typography.body)
+                                    .text_color(theme.colors.text)
+                                    .child("Prefill from ~/.ssh/config…"),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_role(&theme, theme.typography.label)
+                                    .text_color(theme.colors.text_muted)
+                                    .child(if ssh_config_picker_open { "▴" } else { "▾" }),
+                            ),
+                    )
+                    .child(text_button("connect-reload-ssh-config", "Reload").on_click(
+                        cx.listener(|workspace, _event, _window, cx| {
+                            if let Some(form) = &mut workspace.connect_form_ui.form {
+                                form.ssh_config_picker_open = true;
+                                form.profile_picker_open = false;
+                            }
+                            workspace.load_connect_ssh_config(cx);
+                        }),
+                    )),
+            );
+
+        if ssh_config_picker_open {
+            let mut ssh_picker_content = div().flex().flex_col().gap_0();
+            if ssh_config_loading {
+                ssh_picker_content = ssh_picker_content.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_role(&theme, theme.typography.secondary)
+                        .text_color(theme.colors.text_muted)
+                        .child("Reading ~/.ssh/config…"),
+                );
+            } else if let Some(error) = ssh_config_error {
+                ssh_picker_content = ssh_picker_content.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_role(&theme, theme.typography.secondary)
+                        .text_color(theme.colors.error)
+                        .child(error),
+                );
+            } else if ssh_config_entries.is_empty() {
+                ssh_picker_content = ssh_picker_content.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_role(&theme, theme.typography.secondary)
+                        .text_color(theme.colors.text_muted)
+                        .child("No hosts found in ~/.ssh/config."),
+                );
+            } else {
+                ssh_picker_content =
+                    ssh_picker_content.children(ssh_config_entries.into_iter().enumerate().map(
+                        |(index, entry)| {
+                            let alias = entry.alias.clone();
+                            let detail = entry.endpoint_label();
+                            div()
+                                .id(("ssh-config-picker-row", index))
+                                .px_2()
+                                .py_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(theme.sizes.button_radius)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.colors.element_hover))
+                                .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                                    workspace.select_connect_ssh_config_host(&alias, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_role(&theme, theme.typography.body)
+                                        .text_color(theme.colors.text)
+                                        .child(entry.alias),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(180.0))
+                                        .truncate()
+                                        .text_role(&theme, theme.typography.secondary)
+                                        .text_color(theme.colors.text_muted)
+                                        .child(detail),
+                                )
+                        },
+                    ));
+            }
+            let ssh_picker_panel = div()
+                .id("ssh-config-picker-panel")
+                .ml(px(96.0 + 6.5))
+                .max_h(px(180.0))
+                .relative()
+                .border_1()
+                .border_color(theme.colors.border)
+                .rounded(theme.sizes.input_radius)
+                .bg(theme.colors.surface)
+                .child(
+                    div()
+                        .id("ssh-config-picker-scroll")
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .scrollbar_width(px(0.0))
+                        .track_scroll(&self.connect_form_ui.ssh_config_picker_scroll)
+                        .child(ssh_picker_content),
+                )
+                .child(macsftp_ui::Scrollbar::vertical(
+                    "ssh-config-picker-scrollbar",
+                    self.connect_form_ui.ssh_config_picker_scroll.clone(),
+                    &self.connect_form_ui.ssh_config_picker_scrollbar,
+                    window,
+                    cx,
+                ));
+            card = card.child(ssh_picker_panel);
+        }
+
         // When prefilled from a saved profile, `use_profile` restores the
         // secret from the Keychain into the form, so the field is usually
         // already filled. If the Keychain entry is missing, the field is

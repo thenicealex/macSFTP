@@ -911,8 +911,9 @@ async fn assert_skip_all_conflicts_resolved(file_count: usize) {
     let mut root_id = None;
     let mut completed = HashSet::new();
     let mut planning_completed = false;
-    // Eight running file jobs fill the per-plan limit, leaving the rest queued.
-    while prompted.len() < 8 || !planning_completed {
+    // After the directory root succeeds, slow-start ramps max_transfer_channels
+    // from 2 to 4 (1 browsing + 3 transfer channels), leaving the rest queued.
+    while prompted.len() < 3 || !planning_completed {
         match next_runtime_event(&mut events, "waiting conflict event").await {
             AppEvent::TransferPlanStarted(snapshot) => plan_id = Some(snapshot.plan.id),
             AppEvent::TransferPlanProgress(progress) => {
@@ -1030,7 +1031,7 @@ async fn assert_skip_all_conflicts_resolved(file_count: usize) {
         prompted.is_subset(&skipped),
         "all waiting conflicts must be skipped"
     );
-    assert_eq!(prompted.len(), 8, "queued jobs must use the plan policy");
+    assert_eq!(prompted.len(), 3, "queued jobs must use the plan policy");
     assert_eq!(
         skipped.union(&completed).copied().collect::<HashSet<_>>(),
         planned,

@@ -138,6 +138,15 @@ impl ProfileEditorState {
         }
     }
 
+    /// Prefill a new profile draft from a parsed `~/.ssh/config` host entry.
+    pub fn from_ssh_config(entry: &macsftp_core::SshConfigHostEntry) -> Self {
+        let mut editor = Self::blank();
+        editor.name = InputState::with_value(entry.alias.clone());
+        editor.fields.prefill_from_ssh_config(entry);
+        editor.passphrase_policy = PassphrasePolicy::NoPassphrase;
+        editor
+    }
+
     /// Prefill non-secret fields. Password/passphrase stay empty (no Keychain prefill).
     pub fn from_profile(profile: &ConnectionProfile, secret_present: bool) -> Self {
         let mut editor = Self::blank();
@@ -297,6 +306,29 @@ impl ProfileEditorState {
 
 /// Case-insensitive match on profile name, host, or username.
 /// Empty / whitespace-only query matches every profile.
+fn unique_imported_profile_name(
+    base: &str,
+    existing_names_lower: &mut std::collections::HashSet<String>,
+) -> String {
+    let trimmed = base.trim();
+    let base_name = if trimmed.is_empty() {
+        "SSH Host"
+    } else {
+        trimmed
+    };
+    if existing_names_lower.insert(base_name.to_lowercase()) {
+        return base_name.to_string();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let candidate = format!("{base_name} ({suffix})");
+        if existing_names_lower.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 pub(crate) fn profile_matches_filter(profile: &ConnectionProfile, query: &str) -> bool {
     if query.trim().is_empty() {
         return true;
@@ -470,11 +502,13 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn select_profile_in_settings(&mut self, id: ProfileId, cx: &mut Context<Self>) {
         self.settings.profile_filter_focused = false;
+        self.settings.ssh_config_import_open = false;
         self.load_profile_editor(id, cx);
     }
 
     pub(crate) fn start_new_profile(&mut self, cx: &mut Context<Self>) {
         self.settings.profile_filter_focused = false;
+        self.settings.ssh_config_import_open = false;
         self.settings.selected_profile_id = None;
         self.settings.profile_editor = Some(ProfileEditorState::blank());
         self.settings.editor_scroll = gpui_kit::ScrollHandle::new();
@@ -487,11 +521,214 @@ impl crate::workspace::Workspace {
         };
         let secret_present = profile_secret_present(profile.id, cx);
         self.settings.profile_filter_focused = false;
+        self.settings.ssh_config_import_open = false;
         self.settings.selected_profile_id = Some(id);
         self.settings.profile_editor =
             Some(ProfileEditorState::from_profile(&profile, secret_present));
         self.settings.editor_scroll = gpui_kit::ScrollHandle::new();
         cx.notify();
+    }
+
+    pub(crate) fn open_ssh_config_import(&mut self, cx: &mut Context<Self>) {
+        self.settings.profile_filter_focused = false;
+        self.settings.profile_editor = None;
+        self.settings.ssh_config_import_open = true;
+        self.settings.ssh_config_import_error = None;
+        if !self.settings.ssh_config.loaded && !self.settings.ssh_config.loading {
+            self.load_settings_ssh_config(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_ssh_config_import(&mut self, cx: &mut Context<Self>) {
+        self.settings.ssh_config_import_open = false;
+        self.settings.ssh_config_import_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn load_settings_ssh_config(&mut self, cx: &mut Context<Self>) {
+        if self.settings.ssh_config.loading {
+            return;
+        }
+        self.settings.ssh_config.loading = true;
+        self.settings.ssh_config.error = None;
+        self.settings.ssh_config_import_error = None;
+        self.spawn_load_ssh_config(cx, |workspace, result, _cx| {
+            workspace.settings.ssh_config.loading = false;
+            workspace.settings.ssh_config.loaded = true;
+            match result {
+                Ok(entries) => {
+                    workspace.settings.ssh_config_selected_aliases =
+                        entries.iter().map(|entry| entry.alias.clone()).collect();
+                    workspace.settings.ssh_config.entries = entries;
+                    workspace.settings.ssh_config.error = None;
+                }
+                Err(error) => {
+                    workspace.settings.ssh_config.entries.clear();
+                    workspace.settings.ssh_config_selected_aliases.clear();
+                    workspace.settings.ssh_config.error = Some(error.to_string().into());
+                }
+            }
+        });
+    }
+
+    pub(crate) fn toggle_ssh_config_import_alias(&mut self, alias: &str, cx: &mut Context<Self>) {
+        if !self.settings.ssh_config_selected_aliases.remove(alias) {
+            self.settings
+                .ssh_config_selected_aliases
+                .insert(alias.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn import_ssh_config_entry_into_editor(
+        &mut self,
+        alias: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .settings
+            .ssh_config
+            .entries
+            .iter()
+            .find(|entry| entry.alias == alias)
+            .cloned()
+        else {
+            return;
+        };
+        self.settings.ssh_config_import_open = false;
+        self.settings.ssh_config_import_error = None;
+        self.settings.selected_profile_id = None;
+        let mut existing_names: std::collections::HashSet<String> = cx
+            .resources()
+            .profiles
+            .profiles()
+            .iter()
+            .map(|profile| profile.name.to_lowercase())
+            .collect();
+        let mut editor = ProfileEditorState::from_ssh_config(&entry);
+        editor.name = InputState::with_value(unique_imported_profile_name(
+            &entry.alias,
+            &mut existing_names,
+        ));
+        self.settings.profile_editor = Some(editor);
+        self.settings.editor_scroll = gpui_kit::ScrollHandle::new();
+        cx.notify();
+    }
+
+    pub(crate) fn import_selected_ssh_config_hosts(&mut self, cx: &mut Context<Self>) {
+        self.settings.ssh_config_import_error = None;
+        let selected_entries: Vec<macsftp_core::SshConfigHostEntry> = self
+            .settings
+            .ssh_config
+            .entries
+            .iter()
+            .filter(|entry| {
+                self.settings
+                    .ssh_config_selected_aliases
+                    .contains(&entry.alias)
+            })
+            .cloned()
+            .collect();
+        if selected_entries.is_empty() {
+            return;
+        }
+
+        let fallback_user = std::env::var("USER")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+
+        let mut existing_names: std::collections::HashSet<String> = cx
+            .resources()
+            .profiles
+            .profiles()
+            .iter()
+            .map(|profile| profile.name.to_lowercase())
+            .collect();
+
+        let mut imported_count = 0usize;
+        let mut skipped_no_user = 0usize;
+        let mut save_error: Option<String> = None;
+        let mut last_imported_id = None;
+
+        for entry in selected_entries {
+            let Some(username) = entry
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| fallback_user.clone())
+            else {
+                skipped_no_user += 1;
+                continue;
+            };
+            let profile_id = match cx.resources().profiles.next_profile_id() {
+                Ok(id) => id,
+                Err(error) => {
+                    warn!(%error, "failed to allocate profile id during SSH config import");
+                    save_error = Some(format!("Could not allocate a connection ID: {error}"));
+                    break;
+                }
+            };
+            let name = unique_imported_profile_name(&entry.alias, &mut existing_names);
+            let auth = match entry.to_auth_method() {
+                AuthMethod::PrivateKey { key_path, .. } => {
+                    macsftp_storage::ProfileAuthUpdate::PrivateKey {
+                        key_path,
+                        passphrase: macsftp_storage::PrivateKeyPassphraseUpdate::NoPassphrase,
+                    }
+                }
+                AuthMethod::SshAgent { socket_path } => {
+                    macsftp_storage::ProfileAuthUpdate::SshAgent { socket_path }
+                }
+                AuthMethod::Password { .. } | AuthMethod::KeyboardInteractive => continue,
+            };
+            let request = ProfileSaveRequest {
+                profile_id,
+                name,
+                host: entry.host_name,
+                port: entry.port,
+                username,
+                auth,
+                route: ConnectionRoute::Direct,
+                default_remote_path: None,
+            };
+            match cx.resources_mut().profiles.save_request(request) {
+                Ok(outcome) => {
+                    imported_count += 1;
+                    last_imported_id = Some(outcome.profile.id);
+                }
+                Err(error) => {
+                    warn!(%error, "failed to import SSH config host entry");
+                    save_error = Some(format!("Could not save '{}' ({error}).", entry.alias));
+                    break;
+                }
+            }
+        }
+
+        if let Some(error) = save_error {
+            self.settings.ssh_config_import_error = Some(error.into());
+            cx.notify();
+            return;
+        }
+
+        self.settings.ssh_config_import_open = false;
+        if let Some(id) = last_imported_id {
+            self.load_profile_editor(id, cx);
+        }
+        let message = match (imported_count, skipped_no_user) {
+            (0, 0) => "No connections were imported.".to_string(),
+            (0, skipped) => {
+                format!("Skipped {skipped} SSH config host(s) missing a username.")
+            }
+            (count, 0) => format!("Imported {count} connection(s) from ~/.ssh/config."),
+            (count, skipped) => format!(
+                "Imported {count} connection(s) from ~/.ssh/config ({skipped} skipped without username)."
+            ),
+        };
+        self.show_status(message.into(), cx);
     }
 
     /// Allocate a fresh stable profile id from the persisted high-water mark.

@@ -22,17 +22,97 @@ use crate::physical_connection::{
 use crate::session_actor::HostTrustConfig;
 use crate::trust::TrustRegistry;
 
+pub(crate) const DEFAULT_MAX_CHANNELS_PER_CONNECTION: usize = 9;
+/// Minimum channel cap per connection: 1 browsing session + 1 transfer channel.
+/// Lowering below 2 would starve all transfers while a browsing tab is open.
+pub(crate) const MIN_CHANNELS_PER_CONNECTION: usize = 2;
+
 pub struct SharedConnection {
     pub connection_key: ConnectionKey,
     pub handle: client::Handle<ClientHandler>,
     pub remote_root: String,
     pub host_port_string: String,
     pub active_channels: AtomicUsize,
+    pub max_transfer_channels: AtomicUsize,
+    pub transfer_channel_ceiling: AtomicUsize,
     pub last_used: Mutex<Instant>,
     pub connection_lost: CancellationToken,
     /// Classified cause of the physical drop, recorded by the russh
     /// handler before `connection_lost` fires (see `ClientHandler`).
     pub disconnect_cause: Arc<std::sync::Mutex<Option<PhysicalDisconnectCause>>>,
+}
+
+impl SharedConnection {
+    /// Halve the per-connection transfer channel cap (down to
+    /// [`MIN_CHANNELS_PER_CONNECTION`]) when a concurrent channel or SFTP
+    /// request fails under multi-channel load, and lock the ceiling so
+    /// slow-start does not ramp back into failure.
+    /// Returns `Some(new_cap)` if the cap was lowered.
+    pub fn reduce_transfer_concurrency(&self, observed_channels: usize) -> Option<usize> {
+        if observed_channels <= MIN_CHANNELS_PER_CONNECTION {
+            return None;
+        }
+        let mut next_cap = MIN_CHANNELS_PER_CONNECTION;
+        let updated = self.max_transfer_channels.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |current| {
+                if current <= MIN_CHANNELS_PER_CONNECTION {
+                    return None;
+                }
+                let target = (observed_channels / 2)
+                    .min(current / 2)
+                    .max(MIN_CHANNELS_PER_CONNECTION);
+                if target >= current {
+                    return None;
+                }
+                next_cap = target;
+                Some(target)
+            },
+        );
+        if updated.is_ok() {
+            let _ = self
+                .transfer_channel_ceiling
+                .fetch_min(next_cap, std::sync::atomic::Ordering::AcqRel);
+            Some(next_cap)
+        } else {
+            None
+        }
+    }
+
+    /// Cap both `max_transfer_channels` and `transfer_channel_ceiling` to at
+    /// most `max_channels` (clamped to [`MIN_CHANNELS_PER_CONNECTION`]).
+    pub fn cap_transfer_concurrency(&self, max_channels: usize) {
+        let cap = max_channels.max(MIN_CHANNELS_PER_CONNECTION);
+        let _ = self
+            .transfer_channel_ceiling
+            .fetch_min(cap, std::sync::atomic::Ordering::AcqRel);
+        let _ = self
+            .max_transfer_channels
+            .fetch_min(cap, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// Gradually ramp up per-connection transfer concurrency (`2 -> 4 -> 8 -> 9`)
+    /// on successful completions, bounded by `transfer_channel_ceiling`.
+    pub fn record_transfer_success(&self) {
+        let ceiling = self
+            .transfer_channel_ceiling
+            .load(std::sync::atomic::Ordering::Acquire);
+        let _ = self.max_transfer_channels.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |current| {
+                if current >= ceiling {
+                    return None;
+                }
+                Some(
+                    (current.saturating_mul(2))
+                        .min(ceiling)
+                        .max(MIN_CHANNELS_PER_CONNECTION),
+                )
+            },
+        );
+    }
 }
 
 impl std::fmt::Debug for SharedConnection {
@@ -332,6 +412,8 @@ impl ConnectionManager {
                     remote_root: root,
                     host_port_string: format!("{}:{}", settings.host, settings.port),
                     active_channels: AtomicUsize::new(0),
+                    max_transfer_channels: AtomicUsize::new(MIN_CHANNELS_PER_CONNECTION),
+                    transfer_channel_ceiling: AtomicUsize::new(DEFAULT_MAX_CHANNELS_PER_CONNECTION),
                     last_used: Mutex::new(Instant::now()),
                     connection_lost,
                     disconnect_cause,
