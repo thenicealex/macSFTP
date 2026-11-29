@@ -22,9 +22,7 @@ A keyboard-friendly, dual-pane Mac workspace for working with files over SFTP. I
 
 ## Operating Context
 
-The primary surface is a native desktop application built with Rust and GPUI. It requires macOS 13 or newer; arm64 is the tested architecture. The repository also contains a separate product website.
-
-Impeccable does not currently recognize `macos` in its platform selector and falls back to `web`. Future design work must use the actual desktop platform and the project's macOS guidance rather than assume a web or mobile interface.
+The primary surface is a native desktop application built with Rust and GPUI (macOS 13+, arm64). The repository also contains a separate product website (`website/`).
 
 Users can work in multiple windows and connection tabs, use saved profiles or temporary connections, and manage files on either side of the workspace. Directory uploads and downloads report progress in a transfer drawer shared across windows.
 

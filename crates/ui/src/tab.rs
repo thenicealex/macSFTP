@@ -75,7 +75,7 @@ impl RenderOnce for Tab {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let background = if self.active {
-            theme.colors.background
+            theme.colors.elevated_surface
         } else {
             gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
         };
@@ -117,7 +117,7 @@ impl RenderOnce for Tab {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(theme.sizes.button_height)
+            .h(px(28.0))
             .pl_3()
             .pr_1()
             .max_w(px(220.0))
@@ -146,7 +146,7 @@ impl RenderOnce for Tab {
             .child(
                 div()
                     .id("status")
-                    .size(px(8.0))
+                    .size(px(7.0))
                     .flex_none()
                     .rounded_full()
                     .bg(self.status_color)

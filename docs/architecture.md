@@ -288,7 +288,9 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - tab 显示连接状态：empty、connecting、awaiting host key、connected、disconnected、failed；错误 indicator 支持键盘 focus 并能打开详情。
 - 关闭 tab 的行为必须符合传输状态：会取消 transfer 时必须要求明确确认，transfer 独立继续时不得显示错误暗示。
 - 非活动 tab 的关闭钮只在指针位于该 tab 上时出现（Safari 习惯），隐藏时不可点击，避免误关；活动 tab 常显；26×22 的关闭钮槽位恒定占位，出现或消失不得引起标题位移；关闭按钮悬浮时呈圆形悬浮背景（Safari 风格）。
-- 活动 tab 采用现代 macOS 嵌入式分段胶囊（inset pill）外观（独立背景、微边框、chip 阴影与加粗字重）；非活动 tab 保持无缝平铺并在 hover 时显示微弱胶囊背景。
+- 活动 tab 采用 `elevated_surface`、1px 边框、28px 高度与 chip 阴影的嵌入式分段外观；非活动 tab 保持无缝平铺并在 hover 时显示微弱背景。
+- 路径栏中的面包屑放在 24px 高度的凹陷输入框容器（`input_background` + 1px 边框 + 6px 圆角）内，与左右导航/操作按钮区明确分离。
+- 文件列表选中行、命令面板选中项、Tab Switcher 选中项及 Settings 侧边栏激活项均使用 2px `accent` 左侧指示条搭配 `element_selected` 底色。
 - tab switcher 按最近使用时间排序，不能只按创建顺序。
 - 窗口标题跟随活动 tab 的标题（无 tab 时用 app 名）：标题栏透明不显示标题，但 Mission Control 和 Window 菜单用它命名窗口，不得留空标题或让非活动 tab 的名字覆盖它。
 
@@ -301,12 +303,12 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - conflict 不是错误；等待用户决策时 row 状态必须是 `WaitingForConflictDecision`，不能显示为 failed。
 - 面板默认展开 160px，保留手动调整、最小高度和全局队列所有权；面板内提供收起按钮，底部常驻 Transfers 入口，不改变传输执行或连接安全语义。
 - 空队列提示在可用空间居中，采用双行层级（ lead 提示与次级说明）；面板高度至少 90px 时显示上传/下载说明，更小高度隐藏说明并裁切内容，保留调整入口。
-- 底部状态栏（Status Bar）提供清晰的连接状态指示（MEDIUM 字重状态文字与语义圆点）、选中项计数，以及常驻的 Transfers 抽屉切换胶囊按钮（抽屉展开时以系统强调色高亮激活胶囊）。
+- 底部状态栏（Status Bar）提供 7px 语义圆点与连接状态文字、1px 竖线分隔的选中项计数，以及常驻的 Transfers 抽屉切换按钮。
 
 ### 12.9 Modal 与 Popover
 
 - modal 只用于 host key、credential、transfer conflict、destructive confirm 和 error details；必须有标题、简短说明、主操作、取消/关闭操作和 request 绑定。
-- modal 卡片统一采用 `theme.sizes.modal_radius`（10px）圆角与 `theme.shadow_modal()`，主标题采用 SEMIBOLD 字重突出视觉层级；卡片内部详情面板（指纹、比对详情等）采用 1px 微边框和小圆角区分，不在卡片内嵌套多层卡片。
+- modal 卡片统一采用 `theme.sizes.modal_radius`（10px）圆角与 `theme.shadow_modal()`，主标题采用 SEMIBOLD 字重突出视觉层级；卡片内部详情面板（指纹、冲突比对等）采用 `surface` 底色与小圆角区分，不在卡片内嵌套带边框的子卡片。
 - 主操作位于固定位置，具有危险性时使用危险语义色。
 - transfer conflict modal 显示源、目标、大小、mtime、决策选项和 apply-to-all 作用域。
 - popover 用于简短选择或详情，不得包含必须完成的阻塞决策；普通错误、加载状态和传输进度不得使用 modal。

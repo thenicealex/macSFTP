@@ -81,7 +81,7 @@ pub fn file_table_header(
         .items_center()
         .flex_none()
         .h(theme.sizes.table_header_height)
-        .px_2()
+        .px(px(10.0))
         .gap_2()
         .bg(theme.colors.surface)
         .border_b_1()
@@ -92,7 +92,7 @@ pub fn file_table_header(
             div()
                 .id("sort-name")
                 .flex_1()
-                .pl(ICON_SIZE + px(8.0))
+                .pl(ICON_SIZE + px(10.0))
                 .py(px(2.0))
                 .rounded(theme.sizes.button_radius)
                 .cursor_pointer()
@@ -215,8 +215,14 @@ pub fn file_row(
         .items_center()
         .w_full()
         .h(theme.sizes.file_row_height)
-        .px(px(4.0))
+        .px(px(8.0))
         .gap_2()
+        .border_l_2()
+        .border_color(if model.selected {
+            theme.colors.accent
+        } else {
+            gpui_kit::hsla(0.0, 0.0, 0.0, 0.0)
+        })
         .rounded(theme.sizes.button_radius)
         .text_role(theme, theme.typography.body)
         .tooltip(text_tooltip(model.name.clone()))

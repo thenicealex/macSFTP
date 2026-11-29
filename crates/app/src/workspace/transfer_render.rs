@@ -724,7 +724,7 @@ impl crate::workspace::Workspace {
             .items_center()
             .justify_between()
             .h(theme.sizes.status_bar_height)
-            .px_2()
+            .px_3()
             .bg(theme.colors.surface)
             .border_t_1()
             .border_color(theme.colors.border)
@@ -743,7 +743,7 @@ impl crate::workspace::Workspace {
                     .min_w_0()
                     .child(
                         div()
-                            .size(px(8.0))
+                            .size(px(7.0))
                             .flex_none()
                             .rounded_full()
                             .bg(status_color),
@@ -751,6 +751,13 @@ impl crate::workspace::Workspace {
                     .child(div().min_w_0().truncate().child(status_text))
                     .when(selected_count > 0, |row| {
                         row.child(
+                            div()
+                                .flex_none()
+                                .w(px(1.0))
+                                .h(px(10.0))
+                                .bg(theme.colors.border),
+                        )
+                        .child(
                             div()
                                 .flex_none()
                                 .text_color(theme.colors.text_muted)
@@ -762,7 +769,7 @@ impl crate::workspace::Workspace {
                             .min_w_0()
                             .truncate()
                             .text_color(theme.colors.text)
-                            .child(format!("— {}", line.message))
+                            .child(format!("· {}", line.message))
                     })),
             )
             .child(

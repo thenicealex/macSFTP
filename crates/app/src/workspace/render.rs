@@ -217,8 +217,14 @@ impl crate::workspace::Workspace {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .px_2()
-                        .py_1()
+                        .px_2p5()
+                        .py_1p5()
+                        .border_l_2()
+                        .border_color(if is_selected {
+                            theme.colors.accent
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .rounded(theme.sizes.button_radius)
                         .bg(background)
                         .when(!is_selected, |row| {
@@ -284,6 +290,9 @@ impl crate::workspace::Workspace {
                         .shadow(theme.shadow_popover())
                         .child(
                             div()
+                                .pb_2()
+                                .border_b_1()
+                                .border_color(theme.colors.border)
                                 .text_role(&theme, theme.typography.secondary)
                                 .text_color(theme.colors.text_muted)
                                 .child("Switch Tabs · Enter to select · Esc to cancel"),
@@ -581,9 +590,14 @@ impl crate::workspace::Workspace {
                     .flex()
                     .flex_1()
                     .min_w_0()
+                    .h(px(24.0))
                     .items_center()
                     .gap_1()
-                    .px_1()
+                    .px_2()
+                    .rounded(theme.sizes.input_radius)
+                    .bg(theme.input_background(false))
+                    .border_1()
+                    .border_color(theme.colors.border)
                     .overflow_x_hidden();
 
                 match path_label.as_deref() {
