@@ -13,6 +13,35 @@ use crate::runtime::ProgressThrottle;
 pub const TARGET_PIPELINE_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 pub const DEFAULT_WINDOW_CAPACITY: usize = 32;
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
+/// Reserve enough headroom for `SSH_FXP_WRITE` framing (type, request id,
+/// handle length + handle, offset, data length) so payload chunks stay under
+/// the server's `max_packet_len` even when `max_write_len` is close to it.
+const SFTP_PACKET_OVERHEAD_RESERVE: u64 = 512;
+
+fn negotiated_chunk_size(
+    direction: TransferDirection,
+    max_packet_len: u64,
+    max_read_len: u64,
+    max_write_len: u64,
+) -> u32 {
+    let mut chunk_size = DEFAULT_CHUNK_SIZE;
+    let limit = match direction {
+        TransferDirection::Download => max_read_len,
+        TransferDirection::Upload => max_write_len,
+    };
+    if limit > 0 {
+        chunk_size = limit.min(u64::from(DEFAULT_CHUNK_SIZE)) as u32;
+    }
+    if max_packet_len > 0 {
+        let packet_payload_cap = if max_packet_len > SFTP_PACKET_OVERHEAD_RESERVE {
+            max_packet_len - SFTP_PACKET_OVERHEAD_RESERVE
+        } else {
+            max_packet_len.saturating_sub(32).max(1)
+        };
+        chunk_size = chunk_size.min(packet_payload_cap.min(u64::from(u32::MAX)) as u32);
+    }
+    chunk_size.max(1)
+}
 
 /// Calculates the optimal sliding window capacity (number of concurrent in-flight chunks)
 /// to saturate the 8 MiB SSH transport channel window across high-latency networks.
@@ -94,7 +123,7 @@ pub(crate) async fn open_raw_sftp_session(
     direction: TransferDirection,
 ) -> Result<(Arc<RawSftpSession>, u32), UserFacingError> {
     let sftp_config = russh_sftp::client::Config {
-        max_packet_len: 262144,
+        max_packet_len: 262144 + 1024,
         max_concurrent_writes: 128,
         request_timeout_secs: 30,
     };
@@ -129,13 +158,12 @@ pub(crate) async fn open_raw_sftp_session(
                 "The server limits could not be read.",
             )
         })?;
-        let limit = match direction {
-            TransferDirection::Download => extension.max_read_len,
-            TransferDirection::Upload => extension.max_write_len,
-        };
-        if limit > 0 {
-            chunk_size = limit.min(DEFAULT_CHUNK_SIZE as u64) as u32;
-        }
+        chunk_size = negotiated_chunk_size(
+            direction,
+            extension.max_packet_len,
+            extension.max_read_len,
+            extension.max_write_len,
+        );
         raw.set_limits(russh_sftp::client::rawsession::Limits::from(extension));
     }
     Ok((Arc::new(raw), chunk_size))
@@ -947,5 +975,28 @@ mod tests {
         assert_eq!(optimal_window_capacity(32 * 1024), 128);
         // Large chunks (e.g. 1 MiB): clamped to lower bound of 16 chunks
         assert_eq!(optimal_window_capacity(1024 * 1024), 16);
+    }
+
+    #[test]
+    fn negotiated_chunk_size_respects_max_packet_len_headroom() {
+        // Servers like CLOUDBILITY-4.14 report max_write_len == 262144 but
+        // max_packet_len == 262161, leaving too little room for SSH_FXP_WRITE
+        // framing + handle. Chunk size must be capped below max_packet_len.
+        let szbl_upload = negotiated_chunk_size(TransferDirection::Upload, 262_161, 64_512, 262_144);
+        assert_eq!(szbl_upload, 262_161 - 512);
+        assert!(u64::from(szbl_upload) + 256 < 262_161);
+
+        let szbl_download =
+            negotiated_chunk_size(TransferDirection::Download, 262_161, 64_512, 262_144);
+        assert_eq!(szbl_download, 64_512);
+
+        // OpenSSH leaves >= 1024 bytes of packet headroom, so 256 KiB is kept.
+        let openssh_upload =
+            negotiated_chunk_size(TransferDirection::Upload, 262_144 + 1024, 262_144, 262_144);
+        assert_eq!(openssh_upload, DEFAULT_CHUNK_SIZE);
+
+        // Unspecified max_packet_len (0) falls back to max_write_len / default.
+        let unspecified = negotiated_chunk_size(TransferDirection::Upload, 0, 0, 131_072);
+        assert_eq!(unspecified, 131_072);
     }
 }

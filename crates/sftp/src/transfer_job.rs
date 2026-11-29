@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use macsftp_core::{
     AppEvent, ConflictDecision, ConflictPolicy, ConflictRequestId, ErrorCode, LocalPath,
     RemotePath, RenameStrategy, ResidualTempRecord, StartTransferCommand, Timestamp,
-    TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferFailure, TransferId,
+    TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferId,
     TransferJob, TransferPlanId, TransferPlanProgress, TransferProgress, TransferSnapshot,
     TransferState, TransferWarning, UserFacingError, is_bidi_or_control,
 };
@@ -649,7 +649,7 @@ fn local_download_destination(
 pub(crate) enum TransferJobOutcome {
     Completed,
     Skipped { reusable_session: bool },
-    Failed { retryable: bool },
+    Failed { error: UserFacingError },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -755,41 +755,34 @@ pub(crate) async fn run_transfer_job(
 
     let (terminal_event, outcome) = match result {
         Ok(()) => (
-            AppEvent::TransferCompleted {
+            Some(AppEvent::TransferCompleted {
                 transfer_id: job.id,
-            },
+            }),
             TransferJobOutcome::Completed,
         ),
         // A skipped special file never opened a handle, so the session stays
         // clean and the rest of the plan can keep using it.
         Err(error) if error.code == ErrorCode::UnsupportedFileType => (
-            AppEvent::TransferSkipped {
+            Some(AppEvent::TransferSkipped {
                 transfer_id: job.id,
-            },
+            }),
             TransferJobOutcome::Skipped {
                 reusable_session: true,
             },
         ),
         Err(error) if error.code == ErrorCode::Cancelled => (
-            AppEvent::TransferSkipped {
+            Some(AppEvent::TransferSkipped {
                 transfer_id: job.id,
-            },
+            }),
             TransferJobOutcome::Skipped {
                 reusable_session: skipped_during_conflict,
             },
         ),
-        Err(error) => {
-            let retryable = error.retryable;
-            (
-                AppEvent::TransferFailed(TransferFailure {
-                    transfer_id: job.id,
-                    error,
-                }),
-                TransferJobOutcome::Failed { retryable },
-            )
-        }
+        Err(error) => (None, TransferJobOutcome::Failed { error }),
     };
-    if let Err(error) = event_tx.send_async(terminal_event).await {
+    if let Some(terminal_event) = terminal_event
+        && let Err(error) = event_tx.send_async(terminal_event).await
+    {
         warn!(error = %error, "transfer terminal event dropped");
     }
     outcome
@@ -1193,17 +1186,28 @@ async fn upload_transfer(
             .rsplit_once('/')
             .map(|(parent, _)| parent)
             .unwrap_or("");
-        if !transfer_session.hardlink_commit_confirmed(commit_directory) {
-            verify_remote_hardlink(sftp, &temporary_destination, event_tx, job.id).await?;
+        if !transfer_session.hardlink_commit_confirmed(commit_directory)
+            && verify_remote_hardlink(sftp, &temporary_destination, event_tx, job.id).await?
+        {
             transfer_session.confirm_hardlink_commit(commit_directory.to_string());
         }
         remove_remote_destination(sftp, destination).await?;
     }
-    if let Err(error) = commit_remote_temp(sftp, &temporary_destination, destination).await {
-        cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id)).await;
-        return Err(error);
+    let commit_method = match commit_remote_temp(sftp, &temporary_destination, destination).await {
+        Ok(method) => method,
+        Err(error) => {
+            cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id)).await;
+            return Err(error);
+        }
+    };
+    match commit_method {
+        RemoteCommitMethod::Hardlink => {
+            cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id)).await;
+        }
+        RemoteCommitMethod::Rename => {
+            emit_residual_temp_cleared(event_tx, job.id, temporary_destination.as_str()).await;
+        }
     }
-    cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id)).await;
     preserve_upload_metadata(sftp, job, &metadata, event_tx).await;
     Ok(())
 }
@@ -1223,19 +1227,31 @@ fn remote_temporary_path(destination: &RemotePath, transfer_id: TransferId) -> R
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteCommitMethod {
+    Hardlink,
+    Rename,
+}
+
 async fn commit_remote_temp(
     sftp: &SftpSession,
     temporary: &RemotePath,
     destination: &RemotePath,
-) -> Result<(), UserFacingError> {
+) -> Result<RemoteCommitMethod, UserFacingError> {
     match sftp.hardlink(temporary.as_str(), destination.as_str()).await {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(UserFacingError::new(
-            ErrorCode::Unknown,
-            "Atomic upload is not supported",
-            "This server does not support the required atomic upload commit. Try another server or reconnect.",
-        )
-        .with_retryable(true)),
+        Ok(true) => Ok(RemoteCommitMethod::Hardlink),
+        Ok(false) => {
+            sftp.rename(temporary.as_str(), destination.as_str())
+                .await
+                .map(|()| RemoteCommitMethod::Rename)
+                .map_err(remote_destination_create_error)
+        }
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => {
+            sftp.rename(temporary.as_str(), destination.as_str())
+                .await
+                .map(|()| RemoteCommitMethod::Rename)
+                .map_err(remote_destination_create_error)
+        }
         Err(error) => Err(remote_destination_create_error(error)),
     }
 }
@@ -1245,7 +1261,7 @@ async fn verify_remote_hardlink(
     temporary: &RemotePath,
     event_tx: &flume::Sender<AppEvent>,
     transfer_id: TransferId,
-) -> Result<(), UserFacingError> {
+) -> Result<bool, UserFacingError> {
     let probe = RemotePath::new(format!("{}.commit-probe", temporary.as_str()));
     if !cleanup_remote_temp(sftp, &probe, event_tx, transfer_id, None).await {
         return Err(UserFacingError::new(
@@ -1258,7 +1274,7 @@ async fn verify_remote_hardlink(
     match sftp.hardlink(temporary.as_str(), probe.as_str()).await {
         Ok(true) => {
             if cleanup_remote_temp(sftp, &probe, event_tx, transfer_id, None).await {
-                Ok(())
+                Ok(true)
             } else {
                 Err(UserFacingError::new(
                     ErrorCode::Unknown,
@@ -1268,12 +1284,10 @@ async fn verify_remote_hardlink(
                 .with_retryable(true))
             }
         }
-        Ok(false) => Err(UserFacingError::new(
-            ErrorCode::Unknown,
-            "Atomic upload is not supported",
-            "This server does not support the required atomic upload commit. Try another server or reconnect.",
-        )
-        .with_retryable(true)),
+        Ok(false) => Ok(false),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => {
+            Ok(false)
+        }
         Err(error) => Err(transfer_error(
             ErrorCode::Unknown,
             "Atomic upload is not supported",
@@ -1688,16 +1702,14 @@ async fn commit_remote_temp_raw(
     raw: &RawSftpSession,
     temporary: &RemotePath,
     destination: &RemotePath,
-) -> Result<(), UserFacingError> {
+) -> Result<RemoteCommitMethod, UserFacingError> {
     match raw.hardlink(temporary.as_str(), destination.as_str()).await {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(RemoteCommitMethod::Hardlink),
         Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => {
-            Err(UserFacingError::new(
-                ErrorCode::Unknown,
-                "Atomic upload is not supported",
-                "This server does not support the required atomic upload commit. Try another server or reconnect.",
-            )
-            .with_retryable(true))
+            raw.rename(temporary.as_str(), destination.as_str())
+                .await
+                .map(|_| RemoteCommitMethod::Rename)
+                .map_err(remote_destination_create_error)
         }
         Err(error) => Err(remote_destination_create_error(error)),
     }
@@ -1708,7 +1720,7 @@ async fn verify_remote_hardlink_raw(
     temporary: &RemotePath,
     event_tx: &flume::Sender<AppEvent>,
     transfer_id: TransferId,
-) -> Result<(), UserFacingError> {
+) -> Result<bool, UserFacingError> {
     let probe = RemotePath::new(format!("{}.commit-probe", temporary.as_str()));
     if !cleanup_remote_temp_raw(raw, &probe, event_tx, transfer_id, None).await {
         return Err(UserFacingError::new(
@@ -1721,7 +1733,7 @@ async fn verify_remote_hardlink_raw(
     match raw.hardlink(temporary.as_str(), probe.as_str()).await {
         Ok(_) => {
             if cleanup_remote_temp_raw(raw, &probe, event_tx, transfer_id, None).await {
-                Ok(())
+                Ok(true)
             } else {
                 Err(UserFacingError::new(
                     ErrorCode::Unknown,
@@ -1732,12 +1744,7 @@ async fn verify_remote_hardlink_raw(
             }
         }
         Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => {
-            Err(UserFacingError::new(
-                ErrorCode::Unknown,
-                "Atomic upload is not supported",
-                "This server does not support the required atomic upload commit. Try another server or reconnect.",
-            )
-            .with_retryable(true))
+            Ok(false)
         }
         Err(error) => Err(transfer_error(
             ErrorCode::Unknown,
@@ -1957,17 +1964,31 @@ async fn upload_single_file_pipelined(
             .rsplit_once('/')
             .map(|(parent, _)| parent)
             .unwrap_or("");
-        if !transfer_session.hardlink_commit_confirmed(commit_directory) {
-            verify_remote_hardlink_raw(raw, &temporary_destination, event_tx, job.id).await?;
+        if !transfer_session.hardlink_commit_confirmed(commit_directory)
+            && verify_remote_hardlink_raw(raw, &temporary_destination, event_tx, job.id).await?
+        {
             transfer_session.confirm_hardlink_commit(commit_directory.to_string());
         }
         remove_remote_destination_raw(raw, destination).await?;
     }
-    if let Err(error) = commit_remote_temp_raw(raw, &temporary_destination, destination).await {
-        cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id)).await;
-        return Err(error);
+    let commit_method =
+        match commit_remote_temp_raw(raw, &temporary_destination, destination).await {
+            Ok(method) => method,
+            Err(error) => {
+                cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id))
+                    .await;
+                return Err(error);
+            }
+        };
+    match commit_method {
+        RemoteCommitMethod::Hardlink => {
+            cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id))
+                .await;
+        }
+        RemoteCommitMethod::Rename => {
+            emit_residual_temp_cleared(event_tx, job.id, temporary_destination.as_str()).await;
+        }
     }
-    cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id)).await;
     preserve_upload_metadata_raw(raw, job, &metadata, event_tx).await;
     Ok(())
 }

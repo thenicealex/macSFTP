@@ -28,7 +28,11 @@ pub(crate) const MAX_CONCURRENT_PER_PLAN: usize = 8;
 /// leaves room for it and keeps a tenth slot free for anything the server
 /// opens on its side; more transfer channels than this make channel opens fail
 /// on servers that keep the default.
-const MAX_CHANNELS_PER_CONNECTION: usize = 9;
+#[cfg(test)]
+const MAX_CHANNELS_PER_CONNECTION: usize = crate::pool::DEFAULT_MAX_CHANNELS_PER_CONNECTION;
+/// Maximum number of times a job may be automatically re-queued after
+/// reducing per-connection channel concurrency on a concurrent failure.
+const MAX_CONCURRENCY_BACKOFF_RETRIES: u8 = 2;
 /// Idle sessions held per plan. Jobs of one plan run at most
 /// [`MAX_CONCURRENT_PER_PLAN`] at a time, so keeping that many is all a later
 /// job can use; the rest are closed instead of pinning server processes.
@@ -88,6 +92,7 @@ pub(crate) struct QueuedTransfer {
     connection: Arc<SharedConnection>,
     plan_id: TransferPlanId,
     job: TransferJob,
+    backoff_retries: u8,
 }
 
 struct RunningTransfer {
@@ -98,6 +103,10 @@ struct RunningTransfer {
 struct CompletedTransfer {
     transfer_id: TransferId,
     retry_route: Option<RetryRoute>,
+    /// Set when a job failed under multi-channel concurrency and was
+    /// automatically re-queued at a lower per-connection channel cap.
+    auto_requeue: Option<QueuedTransfer>,
+    trimmed_channel_cap: Option<usize>,
     /// Set when the job finished cleanly and its session can serve later jobs
     /// of the same plan.
     reusable_session: Option<Arc<TransferSessionSlot>>,
@@ -523,6 +532,7 @@ impl TransferManager {
                 connection: connection.clone(),
                 plan_id,
                 job,
+                backoff_retries: 0,
             });
         }
         let skipped_any = !skipped.is_empty();
@@ -616,6 +626,14 @@ impl TransferManager {
             self.retry_routes.insert(completed.transfer_id, route);
         } else {
             self.retry_routes.remove(&completed.transfer_id);
+        }
+        if let (Some(plan_id), Some(_cap)) = (completed_plan_id, completed.trimmed_channel_cap) {
+            // Drop cached idle sessions from the failed concurrent wave so
+            // re-queued jobs open fresh channels under the lower cap.
+            self.idle_sessions.remove(&plan_id);
+        }
+        if let Some(queued) = completed.auto_requeue {
+            self.push_pending(queued);
         }
         if let (Some(plan_id), Some(session)) = (completed_plan_id, completed.reusable_session) {
             self.return_idle_session(plan_id, session);
@@ -726,8 +744,11 @@ impl TransferManager {
         if running >= MAX_CONCURRENT_PER_PLAN {
             return false;
         }
-        if queued.connection.active_channels.load(Ordering::Relaxed) >= MAX_CHANNELS_PER_CONNECTION
-        {
+        let channel_cap = queued
+            .connection
+            .max_transfer_channels
+            .load(Ordering::Relaxed);
+        if queued.connection.active_channels.load(Ordering::Relaxed) >= channel_cap {
             return false;
         }
         if queued.job.direction != TransferDirection::Download {
@@ -853,10 +874,11 @@ impl TransferManager {
             let connection = queued.connection;
             let retry_connection = connection.clone();
             let retry_job = job.clone();
+            let backoff_retries = queued.backoff_retries;
             let plan_id = queued.plan_id;
             let idle_session = self.take_idle_session(plan_id, job.direction);
             let facts = self.plan_facts.entry(plan_id).or_default().clone();
-            connection.active_channels.fetch_add(1, Ordering::Relaxed);
+            let active_at_start = connection.active_channels.fetch_add(1, Ordering::Relaxed) + 1;
             std::mem::drop(tokio::spawn(async move {
                 // Opening a transfer channel costs several round trips (channel
                 // open, subsystem, SFTP init, limits). Awaiting it here would
@@ -870,34 +892,22 @@ impl TransferManager {
                     None => match open_transfer_session(&connection.handle, job.direction).await {
                         Ok(session) => Arc::new(TransferSessionSlot::with_facts(session, facts)),
                         Err(error) => {
-                            let retryable = error.retryable;
-                            if let Err(send_error) = event_tx
-                                .send_async(AppEvent::TransferFailed(TransferFailure {
-                                    transfer_id,
-                                    error,
-                                }))
-                                .await
-                            {
-                                warn!(error = %send_error, "transfer channel failure event dropped");
-                            }
                             connection.active_channels.fetch_sub(1, Ordering::Relaxed);
                             if let Ok(mut last_used) = connection.last_used.lock() {
                                 *last_used = std::time::Instant::now();
                             }
-                            let retry_route = retryable.then_some(RetryRoute {
-                                connection_key: retry_connection.connection_key.clone(),
-                                connection: Arc::downgrade(&retry_connection),
+                            let completed = finish_failed_transfer(
+                                &event_tx,
+                                &retry_connection,
                                 plan_id,
-                                job: retry_job,
-                            });
-                            if let Err(send_error) = complete_tx
-                                .send_async(CompletedTransfer {
-                                    transfer_id,
-                                    retry_route,
-                                    reusable_session: None,
-                                })
-                                .await
-                            {
+                                retry_job,
+                                backoff_retries,
+                                active_at_start,
+                                cancel.is_cancelled(),
+                                error,
+                            )
+                            .await;
+                            if let Err(send_error) = complete_tx.send_async(completed).await {
                                 warn!(
                                     error = %send_error,
                                     "transfer completion bookkeeping dropped"
@@ -912,7 +922,7 @@ impl TransferManager {
                     job,
                     plan_id,
                     event_tx.clone(),
-                    cancel,
+                    cancel.clone(),
                     conflict_context,
                     connection_key,
                     may_clear_destination,
@@ -922,35 +932,119 @@ impl TransferManager {
                 if let Ok(mut last_used) = connection.last_used.lock() {
                     *last_used = std::time::Instant::now();
                 }
-                let retry_route = matches!(outcome, TransferJobOutcome::Failed { retryable: true })
-                    .then_some(RetryRoute {
-                        connection_key: retry_connection.connection_key.clone(),
-                        connection: Arc::downgrade(&retry_connection),
-                        plan_id,
-                        job: retry_job,
-                    });
-                // A reusable upload conflict skip happens before file I/O.
-                // Other cancellations or failures may leave requests in flight.
-                let reusable_session = matches!(
-                    outcome,
-                    TransferJobOutcome::Completed
-                        | TransferJobOutcome::Skipped {
-                            reusable_session: true
-                        }
-                )
-                .then_some(transfer_session);
-                if let Err(error) = complete_tx
-                    .send_async(CompletedTransfer {
+                let completed = match outcome {
+                    TransferJobOutcome::Failed { error } => {
+                        finish_failed_transfer(
+                            &event_tx,
+                            &retry_connection,
+                            plan_id,
+                            retry_job,
+                            backoff_retries,
+                            active_at_start,
+                            cancel.is_cancelled(),
+                            error,
+                        )
+                        .await
+                    }
+                    TransferJobOutcome::Completed => CompletedTransfer {
                         transfer_id,
-                        retry_route,
-                        reusable_session,
-                    })
-                    .await
-                {
+                        retry_route: None,
+                        auto_requeue: None,
+                        trimmed_channel_cap: None,
+                        reusable_session: Some(transfer_session),
+                    },
+                    TransferJobOutcome::Skipped { reusable_session } => CompletedTransfer {
+                        transfer_id,
+                        retry_route: None,
+                        auto_requeue: None,
+                        trimmed_channel_cap: None,
+                        reusable_session: reusable_session.then_some(transfer_session),
+                    },
+                };
+                if let Err(error) = complete_tx.send_async(completed).await {
                     warn!(error = %error, "transfer completion bookkeeping dropped");
                 }
             }));
         }
+    }
+}
+
+fn is_concurrency_sensitive_error(error: &macsftp_core::UserFacingError) -> bool {
+    error.retryable && matches!(error.code, ErrorCode::ChannelClosed | ErrorCode::Unknown)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_failed_transfer(
+    event_tx: &flume::Sender<AppEvent>,
+    connection: &Arc<SharedConnection>,
+    plan_id: TransferPlanId,
+    job: TransferJob,
+    backoff_retries: u8,
+    active_at_start: usize,
+    cancelled: bool,
+    error: macsftp_core::UserFacingError,
+) -> CompletedTransfer {
+    let transfer_id = job.id;
+    let reduced = if !cancelled
+        && active_at_start > 1
+        && is_concurrency_sensitive_error(&error)
+    {
+        connection.reduce_transfer_concurrency(active_at_start)
+    } else {
+        None
+    };
+    if let Some(new_cap) = reduced {
+        warn!(
+            target: "macsftp_sftp::transfer",
+            host_port = %connection.host_port_string,
+            active_at_start,
+            new_cap,
+            "reduced per-connection transfer channel concurrency after concurrent failure"
+        );
+    }
+    let current_cap = connection.max_transfer_channels.load(Ordering::Acquire);
+    let can_auto_requeue = !cancelled
+        && backoff_retries < MAX_CONCURRENCY_BACKOFF_RETRIES
+        && active_at_start > 1
+        && current_cap < active_at_start
+        && is_concurrency_sensitive_error(&error);
+    if can_auto_requeue {
+        return CompletedTransfer {
+            transfer_id,
+            retry_route: None,
+            auto_requeue: Some(QueuedTransfer {
+                connection: Arc::clone(connection),
+                plan_id,
+                job,
+                backoff_retries: backoff_retries + 1,
+            }),
+            trimmed_channel_cap: reduced.or(Some(current_cap)),
+            reusable_session: None,
+        };
+    }
+
+    let retryable = error.retryable;
+    if let Err(send_error) = event_tx
+        .send_async(AppEvent::TransferFailed(TransferFailure {
+            transfer_id,
+            error,
+        }))
+        .await
+    {
+        warn!(error = %send_error, "transfer failure event dropped");
+    }
+    let retry_route = retryable.then_some(RetryRoute {
+        connection_key: connection.connection_key.clone(),
+        connection: Arc::downgrade(connection),
+        plan_id,
+        job,
+    });
+    CompletedTransfer {
+        transfer_id,
+        retry_route,
+        auto_requeue: None,
+        trimmed_channel_cap: reduced,
+        reusable_session: None,
     }
 }
 
@@ -1358,6 +1452,8 @@ mod tests {
         manager.handle_completed(CompletedTransfer {
             transfer_id: TransferId(1),
             retry_route: None,
+            auto_requeue: None,
+            trimmed_channel_cap: None,
             reusable_session: None,
         });
 
@@ -1376,6 +1472,8 @@ mod tests {
         manager.handle_completed(CompletedTransfer {
             transfer_id: TransferId(2),
             retry_route: None,
+            auto_requeue: None,
+            trimmed_channel_cap: None,
             reusable_session: None,
         });
 
@@ -1431,6 +1529,8 @@ mod tests {
         manager.handle_completed(CompletedTransfer {
             transfer_id: TransferId(1),
             retry_route: Some(retry),
+            auto_requeue: None,
+            trimmed_channel_cap: None,
             reusable_session: None,
         });
 
@@ -1896,6 +1996,7 @@ mod tests {
             connection: connection.clone(),
             plan_id,
             job: dummy_job(7, TransferDirection::Upload),
+            backoff_retries: 0,
         });
         manager.cleanup_plan_if_idle(plan_id);
         assert!(
@@ -2038,5 +2139,104 @@ mod tests {
         let item_plan_2 = &manager.pending[pos_plan_2];
         assert_eq!(item_plan_2.plan_id, plan_upload);
         assert_eq!(item_plan_2.job.id, TransferId(4000));
+    }
+
+    #[tokio::test]
+    async fn adaptive_concurrency_reduction_caps_channels_and_trims_idle_sessions() {
+        let Some(server) = SshTestServer::spawn() else {
+            return;
+        };
+        let connection = connect_test_server(&server).await;
+        assert_eq!(
+            connection.max_transfer_channels.load(Ordering::Relaxed),
+            MAX_CHANNELS_PER_CONNECTION
+        );
+
+        // Single-channel failure must not reduce concurrency.
+        assert_eq!(connection.reduce_transfer_concurrency(1), None);
+        assert_eq!(
+            connection.max_transfer_channels.load(Ordering::Relaxed),
+            MAX_CHANNELS_PER_CONNECTION
+        );
+
+        // Failure under 4 active channels halves to 2, then 1, then stops.
+        assert_eq!(connection.reduce_transfer_concurrency(4), Some(2));
+        assert_eq!(connection.reduce_transfer_concurrency(3), Some(1));
+        assert_eq!(connection.reduce_transfer_concurrency(2), None);
+
+        let (event_tx, _event_rx) = flume::bounded(32);
+        let next_conflict_id = Arc::new(AtomicU64::new(1));
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, next_conflict_id, cm);
+
+        let plan_id = TransferPlanId(99);
+        manager
+            .enqueue_for_test(
+                connection.clone(),
+                plan_id,
+                vec![dummy_job(1, TransferDirection::Upload)],
+                false,
+            )
+            .await;
+
+        connection.active_channels.store(1, Ordering::Relaxed);
+        assert_eq!(
+            manager.next_queued_position(),
+            None,
+            "reduced max_transfer_channels=1 must block starting a second channel"
+        );
+        connection.active_channels.store(0, Ordering::Relaxed);
+        assert_eq!(
+            manager.next_queued_position(),
+            Some(0),
+            "reduced max_transfer_channels=1 must still allow 1 channel when idle"
+        );
+
+        // Idle sessions for the plan are trimmed to the new cap.
+        let s1 = Arc::new(TransferSessionSlot::new(
+            open_transfer_session(&connection.handle, TransferDirection::Upload)
+                .await
+                .expect("open s1"),
+        ));
+        let s2 = Arc::new(TransferSessionSlot::new(
+            open_transfer_session(&connection.handle, TransferDirection::Upload)
+                .await
+                .expect("open s2"),
+        ));
+        manager.return_idle_session(plan_id, s1);
+        manager.return_idle_session(plan_id, s2);
+        assert_eq!(
+            manager
+                .idle_sessions
+                .get(&plan_id)
+                .map(Vec::len)
+                .unwrap_or(0),
+            2
+        );
+
+        manager.running.insert(
+            TransferId(999),
+            RunningTransfer {
+                plan_id,
+                cancel: CancellationToken::new(),
+            },
+        );
+        manager.running_per_plan.insert(plan_id, 1);
+        manager.handle_completed(CompletedTransfer {
+            transfer_id: TransferId(999),
+            retry_route: None,
+            auto_requeue: None,
+            trimmed_channel_cap: Some(1),
+            reusable_session: None,
+        });
+        assert_eq!(
+            manager
+                .idle_sessions
+                .get(&plan_id)
+                .map(Vec::len)
+                .unwrap_or(0),
+            0,
+            "idle sessions must be cleared when channel cap is reduced"
+        );
     }
 }

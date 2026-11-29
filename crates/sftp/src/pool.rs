@@ -22,17 +22,48 @@ use crate::physical_connection::{
 use crate::session_actor::HostTrustConfig;
 use crate::trust::TrustRegistry;
 
+pub(crate) const DEFAULT_MAX_CHANNELS_PER_CONNECTION: usize = 9;
+
 pub struct SharedConnection {
     pub connection_key: ConnectionKey,
     pub handle: client::Handle<ClientHandler>,
     pub remote_root: String,
     pub host_port_string: String,
     pub active_channels: AtomicUsize,
+    pub max_transfer_channels: AtomicUsize,
     pub last_used: Mutex<Instant>,
     pub connection_lost: CancellationToken,
     /// Classified cause of the physical drop, recorded by the russh
     /// handler before `connection_lost` fires (see `ClientHandler`).
     pub disconnect_cause: Arc<std::sync::Mutex<Option<PhysicalDisconnectCause>>>,
+}
+
+impl SharedConnection {
+    /// Halve the per-connection transfer channel cap (down to 1) when a
+    /// concurrent channel or SFTP request fails under multi-channel load.
+    /// Returns `Some(new_cap)` if the cap was lowered.
+    pub fn reduce_transfer_concurrency(&self, observed_channels: usize) -> Option<usize> {
+        if observed_channels <= 1 {
+            return None;
+        }
+        let mut next_cap = 1;
+        let updated = self.max_transfer_channels.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |current| {
+                if current <= 1 {
+                    return None;
+                }
+                let target = (observed_channels / 2).min(current / 2).max(1);
+                if target >= current {
+                    return None;
+                }
+                next_cap = target;
+                Some(target)
+            },
+        );
+        updated.ok().map(|_| next_cap)
+    }
 }
 
 impl std::fmt::Debug for SharedConnection {
@@ -332,6 +363,7 @@ impl ConnectionManager {
                     remote_root: root,
                     host_port_string: format!("{}:{}", settings.host, settings.port),
                     active_channels: AtomicUsize::new(0),
+                    max_transfer_channels: AtomicUsize::new(DEFAULT_MAX_CHANNELS_PER_CONNECTION),
                     last_used: Mutex::new(Instant::now()),
                     connection_lost,
                     disconnect_cause,

@@ -191,12 +191,20 @@ impl PipelinedUploadWriter {
                             "The remote file could not be written.",
                             format!("Server status code: {:?}", status.status_code),
                         )),
-                        Err(error) => Err(transfer_error(
-                            ErrorCode::Unknown,
-                            "Transfer Write Failed",
-                            "The remote file could not be written.",
-                            crate::session_actor::sftp_status_guidance(&error),
-                        )),
+                        Err(error) => {
+                            warn!(
+                                target: "macsftp_sftp::transfer",
+                                error = %error,
+                                chunk_size = len,
+                                "pipelined upload chunk write failed"
+                            );
+                            Err(transfer_error(
+                                ErrorCode::Unknown,
+                                "Transfer Write Failed",
+                                "The remote file could not be written.",
+                                crate::session_actor::sftp_status_guidance(&error),
+                            ))
+                        }
                     },
                 }
             });
