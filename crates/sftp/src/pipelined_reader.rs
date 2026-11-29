@@ -17,6 +17,7 @@ pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 /// handle length + handle, offset, data length) so payload chunks stay under
 /// the server's `max_packet_len` even when `max_write_len` is close to it.
 const SFTP_PACKET_OVERHEAD_RESERVE: u64 = 512;
+const TRANSFER_CHANNEL_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn negotiated_chunk_size(
     direction: TransferDirection,
@@ -118,10 +119,16 @@ async fn emit_transfer_progress(
         })
 }
 
+fn requires_single_transfer_channel(max_packet_len: u64, max_write_len: u64) -> bool {
+    max_packet_len > 0
+        && max_write_len > 0
+        && max_packet_len < max_write_len.saturating_add(SFTP_PACKET_OVERHEAD_RESERVE)
+}
+
 pub(crate) async fn open_raw_sftp_session(
     channel: russh::Channel<russh::client::Msg>,
     direction: TransferDirection,
-) -> Result<(Arc<RawSftpSession>, u32), UserFacingError> {
+) -> Result<(Arc<RawSftpSession>, u32, bool), UserFacingError> {
     let sftp_config = russh_sftp::client::Config {
         max_packet_len: 262144 + 1024,
         max_concurrent_writes: 128,
@@ -141,6 +148,7 @@ pub(crate) async fn open_raw_sftp_session(
         )
     })?;
     let mut chunk_size = DEFAULT_CHUNK_SIZE;
+    let mut single_channel_only = false;
     if version
         .extensions
         .get("limits@openssh.com")
@@ -164,44 +172,74 @@ pub(crate) async fn open_raw_sftp_session(
             extension.max_read_len,
             extension.max_write_len,
         );
+        single_channel_only =
+            requires_single_transfer_channel(extension.max_packet_len, extension.max_write_len);
         raw.set_limits(russh_sftp::client::rawsession::Limits::from(extension));
     }
-    Ok((Arc::new(raw), chunk_size))
+    Ok((Arc::new(raw), chunk_size, single_channel_only))
 }
 
 pub(crate) async fn open_transfer_raw_sftp(
     handle: &russh::client::Handle<crate::physical_connection::ClientHandler>,
     direction: TransferDirection,
-) -> Result<(Arc<RawSftpSession>, u32), UserFacingError> {
-    let channel = handle.channel_open_session().await.map_err(|error| {
-        warn!(
-            target: "macsftp_sftp::transfer",
-            failure = crate::physical_connection::TransportFailureKind::from_russh_error(&error).as_str(),
-            "failed to open SSH session channel for raw transfer; technical detail redacted"
-        );
-        transfer_error(
-            ErrorCode::ChannelClosed,
-            "Transfer Couldn’t Start",
-            "The transfer connection couldn’t open. Reconnect and try again.",
-            "The SSH session channel could not be opened.",
-        )
-    })?;
-    channel
-        .request_subsystem(true, "sftp")
+) -> Result<(Arc<RawSftpSession>, u32, bool), UserFacingError> {
+    let channel = tokio::time::timeout(TRANSFER_CHANNEL_SETUP_TIMEOUT, handle.channel_open_session())
         .await
-        .map_err(|error| {
+        .map_err(|_| {
             warn!(
                 target: "macsftp_sftp::transfer",
-                failure = crate::physical_connection::TransportFailureKind::from_russh_error(&error).as_str(),
-                "server rejected SFTP subsystem request for raw transfer; technical detail redacted"
+                "timed out opening SSH session channel for raw transfer"
             );
             transfer_error(
                 ErrorCode::ChannelClosed,
                 "Transfer Couldn’t Start",
-                "The server rejected the SFTP subsystem for this transfer.",
-                "The server rejected the SFTP subsystem.",
+                "Opening the transfer connection timed out. Reconnect and try again.",
+                "Timed out opening the SSH session channel.",
+            )
+        })?
+        .map_err(|error| {
+            warn!(
+                target: "macsftp_sftp::transfer",
+                failure = crate::physical_connection::TransportFailureKind::from_russh_error(&error).as_str(),
+                "failed to open SSH session channel for raw transfer; technical detail redacted"
+            );
+            transfer_error(
+                ErrorCode::ChannelClosed,
+                "Transfer Couldn’t Start",
+                "The transfer connection couldn’t open. Reconnect and try again.",
+                "The SSH session channel could not be opened.",
             )
         })?;
+    tokio::time::timeout(
+        TRANSFER_CHANNEL_SETUP_TIMEOUT,
+        channel.request_subsystem(true, "sftp"),
+    )
+    .await
+    .map_err(|_| {
+        warn!(
+            target: "macsftp_sftp::transfer",
+            "timed out requesting SFTP subsystem for raw transfer"
+        );
+        transfer_error(
+            ErrorCode::ChannelClosed,
+            "Transfer Couldn’t Start",
+            "Starting the SFTP transfer session timed out. Reconnect and try again.",
+            "Timed out requesting the SFTP subsystem.",
+        )
+    })?
+    .map_err(|error| {
+        warn!(
+            target: "macsftp_sftp::transfer",
+            failure = crate::physical_connection::TransportFailureKind::from_russh_error(&error).as_str(),
+            "server rejected SFTP subsystem request for raw transfer; technical detail redacted"
+        );
+        transfer_error(
+            ErrorCode::ChannelClosed,
+            "Transfer Couldn’t Start",
+            "The server rejected the SFTP subsystem for this transfer.",
+            "The server rejected the SFTP subsystem.",
+        )
+    })?;
     open_raw_sftp_session(channel, direction).await
 }
 
@@ -982,7 +1020,8 @@ mod tests {
         // Servers like CLOUDBILITY-4.14 report max_write_len == 262144 but
         // max_packet_len == 262161, leaving too little room for SSH_FXP_WRITE
         // framing + handle. Chunk size must be capped below max_packet_len.
-        let szbl_upload = negotiated_chunk_size(TransferDirection::Upload, 262_161, 64_512, 262_144);
+        let szbl_upload =
+            negotiated_chunk_size(TransferDirection::Upload, 262_161, 64_512, 262_144);
         assert_eq!(szbl_upload, 262_161 - 512);
         assert!(u64::from(szbl_upload) + 256 < 262_161);
 
@@ -998,5 +1037,12 @@ mod tests {
         // Unspecified max_packet_len (0) falls back to max_write_len / default.
         let unspecified = negotiated_chunk_size(TransferDirection::Upload, 0, 0, 131_072);
         assert_eq!(unspecified, 131_072);
+    }
+
+    #[test]
+    fn tight_packet_headroom_flags_single_transfer_channel() {
+        assert!(requires_single_transfer_channel(262_161, 262_144));
+        assert!(!requires_single_transfer_channel(262_144 + 1024, 262_144));
+        assert!(!requires_single_transfer_channel(0, 262_144));
     }
 }

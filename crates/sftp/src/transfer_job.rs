@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use macsftp_core::{
     AppEvent, ConflictDecision, ConflictPolicy, ConflictRequestId, ErrorCode, LocalPath,
     RemotePath, RenameStrategy, ResidualTempRecord, StartTransferCommand, Timestamp,
-    TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferId,
-    TransferJob, TransferPlanId, TransferPlanProgress, TransferProgress, TransferSnapshot,
-    TransferState, TransferWarning, UserFacingError, is_bidi_or_control,
+    TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferId, TransferJob,
+    TransferPlanId, TransferPlanProgress, TransferProgress, TransferSnapshot, TransferState,
+    TransferWarning, UserFacingError, is_bidi_or_control,
 };
 use russh::client;
 use russh_sftp::client::error::Error as SftpError;
@@ -277,14 +277,17 @@ impl TransferSession {
 pub(crate) async fn open_transfer_session(
     handle: &client::Handle<crate::physical_connection::ClientHandler>,
     direction: macsftp_core::TransferDirection,
-) -> Result<TransferSession, UserFacingError> {
-    let (raw, chunk_size) =
+) -> Result<(TransferSession, bool), UserFacingError> {
+    let (raw, chunk_size, single_channel_only) =
         crate::pipelined_reader::open_transfer_raw_sftp(handle, direction).await?;
-    Ok(TransferSession::Raw {
-        session: raw,
-        chunk_size,
-        direction,
-    })
+    Ok((
+        TransferSession::Raw {
+            session: raw,
+            chunk_size,
+            direction,
+        },
+        single_channel_only,
+    ))
 }
 
 /// Stream a remote download plan from a dedicated SFTP channel. Planning
@@ -1238,20 +1241,21 @@ async fn commit_remote_temp(
     temporary: &RemotePath,
     destination: &RemotePath,
 ) -> Result<RemoteCommitMethod, UserFacingError> {
-    match sftp.hardlink(temporary.as_str(), destination.as_str()).await {
+    match sftp
+        .hardlink(temporary.as_str(), destination.as_str())
+        .await
+    {
         Ok(true) => Ok(RemoteCommitMethod::Hardlink),
-        Ok(false) => {
-            sftp.rename(temporary.as_str(), destination.as_str())
-                .await
-                .map(|()| RemoteCommitMethod::Rename)
-                .map_err(remote_destination_create_error)
-        }
-        Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => {
-            sftp.rename(temporary.as_str(), destination.as_str())
-                .await
-                .map(|()| RemoteCommitMethod::Rename)
-                .map_err(remote_destination_create_error)
-        }
+        Ok(false) => sftp
+            .rename(temporary.as_str(), destination.as_str())
+            .await
+            .map(|()| RemoteCommitMethod::Rename)
+            .map_err(remote_destination_create_error),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => sftp
+            .rename(temporary.as_str(), destination.as_str())
+            .await
+            .map(|()| RemoteCommitMethod::Rename)
+            .map_err(remote_destination_create_error),
         Err(error) => Err(remote_destination_create_error(error)),
     }
 }
@@ -1705,12 +1709,11 @@ async fn commit_remote_temp_raw(
 ) -> Result<RemoteCommitMethod, UserFacingError> {
     match raw.hardlink(temporary.as_str(), destination.as_str()).await {
         Ok(_) => Ok(RemoteCommitMethod::Hardlink),
-        Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => {
-            raw.rename(temporary.as_str(), destination.as_str())
-                .await
-                .map(|_| RemoteCommitMethod::Rename)
-                .map_err(remote_destination_create_error)
-        }
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => raw
+            .rename(temporary.as_str(), destination.as_str())
+            .await
+            .map(|_| RemoteCommitMethod::Rename)
+            .map_err(remote_destination_create_error),
         Err(error) => Err(remote_destination_create_error(error)),
     }
 }
@@ -1971,15 +1974,15 @@ async fn upload_single_file_pipelined(
         }
         remove_remote_destination_raw(raw, destination).await?;
     }
-    let commit_method =
-        match commit_remote_temp_raw(raw, &temporary_destination, destination).await {
-            Ok(method) => method,
-            Err(error) => {
-                cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id))
-                    .await;
-                return Err(error);
-            }
-        };
+    let commit_method = match commit_remote_temp_raw(raw, &temporary_destination, destination).await
+    {
+        Ok(method) => method,
+        Err(error) => {
+            cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id))
+                .await;
+            return Err(error);
+        }
+    };
     match commit_method {
         RemoteCommitMethod::Hardlink => {
             cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id))

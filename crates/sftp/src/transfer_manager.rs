@@ -890,7 +890,14 @@ impl TransferManager {
                 let transfer_session = match idle_session {
                     Some(session) => session,
                     None => match open_transfer_session(&connection.handle, job.direction).await {
-                        Ok(session) => Arc::new(TransferSessionSlot::with_facts(session, facts)),
+                        Ok((session, single_channel_only)) => {
+                            if single_channel_only {
+                                connection.cap_transfer_concurrency(
+                                    crate::pool::MIN_CHANNELS_PER_CONNECTION,
+                                );
+                            }
+                            Arc::new(TransferSessionSlot::with_facts(session, facts))
+                        }
                         Err(error) => {
                             connection.active_channels.fetch_sub(1, Ordering::Relaxed);
                             if let Ok(mut last_used) = connection.last_used.lock() {
@@ -946,13 +953,16 @@ impl TransferManager {
                         )
                         .await
                     }
-                    TransferJobOutcome::Completed => CompletedTransfer {
-                        transfer_id,
-                        retry_route: None,
-                        auto_requeue: None,
-                        trimmed_channel_cap: None,
-                        reusable_session: Some(transfer_session),
-                    },
+                    TransferJobOutcome::Completed => {
+                        connection.record_transfer_success();
+                        CompletedTransfer {
+                            transfer_id,
+                            retry_route: None,
+                            auto_requeue: None,
+                            trimmed_channel_cap: None,
+                            reusable_session: Some(transfer_session),
+                        }
+                    }
                     TransferJobOutcome::Skipped { reusable_session } => CompletedTransfer {
                         transfer_id,
                         retry_route: None,
@@ -986,7 +996,7 @@ async fn finish_failed_transfer(
 ) -> CompletedTransfer {
     let transfer_id = job.id;
     let reduced = if !cancelled
-        && active_at_start > 1
+        && active_at_start > crate::pool::MIN_CHANNELS_PER_CONNECTION
         && is_concurrency_sensitive_error(&error)
     {
         connection.reduce_transfer_concurrency(active_at_start)
@@ -1005,7 +1015,7 @@ async fn finish_failed_transfer(
     let current_cap = connection.max_transfer_channels.load(Ordering::Acquire);
     let can_auto_requeue = !cancelled
         && backoff_retries < MAX_CONCURRENCY_BACKOFF_RETRIES
-        && active_at_start > 1
+        && active_at_start > crate::pool::MIN_CHANNELS_PER_CONNECTION
         && current_cap < active_at_start
         && is_concurrency_sensitive_error(&error);
     if can_auto_requeue {
@@ -1964,7 +1974,7 @@ mod tests {
         let cm = Arc::new(ConnectionManager::new());
         let mut manager = TransferManager::new_for_test(event_tx, next_conflict_id, cm);
 
-        let upload = open_transfer_session(&connection.handle, TransferDirection::Upload)
+        let (upload, _) = open_transfer_session(&connection.handle, TransferDirection::Upload)
             .await
             .expect("upload session should open against the test server");
         let session = Arc::new(TransferSessionSlot::new(upload));
@@ -2034,6 +2044,9 @@ mod tests {
             )
             .await;
 
+        connection
+            .max_transfer_channels
+            .store(MAX_CHANNELS_PER_CONNECTION, Ordering::Relaxed);
         connection
             .active_channels
             .store(MAX_CHANNELS_PER_CONNECTION, Ordering::Relaxed);
@@ -2149,20 +2162,39 @@ mod tests {
         let connection = connect_test_server(&server).await;
         assert_eq!(
             connection.max_transfer_channels.load(Ordering::Relaxed),
+            crate::pool::MIN_CHANNELS_PER_CONNECTION,
+            "new connections start with slow-start cap of 2 (1 browsing + 1 transfer)"
+        );
+        assert_eq!(
+            connection.transfer_channel_ceiling.load(Ordering::Relaxed),
             MAX_CHANNELS_PER_CONNECTION
         );
 
-        // Single-channel failure must not reduce concurrency.
-        assert_eq!(connection.reduce_transfer_concurrency(1), None);
+        // Slow-start ramps 2 -> 4 -> 8 -> 9 on success.
+        connection.record_transfer_success();
+        assert_eq!(connection.max_transfer_channels.load(Ordering::Relaxed), 4);
+        connection.record_transfer_success();
+        assert_eq!(connection.max_transfer_channels.load(Ordering::Relaxed), 8);
+        connection.record_transfer_success();
         assert_eq!(
             connection.max_transfer_channels.load(Ordering::Relaxed),
             MAX_CHANNELS_PER_CONNECTION
         );
 
-        // Failure under 4 active channels halves to 2, then 1, then stops.
-        assert_eq!(connection.reduce_transfer_concurrency(4), Some(2));
-        assert_eq!(connection.reduce_transfer_concurrency(3), Some(1));
+        // Failure at or below MIN_CHANNELS_PER_CONNECTION must not reduce concurrency.
         assert_eq!(connection.reduce_transfer_concurrency(2), None);
+        assert_eq!(
+            connection.max_transfer_channels.load(Ordering::Relaxed),
+            MAX_CHANNELS_PER_CONNECTION
+        );
+
+        // Failure under 6 active channels halves to 3 and locks the ceiling,
+        // so subsequent successes do not ramp back past 3.
+        assert_eq!(connection.reduce_transfer_concurrency(6), Some(3));
+        connection.record_transfer_success();
+        assert_eq!(connection.max_transfer_channels.load(Ordering::Relaxed), 3);
+        assert_eq!(connection.reduce_transfer_concurrency(4), Some(2));
+        assert_eq!(connection.reduce_transfer_concurrency(3), None);
 
         let (event_tx, _event_rx) = flume::bounded(32);
         let next_conflict_id = Arc::new(AtomicU64::new(1));
@@ -2179,29 +2211,31 @@ mod tests {
             )
             .await;
 
-        connection.active_channels.store(1, Ordering::Relaxed);
+        connection.active_channels.store(2, Ordering::Relaxed);
         assert_eq!(
             manager.next_queued_position(),
             None,
-            "reduced max_transfer_channels=1 must block starting a second channel"
+            "reduced max_transfer_channels=2 must block starting a third channel"
         );
-        connection.active_channels.store(0, Ordering::Relaxed);
+        connection.active_channels.store(1, Ordering::Relaxed);
         assert_eq!(
             manager.next_queued_position(),
             Some(0),
-            "reduced max_transfer_channels=1 must still allow 1 channel when idle"
+            "reduced max_transfer_channels=2 must still allow 1 transfer alongside 1 browsing channel"
         );
 
-        // Idle sessions for the plan are trimmed to the new cap.
+        // Idle sessions for the plan are cleared when channel cap is reduced.
         let s1 = Arc::new(TransferSessionSlot::new(
             open_transfer_session(&connection.handle, TransferDirection::Upload)
                 .await
-                .expect("open s1"),
+                .expect("open s1")
+                .0,
         ));
         let s2 = Arc::new(TransferSessionSlot::new(
             open_transfer_session(&connection.handle, TransferDirection::Upload)
                 .await
-                .expect("open s2"),
+                .expect("open s2")
+                .0,
         ));
         manager.return_idle_session(plan_id, s1);
         manager.return_idle_session(plan_id, s2);
