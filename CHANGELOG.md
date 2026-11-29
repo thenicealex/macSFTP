@@ -5,6 +5,8 @@ based on Keep a Changelog, and releases use semantic versioning.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-11-29
+
 ### Changed
 
 - **macOS Sonoma / Sequoia Apple Native HIG Modernization**:
