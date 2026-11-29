@@ -345,11 +345,18 @@ impl TransferDrawerUi {
 pub(crate) struct ConnectFormUi {
     pub(crate) form: Option<crate::workspace::connect_form::ConnectForm>,
     pub(crate) focus: gpui_kit::FocusHandle,
+    pub(crate) ssh_config_picker_scroll: gpui_kit::ScrollHandle,
+    pub(crate) ssh_config_picker_scrollbar: ScrollbarState,
 }
 
 impl ConnectFormUi {
     pub(crate) fn new(focus: gpui_kit::FocusHandle) -> Self {
-        Self { form: None, focus }
+        Self {
+            form: None,
+            focus,
+            ssh_config_picker_scroll: gpui_kit::ScrollHandle::new(),
+            ssh_config_picker_scrollbar: ScrollbarState::new(),
+        }
     }
 }
 
@@ -489,6 +496,15 @@ impl KeyboardInteractiveUi {
     }
 }
 
+/// Cached `~/.ssh/config` host list state for Connect / Settings pickers.
+#[derive(Debug, Default)]
+pub(crate) struct SshConfigPickerState {
+    pub(crate) loading: bool,
+    pub(crate) loaded: bool,
+    pub(crate) entries: Vec<macsftp_core::SshConfigHostEntry>,
+    pub(crate) error: Option<gpui_kit::SharedString>,
+}
+
 /// Settings surface state (sidebar section, Profiles list, editor fields).
 pub(crate) struct SettingsUi {
     /// Active sidebar section when the workspace shows Settings.
@@ -509,6 +525,16 @@ pub(crate) struct SettingsUi {
     pub(crate) profile_editor: Option<crate::workspace::profiles::ProfileEditorState>,
     /// Pending profile delete confirmation (Settings / Connect). View-local.
     pub(crate) profile_delete_confirm: Option<macsftp_core::ProfileId>,
+    /// Whether the `~/.ssh/config` import panel is open in Settings → Profiles.
+    pub(crate) ssh_config_import_open: bool,
+    /// Loaded `~/.ssh/config` entries for Settings → Profiles import.
+    pub(crate) ssh_config: SshConfigPickerState,
+    /// Selected host aliases in the Settings SSH config import panel.
+    pub(crate) ssh_config_selected_aliases: std::collections::HashSet<String>,
+    /// Inline error shown in the Settings SSH config import panel on save failure.
+    pub(crate) ssh_config_import_error: Option<gpui_kit::SharedString>,
+    pub(crate) ssh_config_import_scroll: gpui_kit::ScrollHandle,
+    pub(crate) ssh_config_import_scrollbar: ScrollbarState,
     pub(crate) picker_scroll: gpui_kit::ScrollHandle,
     pub(crate) picker_scrollbar: ScrollbarState,
     pub(crate) profile_list_scroll: gpui_kit::ScrollHandle,
@@ -541,6 +567,12 @@ impl SettingsUi {
             selected_profile_id: None,
             profile_editor: None,
             profile_delete_confirm: None,
+            ssh_config_import_open: false,
+            ssh_config: SshConfigPickerState::default(),
+            ssh_config_selected_aliases: std::collections::HashSet::new(),
+            ssh_config_import_error: None,
+            ssh_config_import_scroll: gpui_kit::ScrollHandle::new(),
+            ssh_config_import_scrollbar: ScrollbarState::new(),
             picker_scroll: gpui_kit::ScrollHandle::new(),
             picker_scrollbar: ScrollbarState::new(),
             profile_list_scroll: gpui_kit::ScrollHandle::new(),

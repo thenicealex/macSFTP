@@ -1,7 +1,7 @@
 use gpui_kit::SharedString;
 use macsftp_core::{
     AuthCredential, AuthMethod, AuthMethodKind, ConnectionProfile, ConnectionSettings, LocalPath,
-    is_bidi_or_control,
+    SshConfigHostEntry, is_bidi_or_control,
 };
 use macsftp_storage::{PrivateKeyPassphraseUpdate, ProfileAuthUpdate};
 use macsftp_ui::{InputState, SecretInputState};
@@ -133,6 +133,32 @@ impl ConnectionFields {
                     self.agent_socket = InputState::with_value(socket_path.as_str().to_string());
                 }
             }
+        }
+    }
+
+    /// Prefill non-secret endpoint and auth fields from a parsed `~/.ssh/config` host entry.
+    pub(crate) fn prefill_from_ssh_config(&mut self, entry: &SshConfigHostEntry) {
+        self.prefill_endpoint(
+            &entry.host_name,
+            entry.port,
+            entry.username.as_deref().unwrap_or(""),
+        );
+        self.clear_secrets();
+        match entry.to_auth_method() {
+            AuthMethod::PrivateKey { key_path, .. } => {
+                self.auth_method = AuthMethodKind::PrivateKey;
+                self.key_path = InputState::with_value(key_path.as_str().to_string());
+                self.agent_socket = InputState::new();
+            }
+            AuthMethod::SshAgent { socket_path } => {
+                self.auth_method = AuthMethodKind::SshAgent;
+                self.key_path = InputState::new();
+                self.agent_socket = match socket_path {
+                    Some(path) => InputState::with_value(path.as_str().to_string()),
+                    None => InputState::new(),
+                };
+            }
+            AuthMethod::Password { .. } | AuthMethod::KeyboardInteractive => {}
         }
     }
 

@@ -1,6 +1,8 @@
 mod diagnostics;
+mod ssh_config;
 
 pub use diagnostics::{prune_log_files, write_crash_marker};
+pub use ssh_config::{load_default_ssh_config, load_ssh_config_for_home, parse_ssh_config_reader};
 
 use macsftp_core::{FileKind, LocalEntry, LocalPath, Timestamp, is_bidi_or_control};
 

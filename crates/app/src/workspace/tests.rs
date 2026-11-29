@@ -12312,3 +12312,107 @@ fn the_window_layout_survives_a_restart(cx: &mut TestAppContext) {
         })
         .expect("restored window is open");
 }
+
+#[gpui_kit::test]
+fn connect_form_prefills_from_ssh_config_entry(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_mut()
+            .expect("connect form opens");
+        form.ssh_config.loaded = true;
+        form.ssh_config.entries = vec![macsftp_core::SshConfigHostEntry {
+            alias: "prod-web".to_string(),
+            host_name: "10.20.30.40".to_string(),
+            port: 2222,
+            username: Some("deploy".to_string()),
+            identity_file: Some(LocalPath::new("/Users/tester/.ssh/id_prod")),
+            identity_agent: None,
+        }];
+        form.ssh_config_picker_open = true;
+        workspace.select_connect_ssh_config_host("prod-web", cx);
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form remains open");
+        assert_eq!(form.source_profile_id, None);
+        assert!(!form.ssh_config_picker_open);
+        assert_eq!(form.host.value(), "10.20.30.40");
+        assert_eq!(form.port.value(), "2222");
+        assert_eq!(form.username.value(), "deploy");
+        assert_eq!(form.auth_method, AuthMethodKind::PrivateKey);
+        assert_eq!(form.key_path.value(), "/Users/tester/.ssh/id_prod");
+    });
+}
+
+#[gpui_kit::test]
+fn settings_imports_selected_ssh_config_hosts_via_save_request(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.surface = WorkspaceSurface::Settings;
+        workspace.set_settings_section(SettingsSection::Profiles, cx);
+        workspace.settings.ssh_config_import_open = true;
+        workspace.settings.ssh_config.loaded = true;
+        workspace.settings.ssh_config.entries = vec![
+            macsftp_core::SshConfigHostEntry {
+                alias: "bastion".to_string(),
+                host_name: "bastion.example.com".to_string(),
+                port: 22,
+                username: Some("ops".to_string()),
+                identity_file: None,
+                identity_agent: Some(LocalPath::new("/tmp/agent.sock")),
+            },
+            macsftp_core::SshConfigHostEntry {
+                alias: "db".to_string(),
+                host_name: "db.internal".to_string(),
+                port: 2202,
+                username: Some("postgres".to_string()),
+                identity_file: Some(LocalPath::new("/Users/tester/.ssh/id_db")),
+                identity_agent: None,
+            },
+        ];
+        workspace
+            .settings
+            .ssh_config_selected_aliases
+            .insert("bastion".to_string());
+        workspace
+            .settings
+            .ssh_config_selected_aliases
+            .insert("db".to_string());
+        workspace.import_selected_ssh_config_hosts(cx);
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(!workspace.settings.ssh_config_import_open);
+        let profiles = cx.resources().profiles.profiles();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "bastion");
+        assert_eq!(profiles[0].host, "bastion.example.com");
+        assert_eq!(profiles[0].username, "ops");
+        assert_eq!(
+            profiles[0].auth,
+            AuthMethod::SshAgent {
+                socket_path: Some(LocalPath::new("/tmp/agent.sock")),
+            }
+        );
+        assert_eq!(profiles[1].name, "db");
+        assert_eq!(profiles[1].port, 2202);
+        assert_eq!(
+            profiles[1].auth,
+            AuthMethod::PrivateKey {
+                key_path: LocalPath::new("/Users/tester/.ssh/id_db"),
+                has_passphrase: false,
+                passphrase_ref: None,
+            }
+        );
+    });
+}
