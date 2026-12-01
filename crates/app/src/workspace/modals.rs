@@ -331,6 +331,7 @@ impl crate::workspace::Workspace {
             .retain(|modal| modal.request_id() != Some(ModalRequestId::Conflict(request_id)));
         cx.remove_transfer_conflict(request_id);
         self.modal_inputs.conflict_rename_error = None;
+        self.modal_inputs.conflict_apply_to_all = false;
         if let Some(default_name) = self
             .active_transfer_conflict_prompt()
             .map(|prompt| copy_name(&prompt.destination))
@@ -400,7 +401,7 @@ impl crate::workspace::Workspace {
         let keystroke = &event.keystroke;
         if keystroke.key == "enter" && !keystroke.modifiers.modified() {
             cx.stop_propagation();
-            self.submit_transfer_rename(false, window, cx);
+            self.submit_transfer_rename(self.modal_inputs.conflict_apply_to_all, window, cx);
         }
     }
     pub(crate) fn accept_host_key(
@@ -1763,6 +1764,7 @@ impl crate::workspace::Workspace {
         let fade = OverlayFade::sample("transfer-conflict", open, window, cx);
         let prompt = self.active_transfer_conflict_prompt()?.clone();
         let theme = cx.theme().clone();
+        let apply_to_all = self.modal_inputs.conflict_apply_to_all;
         let source = match &prompt.source {
             TransferEndpoint::Local(path) => path.as_str().to_string(),
             TransferEndpoint::Remote(path) => path.as_str().to_string(),
@@ -1771,27 +1773,61 @@ impl crate::workspace::Workspace {
             TransferEndpoint::Local(path) => path.as_str().to_string(),
             TransferEndpoint::Remote(path) => path.as_str().to_string(),
         };
-        let detail_row = |label: &'static str, value: SharedString| {
+        let file_name = Path::new(&destination)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&destination)
+            .to_string();
+
+        let middle_truncate = |value: &str, max_chars: usize| -> String {
+            let count = value.chars().count();
+            if count <= max_chars || max_chars < 10 {
+                return value.to_string();
+            }
+            let tail_len = (max_chars - 1) * 2 / 3;
+            let head_len = max_chars - 1 - tail_len;
+            let head: String = value.chars().take(head_len).collect();
+            let tail: String = value.chars().skip(count - tail_len).collect();
+            format!("{head}…{tail}")
+        };
+
+        let detail_row = |id: &'static str,
+                          label: &'static str,
+                          value: SharedString,
+                          full_tooltip: Option<String>,
+                          mono: bool| {
+            let mut value_el = div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_role(
+                    &theme,
+                    if mono {
+                        theme.typography.mono
+                    } else {
+                        theme.typography.secondary
+                    },
+                )
+                .text_color(theme.colors.text)
+                .child(value);
+            if let Some(tip) = full_tooltip {
+                value_el = value_el.tooltip(macsftp_ui::text_tooltip(tip));
+            }
             div()
                 .flex()
+                .items_center()
                 .gap_2()
                 .child(
                     div()
-                        .w(px(96.0))
+                        .w(px(84.0))
                         .flex_none()
                         .text_role(&theme, theme.typography.label)
                         .text_color(theme.colors.text_muted)
                         .child(label),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_role(&theme, theme.typography.body)
-                        .text_color(theme.colors.text)
-                        .child(value),
-                )
+                .child(value_el)
         };
         let decision_button = |id: &'static str,
                                label: &'static str,
@@ -1804,6 +1840,11 @@ impl crate::workspace::Workspace {
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
                     workspace.resolve_transfer_conflict(&prompt, decision.clone(), window, cx);
                 }))
+        };
+        let toggle_track = if apply_to_all {
+            theme.colors.accent
+        } else {
+            theme.colors.text_disabled
         };
 
         Some(
@@ -1834,43 +1875,58 @@ impl crate::workspace::Workspace {
                         .shadow(theme.shadow_modal())
                         .child(
                             div()
-                                .text_role(&theme, theme.typography.title)
-                                .text_color(theme.colors.text)
-                                .child("File Already Exists"),
-                        )
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.secondary)
-                                .text_color(theme.colors.text_muted)
-                                .child("A file with this name already exists. Choose what to do."),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_role(&theme, theme.typography.title)
+                                        .text_color(theme.colors.text)
+                                        .child("File Already Exists"),
+                                )
+                                .child(
+                                    div()
+                                        .text_role(&theme, theme.typography.secondary)
+                                        .text_color(theme.colors.text_muted)
+                                        .child(format!(
+                                            "“{file_name}” already exists in the destination folder."
+                                        )),
+                                ),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_2()
+                                .gap_1p5()
                                 .p_3()
                                 .rounded(theme.sizes.button_radius)
                                 .bg(theme.colors.surface)
-                                .child(detail_row("Incoming File", source.into()))
-                                .child(detail_row("Destination", destination.into()))
-                                .child(detail_row("Size", format_size(prompt.source_size)))
                                 .child(detail_row(
-                                    "Last Modified",
-                                    format_timestamp(prompt.source_modified_at),
+                                    "conflict-source-path",
+                                    "Source",
+                                    middle_truncate(&source, 46).into(),
+                                    Some(source),
+                                    true,
+                                ))
+                                .child(detail_row(
+                                    "conflict-dest-path",
+                                    "Destination",
+                                    middle_truncate(&destination, 46).into(),
+                                    Some(destination),
+                                    true,
+                                ))
+                                .child(detail_row(
+                                    "conflict-meta",
+                                    "Details",
+                                    format!(
+                                        "{} · Modified {}",
+                                        format_size(prompt.source_size),
+                                        format_timestamp(prompt.source_modified_at)
+                                    )
+                                    .into(),
+                                    None,
+                                    false,
                                 )),
-                        )
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.secondary)
-                                .text_color(theme.colors.text_muted)
-                                .child("“All” applies only to remaining name conflicts in this transfer."),
-                        )
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.secondary)
-                                .text_color(theme.colors.text_muted)
-                                .child("Press Enter to rename or Esc to cancel."),
                         )
                         .child(
                             div()
@@ -1879,13 +1935,17 @@ impl crate::workspace::Workspace {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .w(px(96.0))
+                                        .w(px(84.0))
                                         .flex_none()
                                         .text_role(&theme, theme.typography.label)
                                         .text_color(theme.colors.text_muted)
                                         .child("New Name"),
                                 )
-                                .child(div().flex_1().min_w_0().child(self.render_text_input(TextInputTarget::ConflictRename(prompt.request_id), "conflict-rename-input", cx))),
+                                .child(div().flex_1().min_w_0().child(self.render_text_input(
+                                    TextInputTarget::ConflictRename(prompt.request_id),
+                                    "conflict-rename-input",
+                                    cx,
+                                ))),
                         )
                         .when_some(
                             self.modal_inputs.conflict_rename_error.clone(),
@@ -1901,9 +1961,66 @@ impl crate::workspace::Workspace {
                         .child(
                             div()
                                 .flex()
-                                .flex_wrap()
-                                .justify_end()
+                                .items_center()
                                 .gap_2()
+                                .child(
+                                    gpui_kit::base::Toggle::new("conflict-apply-all")
+                                        .pressed(apply_to_all)
+                                        .accessibility_label(
+                                            "Apply to remaining conflicts in this transfer",
+                                        )
+                                        .w(px(34.0))
+                                        .h(px(20.0))
+                                        .flex_none()
+                                        .p(px(2.0))
+                                        .rounded_full()
+                                        .bg(toggle_track)
+                                        .when(apply_to_all, |toggle| toggle.justify_end())
+                                        .when(!apply_to_all, |toggle| toggle.justify_start())
+                                        .hover(|style| style.opacity(0.9))
+                                        .focus_visible(|style| {
+                                            style
+                                                .border_1()
+                                                .border_color(theme.colors.border_focused)
+                                        })
+                                        .on_change({
+                                            let weak = cx.weak_entity();
+                                            move |pressed, _event, _window, cx| {
+                                                if let Err(err) = weak.update(cx, |workspace, cx| {
+                                                    workspace.modal_inputs.conflict_apply_to_all =
+                                                        pressed;
+                                                    cx.notify();
+                                                }) {
+                                                    tracing::debug!(
+                                                        ?err,
+                                                        "conflict modal closed before toggle updated"
+                                                    );
+                                                }
+                                            }
+                                        })
+                                        .child(
+                                            div()
+                                                .size(px(16.0))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(theme.colors.switch_knob),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_role(&theme, theme.typography.secondary)
+                                        .text_color(theme.colors.text_muted)
+                                        .child("Apply to remaining conflicts in this transfer"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(theme.colors.border)
                                 .child(decision_button(
                                     "conflict-cancel",
                                     "Cancel",
@@ -1911,57 +2028,39 @@ impl crate::workspace::Workspace {
                                     false,
                                     cx,
                                 ))
-                                .child(decision_button(
-                                    "conflict-skip",
-                                    "Skip",
-                                    ConflictDecision::Skip {
-                                        apply_to_all: false,
-                                    },
-                                    false,
-                                    cx,
-                                ))
-                                .child(decision_button(
-                                    "conflict-skip-all",
-                                    "Skip All",
-                                    ConflictDecision::Skip { apply_to_all: true },
-                                    false,
-                                    cx,
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap_2()
                                 .child(
-                                    text_button("conflict-rename", "Rename")
-                                        .primary(true)
-                                        .on_click(cx.listener(|workspace, _event, window, cx| {
-                                            workspace.submit_transfer_rename(false, window, cx);
-                                        })),
-                                )
-                                .child(text_button("conflict-rename-all", "Rename All").on_click(
-                                    cx.listener(|workspace, _event, window, cx| {
-                                        workspace.submit_transfer_rename(true, window, cx);
-                                    }),
-                                ))
-                                .child(decision_button(
-                                    "conflict-overwrite",
-                                    "Replace",
-                                    ConflictDecision::Overwrite {
-                                        apply_to_all: false,
-                                    },
-                                    false,
-                                    cx,
-                                ))
-                                .child(decision_button(
-                                    "conflict-overwrite-all",
-                                    "Replace All",
-                                    ConflictDecision::Overwrite { apply_to_all: true },
-                                    false,
-                                    cx,
-                                )),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(decision_button(
+                                            "conflict-skip",
+                                            "Skip",
+                                            ConflictDecision::Skip { apply_to_all },
+                                            false,
+                                            cx,
+                                        ))
+                                        .child(decision_button(
+                                            "conflict-overwrite",
+                                            "Replace",
+                                            ConflictDecision::Overwrite { apply_to_all },
+                                            false,
+                                            cx,
+                                        ))
+                                        .child(
+                                            text_button("conflict-rename", "Rename")
+                                                .primary(true)
+                                                .on_click(cx.listener(
+                                                    move |workspace, _event, window, cx| {
+                                                        workspace.submit_transfer_rename(
+                                                            apply_to_all,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        ),
+                                ),
                         ),
                 )
                 .into_any_element(),
