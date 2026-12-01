@@ -67,15 +67,24 @@ impl crate::workspace::Workspace {
             WindowEvent::TabConnected(scoped) => {
                 let tab_id = scoped.scope.tab_id;
                 let remote_root = scoped.payload.remote_root;
+                let profile_default_path = self
+                    .state
+                    .tabs
+                    .find_tab(tab_id)
+                    .and_then(|tab| tab.profile_id)
+                    .and_then(|profile_id| cx.resources().profiles.find_profile(profile_id))
+                    .and_then(|profile| profile.default_remote_path.clone())
+                    .filter(|path| !path.as_str().trim().is_empty());
                 if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
-                    // Prefer the path restored from the previous session so the
-                    // user lands where they left off; fall back to the actor's
-                    // remote_root. Clear the preference after use so reconnect
+                    // Priority: restored path (session restore / reconnect / recent)
+                    // -> profile Starting Folder -> actor's remote_root.
+                    // Clear the restored preference after use so reconnect
                     // navigates from the live path.
                     let navigate_to = tab
                         .restored_target
                         .as_ref()
                         .and_then(|target| target.remote_path.clone())
+                        .or(profile_default_path)
                         .unwrap_or_else(|| remote_root.clone());
                     if let Some(target) = tab.restored_target.as_mut() {
                         target.remote_path = None;
@@ -196,6 +205,7 @@ impl crate::workspace::Workspace {
                 }
                 if let Some(listing) = applied_listing {
                     Self::resync_edit_baselines_on_refresh(tab_id, &listing, cx);
+                    self.update_recent_remote_path_for_tab(tab_id, cx);
                 }
             }
             WindowEvent::RemoteEntryResolved(scoped) => {

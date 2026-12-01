@@ -3318,6 +3318,148 @@ fn tab_connected_dedupes_recents(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn remote_dir_loaded_updates_recent_last_remote_path(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.connect_with(test_settings(), None, window, cx);
+    });
+    let _ = channels.command_rx.try_recv();
+
+    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope.clone(),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // Navigate to a different remote directory and apply RemoteDirLoaded.
+    let target = RemotePath::new("/var/log");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.navigate_pane_remote(target.clone(), HistoryOp::Push, cx);
+        workspace.handle_window_event(
+            WindowEvent::RemoteDirLoaded(RemoteScoped::new(
+                scope,
+                macsftp_core::RemoteDirSnapshot {
+                    path: target.clone(),
+                    entries: Vec::new(),
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+
+    workspace.read_with(&cx, |_workspace, cx| {
+        let entries = cx.resources().recents.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].last_remote_path.as_deref(),
+            Some("/var/log"),
+            "RemoteDirLoaded must update last_remote_path in recents"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn tab_connected_uses_profile_default_remote_path_when_no_restored_target(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let profile_id = ProfileId(7);
+    workspace.update_in(&mut cx, |_workspace, _window, cx| {
+        cx.resources_mut()
+            .profiles
+            .save_request(ProfileSaveRequest {
+                profile_id,
+                name: "szbl".into(),
+                host: "mock.example.com".into(),
+                port: 22,
+                username: "tester".into(),
+                auth: ProfileAuthUpdate::Password {
+                    password: Some("pw".into()),
+                },
+                route: macsftp_core::ConnectionRoute::Direct,
+                default_remote_path: Some(RemotePath::new("/srv/szbl")),
+            })
+            .expect("save profile");
+    });
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.connect_with(test_settings(), Some(profile_id), window, cx);
+    });
+    let _ = channels.command_rx.try_recv();
+
+    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope,
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+
+    workspace.read_with(&cx, |workspace, _| {
+        let tab = workspace.active_tab().expect("tab must exist");
+        assert_eq!(
+            tab.remote.path.as_ref().map(|path| path.as_str()),
+            Some("/srv/szbl"),
+            "TabConnected must use profile default_remote_path when no restored_target exists"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn connect_with_clears_mismatched_restored_target(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let tab = workspace.active_tab_mut().expect("tab must exist");
+        tab.restored_target = Some(Box::new(RestoredTabTarget {
+            host: "old.example.com".into(),
+            port: 22,
+            username: "olduser".into(),
+            profile_id: None,
+            remote_path: Some(RemotePath::new("/stale/old/path")),
+        }));
+        workspace.connect_with(test_settings(), None, window, cx);
+    });
+    let _ = channels.command_rx.try_recv();
+
+    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope,
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+
+    workspace.read_with(&cx, |workspace, _| {
+        let tab = workspace.active_tab().expect("tab must exist");
+        assert_eq!(
+            tab.remote.path.as_ref().map(|path| path.as_str()),
+            Some(TEST_REMOTE_ROOT),
+            "connecting to a different endpoint must not inherit stale restored_target path"
+        );
+    });
+}
+
 #[test]
 fn format_recent_label_uses_display_name_when_present() {
     use macsftp_storage::RecentEntry;

@@ -21,6 +21,25 @@ pub struct RecentEntry {
     pub last_connected_at: u64,
 }
 
+/// Endpoint identity used to deduplicate and look up entries in [`RecentsStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub profile_id: Option<u64>,
+}
+
+impl RecentEntry {
+    /// Whether this entry matches `endpoint`'s dedupe key.
+    pub fn matches_endpoint(&self, endpoint: &RecentEndpoint) -> bool {
+        self.host == endpoint.host
+            && self.port == endpoint.port
+            && self.username == endpoint.username
+            && self.profile_id == endpoint.profile_id
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentsFile {
     pub version: u32,
@@ -213,14 +232,19 @@ impl RecentsStore {
         // by this full-file rewrite.
         self.file = RecentsFile::load(&self.path)?;
         self.reconcile_next_id();
-        let dedupe_matches = |existing: &RecentEntry| {
-            existing.host == entry.host
-                && existing.port == entry.port
-                && existing.username == entry.username
-                && existing.profile_id == entry.profile_id
+        let endpoint = RecentEndpoint {
+            host: entry.host.clone(),
+            port: entry.port,
+            username: entry.username.clone(),
+            profile_id: entry.profile_id,
         };
 
-        if let Some(index) = self.file.entries.iter().position(dedupe_matches) {
+        if let Some(index) = self
+            .file
+            .entries
+            .iter()
+            .position(|existing| existing.matches_endpoint(&endpoint))
+        {
             let mut updated = self.file.entries.remove(index);
             updated.display_name = entry.display_name;
             updated.last_remote_path = entry.last_remote_path;
@@ -249,6 +273,48 @@ impl RecentsStore {
         }
 
         self.save()
+    }
+
+    /// Update `last_remote_path` for an existing recent entry matching
+    /// `endpoint` without changing list order or `last_connected_at`.
+    /// Returns `true` if an entry was updated on disk.
+    pub fn update_last_remote_path(
+        &mut self,
+        endpoint: &RecentEndpoint,
+        remote_path: &str,
+    ) -> Result<bool, StorageError> {
+        self.ensure_writable()?;
+        if remote_path.is_empty() || remote_path.chars().any(is_bidi_or_control) {
+            return Ok(false);
+        }
+        // Fast path: skip locking and disk I/O when the in-memory snapshot
+        // already has the same path for this endpoint.
+        let already_matches = self
+            .file
+            .entries
+            .iter()
+            .find(|existing| existing.matches_endpoint(endpoint))
+            .is_some_and(|existing| existing.last_remote_path.as_deref() == Some(remote_path));
+        if already_matches {
+            return Ok(false);
+        }
+
+        let _lock = self.acquire_write_lock()?;
+        self.file = RecentsFile::load(&self.path)?;
+        let Some(existing) = self
+            .file
+            .entries
+            .iter_mut()
+            .find(|existing| existing.matches_endpoint(endpoint))
+        else {
+            return Ok(false);
+        };
+        if existing.last_remote_path.as_deref() == Some(remote_path) {
+            return Ok(false);
+        }
+        existing.last_remote_path = Some(remote_path.to_string());
+        self.save()?;
+        Ok(true)
     }
 
     pub fn save(&self) -> Result<(), StorageError> {
@@ -668,5 +734,49 @@ mod tests {
         let loaded = RecentsStore::open(path).expect("open");
         assert_eq!(loaded.entries().len(), 1);
         assert_eq!(loaded.entries()[0].host, "valid.example");
+    }
+
+    #[test]
+    fn update_last_remote_path_updates_in_place_without_reordering() {
+        let path = temp_path("update-remote-path");
+        let mut store = RecentsStore::open_or_empty(path.clone());
+        store
+            .upsert(sample_input("first.example", 100))
+            .expect("insert first");
+        store
+            .upsert(sample_input("second.example", 200))
+            .expect("insert second");
+
+        // Second entry is currently at index 0; updating first entry must keep
+        // order and timestamp intact.
+        let endpoint = RecentEndpoint {
+            host: "first.example".into(),
+            port: 22,
+            username: "alex".into(),
+            profile_id: None,
+        };
+        let updated = store
+            .update_last_remote_path(&endpoint, "/srv/app")
+            .expect("update first entry");
+        assert!(updated);
+        assert_eq!(store.entries()[0].host, "second.example");
+        assert_eq!(store.entries()[1].host, "first.example");
+        assert_eq!(
+            store.entries()[1].last_remote_path.as_deref(),
+            Some("/srv/app")
+        );
+        assert_eq!(store.entries()[1].last_connected_at, 100);
+
+        // Same path again is a no-op.
+        let updated_again = store
+            .update_last_remote_path(&endpoint, "/srv/app")
+            .expect("no-op update");
+        assert!(!updated_again);
+
+        let reloaded = RecentsStore::open(path).expect("reload");
+        assert_eq!(
+            reloaded.entries()[1].last_remote_path.as_deref(),
+            Some("/srv/app")
+        );
     }
 }

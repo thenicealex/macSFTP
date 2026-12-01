@@ -1047,6 +1047,16 @@ impl Workspace {
         }
 
         if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
+            // Drop any stale restored target from another endpoint so switching
+            // servers inside an existing tab never inherits the old remote path.
+            let target_matches_settings = tab.restored_target.as_ref().is_some_and(|target| {
+                target.host == settings.host
+                    && target.port == settings.port
+                    && target.username == settings.username
+            });
+            if !target_matches_settings {
+                tab.restored_target = None;
+            }
             tab.title = settings.host.clone();
             tab.profile_id = profile_id;
             tab.connection_key = Some(Box::new(connection_key));
@@ -1147,16 +1157,13 @@ impl Workspace {
     }
 
     /// Record a successful connection in `recents.json` (deduped by host/port/user/profile).
-    pub(crate) fn record_recent_for_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
-            return;
-        };
+    fn recent_endpoint_for_tab(tab: &TabState) -> Option<macsftp_storage::RecentEndpoint> {
         let settings = tab.connection_settings.as_ref();
         let restored = tab.restored_target.as_ref();
         let host = settings
             .map(|s| s.host.clone())
             .or_else(|| restored.map(|r| r.host.clone()))
-            .unwrap_or_else(|| tab.title.clone());
+            .unwrap_or_default();
         let port = settings
             .map(|s| s.port)
             .or_else(|| restored.map(|r| r.port))
@@ -1166,10 +1173,24 @@ impl Workspace {
             .or_else(|| restored.map(|r| r.username.clone()))
             .unwrap_or_default();
         if host.is_empty() || username.is_empty() {
-            return;
+            return None;
         }
-        let profile_id = tab.profile_id.map(|id| id.0);
-        let display_name = profile_id.and_then(|id| {
+        Some(macsftp_storage::RecentEndpoint {
+            host,
+            port,
+            username,
+            profile_id: tab.profile_id.map(|id| id.0),
+        })
+    }
+
+    pub(crate) fn record_recent_for_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
+            return;
+        };
+        let Some(endpoint) = Self::recent_endpoint_for_tab(tab) else {
+            return;
+        };
+        let display_name = endpoint.profile_id.and_then(|id| {
             cx.resources()
                 .profiles
                 .find_profile(ProfileId(id))
@@ -1185,15 +1206,39 @@ impl Workspace {
             .map(|duration| duration.as_secs())
             .unwrap_or(0);
         if let Err(error) = cx.resources_mut().recents.upsert(RecentEntryInput {
-            host,
-            port,
-            username,
-            profile_id,
+            host: endpoint.host,
+            port: endpoint.port,
+            username: endpoint.username,
+            profile_id: endpoint.profile_id,
             display_name,
             last_remote_path,
             last_connected_at,
         }) {
             warn!(error = %error, "could not save recents.json");
+        }
+    }
+
+    pub(crate) fn update_recent_remote_path_for_tab(
+        &mut self,
+        tab_id: TabId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
+            return;
+        };
+        let Some(remote_path) = tab.remote.path.as_ref() else {
+            return;
+        };
+        let Some(endpoint) = Self::recent_endpoint_for_tab(tab) else {
+            return;
+        };
+        let path_str = remote_path.as_str().to_string();
+        if let Err(error) = cx
+            .resources_mut()
+            .recents
+            .update_last_remote_path(&endpoint, &path_str)
+        {
+            warn!(error = %error, "could not update last_remote_path in recents.json");
         }
     }
 

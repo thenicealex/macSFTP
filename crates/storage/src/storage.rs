@@ -25,7 +25,7 @@ pub use profiles::{
 
 /// Recent successful connections (current architecture §11): `recents.json`.
 pub mod recents;
-pub use recents::{RecentEntry, RecentEntryInput, RecentsFile, RecentsStore};
+pub use recents::{RecentEndpoint, RecentEntry, RecentEntryInput, RecentsFile, RecentsStore};
 
 pub mod residual_temp;
 pub use residual_temp::ResidualTempStore;
