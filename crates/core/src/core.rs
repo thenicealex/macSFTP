@@ -1191,7 +1191,8 @@ impl TransferStore {
                 changed
             }
             TransferEvent::PlanCompleted { plan_id } => {
-                let Some(plan_index) = self.plans.iter().position(|plan| plan.id == *plan_id) else {
+                let Some(plan_index) = self.plans.iter().position(|plan| plan.id == *plan_id)
+                else {
                     return false;
                 };
                 if matches!(
@@ -2295,11 +2296,7 @@ pub fn sort_entries<E: FileEntryFields>(entries: &mut [E], sort: &FileSort) {
     apply_permutation(entries, order);
 }
 
-fn compare_entries_ascii<E: FileEntryFields>(
-    a: &E,
-    b: &E,
-    sort: &FileSort,
-) -> std::cmp::Ordering {
+fn compare_entries_ascii<E: FileEntryFields>(a: &E, b: &E, sort: &FileSort) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
     if sort.directories_first {

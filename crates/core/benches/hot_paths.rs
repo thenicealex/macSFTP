@@ -255,10 +255,16 @@ fn main() {
     });
 
     // 2. TransferStore planning, completion, visible_jobs, cancel, clear
-    measure("TransferStore plan 10k (batches of 128)", 1, 7, 10_000, || {
-        let (store, _) = build_single_plan_store(10_000, now);
-        black_box(store);
-    });
+    measure(
+        "TransferStore plan 10k (batches of 128)",
+        1,
+        7,
+        10_000,
+        || {
+            let (store, _) = build_single_plan_store(10_000, now);
+            black_box(store);
+        },
+    );
 
     let (base_2k, ids_2k) = build_single_plan_store(2_000, now);
     measure("TransferStore complete 2k contiguous", 1, 9, 2_000, || {
@@ -270,13 +276,19 @@ fn main() {
     });
 
     let (base_10k, ids_10k) = build_single_plan_store(10_000, now);
-    measure("TransferStore complete 10k contiguous", 1, 5, 10_000, || {
-        let mut store = base_10k.clone();
-        for &id in &ids_10k {
-            store.apply_event(&TransferEvent::Completed { transfer_id: id }, now);
-        }
-        black_box(store);
-    });
+    measure(
+        "TransferStore complete 10k contiguous",
+        1,
+        5,
+        10_000,
+        || {
+            let mut store = base_10k.clone();
+            for &id in &ids_10k {
+                store.apply_event(&TransferEvent::Completed { transfer_id: id }, now);
+            }
+            black_box(store);
+        },
+    );
 
     let (inter_2k, p1_ids, p2_ids) = build_interleaved_two_plan_store(1_000, now);
     measure(
@@ -294,10 +306,16 @@ fn main() {
         },
     );
 
-    measure("TransferStore visible_jobs() on 10k (1 plan)", 2, 15, 10_000, || {
-        let visible = base_10k.visible_jobs();
-        black_box(visible.len());
-    });
+    measure(
+        "TransferStore visible_jobs() on 10k (1 plan)",
+        2,
+        15,
+        10_000,
+        || {
+            let visible = base_10k.visible_jobs();
+            black_box(visible.len());
+        },
+    );
 
     measure("TransferStore PlanCancelled on 10k", 1, 7, 10_000, || {
         let mut store = base_10k.clone();
@@ -314,62 +332,92 @@ fn main() {
     for &id in &ids_10k {
         completed_10k.apply_event(&TransferEvent::Completed { transfer_id: id }, now);
     }
-    measure("TransferStore clear_terminal() on 10k", 1, 9, 10_000, || {
-        let mut store = completed_10k.clone();
-        let changed = store.clear_terminal();
-        black_box(changed);
-    });
+    measure(
+        "TransferStore clear_terminal() on 10k",
+        1,
+        9,
+        10_000,
+        || {
+            let mut store = completed_10k.clone();
+            let changed = store.clear_terminal();
+            black_box(changed);
+        },
+    );
 
     // 3. IdMatcher
     let sorted_gapped: Vec<TransferId> = (0..10_000u64).map(|i| TransferId(i * 2)).collect();
     let unsorted_ids: Vec<TransferId> = (0..10_000u64)
         .map(|i| TransferId((i.wrapping_mul(2654435761)) % 20_000))
         .collect();
-    measure("IdMatcher::new + 10k contains (contiguous)", 2, 15, 10_000, || {
-        let m = IdMatcher::new(&ids_10k);
-        let mut hits = 0usize;
-        for &id in &ids_10k {
-            if m.contains(id) {
-                hits += 1;
+    measure(
+        "IdMatcher::new + 10k contains (contiguous)",
+        2,
+        15,
+        10_000,
+        || {
+            let m = IdMatcher::new(&ids_10k);
+            let mut hits = 0usize;
+            for &id in &ids_10k {
+                if m.contains(id) {
+                    hits += 1;
+                }
             }
-        }
-        black_box(hits);
-    });
-    measure("IdMatcher::new + 10k contains (sorted gap)", 2, 15, 10_000, || {
-        let m = IdMatcher::new(&sorted_gapped);
-        let mut hits = 0usize;
-        for &id in &sorted_gapped {
-            if m.contains(id) {
-                hits += 1;
+            black_box(hits);
+        },
+    );
+    measure(
+        "IdMatcher::new + 10k contains (sorted gap)",
+        2,
+        15,
+        10_000,
+        || {
+            let m = IdMatcher::new(&sorted_gapped);
+            let mut hits = 0usize;
+            for &id in &sorted_gapped {
+                if m.contains(id) {
+                    hits += 1;
+                }
             }
-        }
-        black_box(hits);
-    });
-    measure("IdMatcher::new + 10k contains (unsorted)", 2, 15, 10_000, || {
-        let m = IdMatcher::new(&unsorted_ids);
-        let mut hits = 0usize;
-        for &id in &unsorted_ids {
-            if m.contains(id) {
-                hits += 1;
+            black_box(hits);
+        },
+    );
+    measure(
+        "IdMatcher::new + 10k contains (unsorted)",
+        2,
+        15,
+        10_000,
+        || {
+            let m = IdMatcher::new(&unsorted_ids);
+            let mut hits = 0usize;
+            for &id in &unsorted_ids {
+                if m.contains(id) {
+                    hits += 1;
+                }
             }
-        }
-        black_box(hits);
-    });
+            black_box(hits);
+        },
+    );
 
     // 4. Path & security validation hot paths
     let base_link = RemotePath::new("/srv/releases/2026/app/current");
-    measure("RemotePath::resolve_link_target x10k", 2, 15, 10_000, || {
-        let mut len = 0usize;
-        for i in 0..10_000usize {
-            let p = base_link.resolve_link_target(if i.is_multiple_of(2) {
-                "../shared/config/app.toml"
-            } else {
-                "/opt/app/./bin/../lib/core.so"
-            });
-            len += p.as_str().len();
-        }
-        black_box(len);
-    });
+    measure(
+        "RemotePath::resolve_link_target x10k",
+        2,
+        15,
+        10_000,
+        || {
+            let mut len = 0usize;
+            for i in 0..10_000usize {
+                let p = base_link.resolve_link_target(if i.is_multiple_of(2) {
+                    "../shared/config/app.toml"
+                } else {
+                    "/opt/app/./bin/../lib/core.so"
+                });
+                len += p.as_str().len();
+            }
+            black_box(len);
+        },
+    );
 
     let temp_paths: Vec<String> = (0..10_000)
         .map(|i| format!("/srv/uploads/dir/sub/.archive_{i}.tar.gz.macsftp-part-{i}"))
@@ -384,15 +432,21 @@ fn main() {
         black_box(ok);
     });
 
-    measure("is_bidi_or_control scan 10k filenames", 2, 15, 10_000, || {
-        let mut bad = 0usize;
-        for e in &ascii_10k {
-            if e.name.chars().any(is_bidi_or_control) {
-                bad += 1;
+    measure(
+        "is_bidi_or_control scan 10k filenames",
+        2,
+        15,
+        10_000,
+        || {
+            let mut bad = 0usize;
+            for e in &ascii_10k {
+                if e.name.chars().any(is_bidi_or_control) {
+                    bad += 1;
+                }
             }
-        }
-        black_box(bad);
-    });
+            black_box(bad);
+        },
+    );
 
     // 5. Stale event guard
     let mut app = AppState::new();
@@ -414,16 +468,26 @@ fn main() {
             remote_root: RemotePath::new("/"),
         },
     ));
-    measure("AppState::should_accept_event x10k (20 tabs)", 2, 15, 10_000, || {
-        let mut accepted = 0usize;
-        for i in 0..10_000usize {
-            let evt = if i.is_multiple_of(2) { &live_event } else { &stale_event };
-            if app.should_accept_event(evt) {
-                accepted += 1;
+    measure(
+        "AppState::should_accept_event x10k (20 tabs)",
+        2,
+        15,
+        10_000,
+        || {
+            let mut accepted = 0usize;
+            for i in 0..10_000usize {
+                let evt = if i.is_multiple_of(2) {
+                    &live_event
+                } else {
+                    &stale_event
+                };
+                if app.should_accept_event(evt) {
+                    accepted += 1;
+                }
             }
-        }
-        black_box(accepted);
-    });
+            black_box(accepted);
+        },
+    );
 
     let _ = Duration::ZERO;
 }

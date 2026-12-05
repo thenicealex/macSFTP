@@ -634,7 +634,8 @@ fn local_download_destination(
     let has_normal = components
         .next()
         .is_some_and(|component| matches!(component, Component::Normal(_)));
-    let all_normal = has_normal && components.all(|component| matches!(component, Component::Normal(_)));
+    let all_normal =
+        has_normal && components.all(|component| matches!(component, Component::Normal(_)));
     if relative.is_empty()
         || relative.contains('\0')
         || relative.chars().any(is_bidi_or_control)
@@ -3883,10 +3884,8 @@ mod tests {
             // 1. <root>/hop -> "."
             // 2. <root>/escape -> "hop/.."
             // Under POSIX/macOS resolution, <root>/escape resolves to <root>/./.. = parent(root)!
-            let unique = std::env::temp_dir().join(format!(
-                "macsftp-symlink-chain-{}",
-                std::process::id()
-            ));
+            let unique =
+                std::env::temp_dir().join(format!("macsftp-symlink-chain-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&unique);
             let root = unique.join("dl");
             std::fs::create_dir_all(&root).expect("create root dir");

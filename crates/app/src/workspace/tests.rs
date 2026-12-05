@@ -198,7 +198,11 @@ fn write_edit_temp_fixture(
     (session_id, temp_path)
 }
 
-fn write_unique_temp_file(label: &str, file_name: &str, contents: &[u8]) -> (std::path::PathBuf, LocalPath) {
+fn write_unique_temp_file(
+    label: &str,
+    file_name: &str,
+    contents: &[u8],
+) -> (std::path::PathBuf, LocalPath) {
     let dir = unique_temp_dir(label);
     std::fs::create_dir_all(&dir).expect("create temp fixture directory");
     let file = dir.join(file_name);

@@ -449,7 +449,8 @@ impl RemoteEditLifecycle {
                         session.pending_check_id = None;
                         session.checking_local_mtime = None;
                     }
-                    self.store.set_conflict_snapshot(result.session_id, snapshot);
+                    self.store
+                        .set_conflict_snapshot(result.session_id, snapshot);
                     Vec::new()
                 }
             }

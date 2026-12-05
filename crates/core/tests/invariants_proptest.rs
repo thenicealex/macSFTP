@@ -101,7 +101,10 @@ fn arb_sort() -> impl Strategy<Value = FileSort> {
             Just(FileSortField::Size),
             Just(FileSortField::ModifiedAt),
         ],
-        prop_oneof![Just(SortDirection::Ascending), Just(SortDirection::Descending)],
+        prop_oneof![
+            Just(SortDirection::Ascending),
+            Just(SortDirection::Descending)
+        ],
         any::<bool>(),
     )
         .prop_map(|(field, direction, directories_first)| FileSort {
@@ -794,8 +797,14 @@ fn inv_transfer_store_child_jobs_slice_range_never_includes_foreign_plan_jobs() 
     let mut store = TransferStore::default();
     let now = Timestamp::from_secs_since_epoch(1000);
 
-    store.apply_event(&TransferEvent::PlanStarted(Box::new(sample_plan(2, 0))), now);
-    store.apply_event(&TransferEvent::PlanStarted(Box::new(sample_plan(1, 1))), now);
+    store.apply_event(
+        &TransferEvent::PlanStarted(Box::new(sample_plan(2, 0))),
+        now,
+    );
+    store.apply_event(
+        &TransferEvent::PlanStarted(Box::new(sample_plan(1, 1))),
+        now,
+    );
 
     store.apply_event(
         &TransferEvent::PlanProgress(TransferPlanProgress {
@@ -827,11 +836,26 @@ fn inv_transfer_store_child_jobs_slice_range_never_includes_foreign_plan_jobs() 
         }),
         now,
     );
-    store.apply_event(&TransferEvent::PlanCompleted { plan_id: TransferPlanId(1) }, now);
-    store.apply_event(&TransferEvent::PlanCompleted { plan_id: TransferPlanId(2) }, now);
+    store.apply_event(
+        &TransferEvent::PlanCompleted {
+            plan_id: TransferPlanId(1),
+        },
+        now,
+    );
+    store.apply_event(
+        &TransferEvent::PlanCompleted {
+            plan_id: TransferPlanId(2),
+        },
+        now,
+    );
 
     // Plan 1 child 4 finishes, then user clears terminal jobs while both plans are active.
-    store.apply_event(&TransferEvent::Completed { transfer_id: TransferId(4) }, now);
+    store.apply_event(
+        &TransferEvent::Completed {
+            transfer_id: TransferId(4),
+        },
+        now,
+    );
     assert!(store.clear_terminal());
 
     // Invariant: child_jobs_slice_range(plan 1) must NEVER include Plan 2's job 3!
@@ -851,7 +875,12 @@ fn inv_transfer_store_child_jobs_slice_range_never_includes_foreign_plan_jobs() 
     }
 
     // Even more directly: cancelling Plan 1 must NOT mutate Plan 2's job 3!
-    store.apply_event(&TransferEvent::PlanCancelled { plan_id: TransferPlanId(1) }, now);
+    store.apply_event(
+        &TransferEvent::PlanCancelled {
+            plan_id: TransferPlanId(1),
+        },
+        now,
+    );
     let plan2_job = store.find_job(TransferId(3)).expect("plan 2 job 3 exists");
     assert_eq!(
         plan2_job.state,
@@ -865,7 +894,10 @@ fn inv_transfer_store_planning_plan_must_not_finalize_before_plan_completed() {
     let mut store = TransferStore::default();
     let now = Timestamp::from_secs_since_epoch(1000);
 
-    store.apply_event(&TransferEvent::PlanStarted(Box::new(sample_plan(1, 1))), now);
+    store.apply_event(
+        &TransferEvent::PlanStarted(Box::new(sample_plan(1, 1))),
+        now,
+    );
     store.apply_event(
         &TransferEvent::PlanProgress(TransferPlanProgress {
             plan_id: TransferPlanId(1),
@@ -876,7 +908,12 @@ fn inv_transfer_store_planning_plan_must_not_finalize_before_plan_completed() {
         now,
     );
     // Child 2 finishes while plan is still in Planning (before PlanCompleted).
-    store.apply_event(&TransferEvent::Completed { transfer_id: TransferId(2) }, now);
+    store.apply_event(
+        &TransferEvent::Completed {
+            transfer_id: TransferId(2),
+        },
+        now,
+    );
 
     let plan = store.find_plan(TransferPlanId(1)).expect("plan 1 exists");
     assert_eq!(
@@ -892,7 +929,10 @@ fn inv_transfer_store_plan_cancelled_clears_pending_conflicts() {
     let mut store = TransferStore::default();
     let now = Timestamp::from_secs_since_epoch(1000);
 
-    store.apply_event(&TransferEvent::PlanStarted(Box::new(sample_plan(1, 1))), now);
+    store.apply_event(
+        &TransferEvent::PlanStarted(Box::new(sample_plan(1, 1))),
+        now,
+    );
     store.apply_event(
         &TransferEvent::PlanProgress(TransferPlanProgress {
             plan_id: TransferPlanId(1),
@@ -902,7 +942,12 @@ fn inv_transfer_store_plan_cancelled_clears_pending_conflicts() {
         }),
         now,
     );
-    store.apply_event(&TransferEvent::PlanCompleted { plan_id: TransferPlanId(1) }, now);
+    store.apply_event(
+        &TransferEvent::PlanCompleted {
+            plan_id: TransferPlanId(1),
+        },
+        now,
+    );
     store.apply_event(
         &TransferEvent::Conflict(TransferConflictPrompt {
             request_id: ConflictRequestId(99),
@@ -917,7 +962,12 @@ fn inv_transfer_store_plan_cancelled_clears_pending_conflicts() {
     );
     assert_eq!(store.pending_conflicts.len(), 1);
 
-    store.apply_event(&TransferEvent::PlanCancelled { plan_id: TransferPlanId(1) }, now);
+    store.apply_event(
+        &TransferEvent::PlanCancelled {
+            plan_id: TransferPlanId(1),
+        },
+        now,
+    );
     assert!(
         store.pending_conflicts.is_empty(),
         "PlanCancelled left stale pending_conflicts: {:?}",
