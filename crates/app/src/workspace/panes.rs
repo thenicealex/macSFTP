@@ -620,21 +620,37 @@ impl crate::workspace::Workspace {
         self.finish_config_change(result, field, cx);
         cx.notify();
     }
-    pub(crate) fn set_local_path(
+    pub(crate) fn set_tab_local_path(
         &mut self,
+        tab_id: TabId,
         path: LocalPath,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self.active_tab_mut() {
-            let tab_id = tab.id;
+        if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
             tab.local.path = Some(path.clone());
             tab.local.error = None;
             tab.selection.selected_paths.clear();
             self.request_local_directory(tab_id, path, cx);
         }
-        self.local.scroll = UniformListScrollHandle::new();
+        if self.state.tabs.active_tab_id() == Some(tab_id) {
+            self.local.scroll = UniformListScrollHandle::new();
+        }
         cx.notify();
+    }
+
+    pub(crate) fn set_local_path(
+        &mut self,
+        path: LocalPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab_id) = self.state.tabs.active_tab_id() {
+            self.set_tab_local_path(tab_id, path, window, cx);
+        } else {
+            self.local.scroll = UniformListScrollHandle::new();
+            cx.notify();
+        }
     }
 
     pub(crate) fn request_local_directory(
@@ -934,7 +950,7 @@ impl crate::workspace::Workspace {
 
     /// `cmd-f`: show the filter bar and route keys into the filter input.
     pub(crate) fn open_filter_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.filter_input_blocked() {
+        if self.filter_input_blocked(cx) {
             return;
         }
         let side = self.focused_side;
@@ -955,8 +971,8 @@ impl crate::workspace::Workspace {
     }
 
     /// Surfaces that own keyboard input block type-to-filter / cmd-f.
-    fn filter_input_blocked(&self) -> bool {
-        self.any_overlay_blocking(crate::workspace::modals::OverlayKind::blocks_pane_input)
+    fn filter_input_blocked(&self, cx: &gpui_kit::App) -> bool {
+        self.any_overlay_blocking(crate::workspace::modals::OverlayKind::blocks_pane_input, cx)
             || self.surface != WorkspaceSurface::Files
     }
 
@@ -969,7 +985,7 @@ impl crate::workspace::Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.filter_input_blocked() {
+        if self.filter_input_blocked(cx) {
             return;
         }
 
@@ -1112,17 +1128,17 @@ impl crate::workspace::Workspace {
         }
     }
 
-    pub(crate) fn navigate_pane_local(
+    pub(crate) fn navigate_tab_local(
         &mut self,
+        tab_id: TabId,
         path: LocalPath,
         op: HistoryOp,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
             return;
         };
-        let tab_id = tab.id;
         let current = tab.local.path.clone();
 
         let target = match op {
@@ -1162,21 +1178,36 @@ impl crate::workspace::Workspace {
             }
         };
 
-        self.set_local_path(target, window, cx);
-        self.clear_filter(PaneSide::Local);
-        self.selection_anchor = None;
+        self.set_tab_local_path(tab_id, target, window, cx);
+        if self.state.tabs.active_tab_id() == Some(tab_id) {
+            self.clear_filter(PaneSide::Local);
+            self.selection_anchor = None;
+        }
     }
 
-    pub(crate) fn navigate_pane_remote(
+    pub(crate) fn navigate_pane_local(
         &mut self,
+        path: LocalPath,
+        op: HistoryOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.state.tabs.active_tab_id() else {
+            return;
+        };
+        self.navigate_tab_local(tab_id, path, op, window, cx);
+    }
+
+    pub(crate) fn navigate_tab_remote(
+        &mut self,
+        tab_id: TabId,
         path: RemotePath,
         op: HistoryOp,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
             return;
         };
-        let tab_id = tab.id;
         let current = tab.remote.path.clone();
 
         // Peek history targets for Back/Forward without mutating stacks until
@@ -1246,8 +1277,22 @@ impl crate::workspace::Workspace {
             }
         }
 
-        self.clear_filter(PaneSide::Remote);
-        self.selection_anchor = None;
+        if self.state.tabs.active_tab_id() == Some(tab_id) {
+            self.clear_filter(PaneSide::Remote);
+            self.selection_anchor = None;
+        }
+    }
+
+    pub(crate) fn navigate_pane_remote(
+        &mut self,
+        path: RemotePath,
+        op: HistoryOp,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.state.tabs.active_tab_id() else {
+            return;
+        };
+        self.navigate_tab_remote(tab_id, path, op, cx);
     }
 
     pub(crate) fn pane_can_navigate_back(&self, side: PaneSide) -> bool {

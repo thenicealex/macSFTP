@@ -4,7 +4,7 @@ use gpui_kit::base::input::InputEvent;
 use gpui_kit::{App, Context, KeyDownEvent, SharedString, Window};
 use macsftp_core::{
     AuthCredential, AuthMethod, AuthMethodKind, ConnectionProfile, ConnectionSettings, ProfileId,
-    ResolvedConnectionRoute,
+    ResolvedConnectionRoute, TabId,
 };
 use macsftp_storage::ProfileMutationError;
 use macsftp_ui::{InputKeyResult, InputState, PlainInput};
@@ -55,6 +55,9 @@ impl ConnectField {
 /// form is open; submitting moves them into a zeroized
 /// `ConnectionSettings` and drops the form.
 pub(crate) struct ConnectForm {
+    /// Tab this connect sheet was opened for. Captured on open so submitting
+    /// never targets another tab if the original tab closed or focus shifted.
+    pub(crate) target_tab_id: Option<TabId>,
     pub(crate) inputs: std::collections::HashMap<ConnectField, PlainInput>,
     pub(crate) fields: ConnectionFields,
     pub(crate) route: ResolvedConnectionRoute,
@@ -95,6 +98,7 @@ impl DerefMut for ConnectForm {
 impl ConnectForm {
     pub(crate) fn empty() -> Self {
         Self {
+            target_tab_id: None,
             inputs: std::collections::HashMap::new(),
             fields: ConnectionFields::empty(),
             route: ResolvedConnectionRoute::Direct,
@@ -418,14 +422,13 @@ impl crate::workspace::Workspace {
     /// Open the connect form for the active tab, prefilling any cached
     /// session credentials or restored non-secret connection metadata.
     pub(crate) fn open_connect_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tab = self
-            .state
-            .tabs
-            .active_tab_id()
-            .and_then(|id| self.state.tabs.find_tab(id));
+        let Some(target_tab_id) = self.state.tabs.active_tab_id() else {
+            return;
+        };
+        let tab = self.state.tabs.find_tab(target_tab_id);
         let cached_settings = tab.and_then(|tab| tab.connection_settings.clone());
         let restored_target = tab.and_then(|tab| tab.restored_target.clone());
-        let form = if let Some(settings) = cached_settings {
+        let mut form = if let Some(settings) = cached_settings {
             Some(ConnectForm::prefilled(&settings))
         } else if let Some(restored) = restored_target {
             // Prefer live profile if still present.
@@ -445,6 +448,7 @@ impl crate::workspace::Workspace {
             None
         }
         .unwrap_or_else(ConnectForm::empty);
+        form.target_tab_id = Some(target_tab_id);
         self.connect_form_ui.form = Some(form);
         window.focus(&self.connect_form_ui.focus, cx);
         cx.notify();
@@ -452,7 +456,7 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn close_connect_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.connect_form_ui.form = None;
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 
@@ -460,6 +464,19 @@ impl crate::workspace::Workspace {
         let Some(form) = &mut self.connect_form_ui.form else {
             return;
         };
+        let Some(target_tab_id) = form.target_tab_id else {
+            self.connect_form_ui.form = None;
+            self.restore_focus_after_modal(window, cx);
+            cx.notify();
+            return;
+        };
+        if self.state.tabs.find_tab(target_tab_id).is_none() {
+            self.connect_form_ui.form = None;
+            self.show_status("The target tab was closed.".into(), cx);
+            self.restore_focus_after_modal(window, cx);
+            cx.notify();
+            return;
+        }
         match form.build_settings() {
             Ok(settings) => {
                 let profile_id = form.source_profile_id.filter(|&id| {
@@ -472,8 +489,8 @@ impl crate::workspace::Workspace {
                     }
                 });
                 self.connect_form_ui.form = None;
-                self.focus_pane(self.focused_side, window, cx);
-                self.connect_with(settings, profile_id, window, cx);
+                self.restore_focus_after_modal(window, cx);
+                self.connect_tab_with(target_tab_id, settings, profile_id, window, cx);
             }
             Err(message) => {
                 form.error = Some(message);
@@ -490,7 +507,14 @@ impl crate::workspace::Workspace {
         let Some(profile) = cx.resources().profiles.find_profile(profile_id).cloned() else {
             return;
         };
+        let target_tab_id = self
+            .connect_form_ui
+            .form
+            .as_ref()
+            .and_then(|existing| existing.target_tab_id)
+            .or_else(|| self.state.tabs.active_tab_id());
         let mut form = ConnectForm::from_profile(&profile);
+        form.target_tab_id = target_tab_id;
         match cx.resources().profiles.load_connection_settings(profile_id) {
             Ok(settings) => {
                 form.route = settings.route.clone();

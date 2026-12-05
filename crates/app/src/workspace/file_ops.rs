@@ -89,6 +89,7 @@ pub(crate) enum InlineEditKind {
 
 #[derive(Debug, Clone)]
 pub(crate) struct InlineEditState {
+    pub target_tab_id: TabId,
     pub side: PaneSide,
     pub kind: InlineEditKind,
     pub input: InputState,
@@ -125,8 +126,8 @@ impl crate::workspace::Workspace {
         }
     }
 
-    pub(crate) fn fs_scope_for_side(&self, side: PaneSide) -> Option<FsScope> {
-        let tab = self.active_tab()?;
+    pub(crate) fn fs_scope_for_tab_side(&self, tab_id: TabId, side: PaneSide) -> Option<FsScope> {
+        let tab = self.state.tabs.find_tab(tab_id)?;
         match side {
             PaneSide::Local => Some(FsScope::Local { tab_id: tab.id }),
             PaneSide::Remote => match tab.connection {
@@ -137,6 +138,11 @@ impl crate::workspace::Workspace {
                 _ => None,
             },
         }
+    }
+
+    pub(crate) fn fs_scope_for_side(&self, side: PaneSide) -> Option<FsScope> {
+        let tab_id = self.state.tabs.active_tab_id()?;
+        self.fs_scope_for_tab_side(tab_id, side)
     }
 
     pub(crate) fn request_delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -190,17 +196,20 @@ impl crate::workspace::Workspace {
             window,
             cx,
         );
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 
     pub(crate) fn cancel_delete_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.modal_inputs.delete_confirm = None;
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 
     pub(crate) fn begin_rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target_tab_id) = self.state.tabs.active_tab_id() else {
+            return;
+        };
         let side = self.focused_side;
         let mut entries = self.selected_fs_entries(side);
         if entries.len() != 1 {
@@ -208,7 +217,7 @@ impl crate::workspace::Workspace {
             cx.notify();
             return;
         }
-        if side == PaneSide::Remote && self.fs_scope_for_side(side).is_none() {
+        if side == PaneSide::Remote && self.fs_scope_for_tab_side(target_tab_id, side).is_none() {
             self.show_status("Connect to the server before renaming files.".into(), cx);
             cx.notify();
             return;
@@ -220,6 +229,7 @@ impl crate::workspace::Workspace {
             .unwrap_or_default();
         self.text_inputs.remove(&TextInputTarget::InlineEdit);
         self.modal_inputs.inline_edit = Some(InlineEditState {
+            target_tab_id,
             side,
             kind: InlineEditKind::Rename { entry },
             input: InputState::with_value(name),
@@ -234,10 +244,11 @@ impl crate::workspace::Workspace {
         let Some(tab) = self.active_tab() else {
             return;
         };
+        let target_tab_id = tab.id;
         let parent = match side {
             PaneSide::Local => tab.local.path.clone().map(FsPath::Local),
             PaneSide::Remote => {
-                if self.fs_scope_for_side(side).is_none() {
+                if self.fs_scope_for_tab_side(target_tab_id, side).is_none() {
                     self.status_message =
                         Some("Connect to the server before creating a folder.".into());
                     cx.notify();
@@ -253,6 +264,7 @@ impl crate::workspace::Workspace {
         };
         self.text_inputs.remove(&TextInputTarget::InlineEdit);
         self.modal_inputs.inline_edit = Some(InlineEditState {
+            target_tab_id,
             side,
             kind: InlineEditKind::NewFolder { parent },
             input: InputState::with_value("Untitled Folder"),
@@ -269,6 +281,14 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn submit_inline_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = self.modal_inputs.inline_edit.clone() else {
+            return;
+        };
+        let Some(target_tab) = self.state.tabs.find_tab(edit.target_tab_id) else {
+            self.modal_inputs.inline_edit = None;
+            self.text_inputs.remove(&TextInputTarget::InlineEdit);
+            self.show_status("The target tab was closed.".into(), cx);
+            self.restore_focus_after_modal(window, cx);
+            cx.notify();
             return;
         };
         let name = edit.input.value().trim().to_string();
@@ -291,21 +311,19 @@ impl crate::workspace::Workspace {
             cx.notify();
             return;
         }
-        // Sibling name collision check against the current listing.
-        if let Some(tab) = self.active_tab() {
-            let collision = match edit.side {
-                PaneSide::Local => tab.local.entries.iter().any(|e| e.name == name),
-                PaneSide::Remote => tab.remote.entries.iter().any(|e| e.name == name),
-            };
-            if collision {
-                if let Some(edit) = &mut self.modal_inputs.inline_edit {
-                    edit.error = Some("A file or folder with this name already exists.".into());
-                }
-                cx.notify();
-                return;
+        // Sibling name collision check against the target tab's listing.
+        let collision = match edit.side {
+            PaneSide::Local => target_tab.local.entries.iter().any(|e| e.name == name),
+            PaneSide::Remote => target_tab.remote.entries.iter().any(|e| e.name == name),
+        };
+        if collision {
+            if let Some(edit) = &mut self.modal_inputs.inline_edit {
+                edit.error = Some("A file or folder with this name already exists.".into());
             }
+            cx.notify();
+            return;
         }
-        let Some(scope) = self.fs_scope_for_side(edit.side) else {
+        let Some(scope) = self.fs_scope_for_tab_side(edit.target_tab_id, edit.side) else {
             self.show_status("Not Connected".into(), cx);
             cx.notify();
             return;
@@ -331,6 +349,7 @@ impl crate::workspace::Workspace {
         };
         self.modal_inputs.inline_edit = None;
         self.dispatch_fs(FsCommand { scope, op }, window, cx);
+        self.restore_focus_after_modal(window, cx);
     }
 
     pub(crate) fn handle_inline_edit_key(
@@ -346,6 +365,7 @@ impl crate::workspace::Workspace {
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
             cx.stop_propagation();
             self.cancel_inline_edit(cx);
+            self.restore_focus_after_modal(window, cx);
             return;
         }
         if keystroke.key == "enter" && !keystroke.modifiers.modified() {

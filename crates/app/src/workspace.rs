@@ -534,6 +534,67 @@ impl Workspace {
         self.focus_pane(PaneSide::Local, window, cx);
         cx.notify();
     }
+    /// Clear every view-local overlay bound to `tab_id` so closing (or
+    /// resetting) a tab never leaves a dangling sheet/prompt targeting it.
+    /// Returns whether any blocking overlay was dismissed.
+    pub(crate) fn clear_overlays_for_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) -> bool {
+        let mut cleared = false;
+        if self
+            .modal_inputs
+            .large_edit_confirm
+            .as_ref()
+            .is_some_and(|pending| pending.tab_id == tab_id)
+        {
+            self.modal_inputs.large_edit_confirm = None;
+            cleared = true;
+        }
+        if self
+            .modal_inputs
+            .delete_confirm
+            .as_ref()
+            .is_some_and(|state| match state.scope {
+                macsftp_core::FsScope::Local { tab_id: scope_tab }
+                | macsftp_core::FsScope::Remote {
+                    tab_id: scope_tab, ..
+                } => scope_tab == tab_id,
+            })
+        {
+            self.modal_inputs.delete_confirm = None;
+            cleared = true;
+        }
+        if self
+            .modal_inputs
+            .inline_edit
+            .as_ref()
+            .is_some_and(|edit| edit.target_tab_id == tab_id)
+        {
+            self.modal_inputs.inline_edit = None;
+            self.text_inputs.remove(&TextInputTarget::InlineEdit);
+            cleared = true;
+        }
+        if self.go_to_path.open && self.go_to_path.target_tab_id == Some(tab_id) {
+            self.go_to_path.open = false;
+            self.go_to_path.target_tab_id = None;
+            self.go_to_path.target_side = None;
+            self.go_to_path.input.clear();
+            self.go_to_path.error = None;
+            self.go_to_path.select_on_first_render = false;
+            self.text_inputs.remove(&TextInputTarget::GoToPath);
+            cleared = true;
+        }
+        if self
+            .connect_form_ui
+            .form
+            .as_ref()
+            .is_some_and(|form| form.target_tab_id == Some(tab_id))
+        {
+            self.connect_form_ui.form = None;
+            cleared = true;
+        }
+        self.clear_pending_link_check_for_tab(tab_id, cx);
+        cleared
+    }
+
     pub(crate) fn close_tab_by_id(
         &mut self,
         tab_id: TabId,
@@ -543,14 +604,7 @@ impl Workspace {
         if self.state.tabs.close_tab(tab_id).is_none() {
             return;
         }
-        if self
-            .modal_inputs
-            .large_edit_confirm
-            .as_ref()
-            .is_some_and(|pending| pending.tab_id == tab_id)
-        {
-            self.modal_inputs.large_edit_confirm = None;
-        }
+        let cleared_overlay = self.clear_overlays_for_tab(tab_id, cx);
         // Tear down any edit sessions on this tab and delete their temp dirs.
         // A closed tab can never advance its edit sessions, and a lingering
         // session would block re-editing the file forever (find_active keys on
@@ -575,9 +629,11 @@ impl Workspace {
         }
         // Modals bound to the closed tab's session are now stale; drop
         // them so their confirm buttons can never act (current architecture §6).
-        self.drain_expired_modals();
+        let drained_modals = self.drain_expired_modals();
         if self.state.tabs.tabs().is_empty() {
             window.focus(&self.workspace_focus, cx);
+        } else if cleared_overlay || drained_modals {
+            self.restore_focus_after_modal(window, cx);
         }
         self.reset_scroll_positions();
         cx.notify();
@@ -664,7 +720,7 @@ impl Workspace {
         }
         self.tab_switcher.open = false;
         self.tab_switcher.index = 0;
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
     pub(crate) fn confirm_tab_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -682,7 +738,7 @@ impl Workspace {
         if let Some(tab_id) = tab_id {
             self.activate_tab(tab_id, window, cx);
         }
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
     pub(crate) fn reset_scroll_positions(&mut self) {
@@ -1001,16 +1057,29 @@ impl Workspace {
         &mut self,
         settings: ConnectionSettings,
         profile_id: Option<ProfileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.state.tabs.active_tab_id() else {
+            return;
+        };
+        self.connect_tab_with(tab_id, settings, profile_id, window, cx);
+    }
+
+    pub(crate) fn connect_tab_with(
+        &mut self,
+        tab_id: TabId,
+        settings: ConnectionSettings,
+        profile_id: Option<ProfileId>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
             return;
         };
         if crate::workspace::helpers::connection_in_flight(&tab.connection) {
             return;
         }
-        let tab_id = tab.id;
         let next_epoch = tab.session_epoch + 1;
         let is_reconnect = matches!(tab.connection, ConnectionState::Connected { .. });
 
@@ -1419,23 +1488,57 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|workspace, _: &NewTab, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.open_new_tab(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &CloseTab, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 if let Some(active_tab_id) = workspace.state.tabs.active_tab_id() {
                     workspace.close_tab_by_id(active_tab_id, window, cx);
                 }
             }))
             .on_action(cx.listener(|workspace, _: &ActivateNextTab, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.activate_tab_in_direction(1, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &ActivatePrevTab, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.activate_tab_in_direction(-1, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &TabSwitcherNext, window, cx| {
+                if workspace.top_overlay(cx).is_some_and(|overlay| {
+                    overlay != modals::OverlayKind::TabSwitcher && overlay.blocks_pane_input()
+                }) {
+                    return;
+                }
                 workspace.tab_switcher_next(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &TabSwitcherPrev, window, cx| {
+                if workspace.top_overlay(cx).is_some_and(|overlay| {
+                    overlay != modals::OverlayKind::TabSwitcher && overlay.blocks_pane_input()
+                }) {
+                    return;
+                }
                 workspace.tab_switcher_prev(window, cx);
             }))
             .on_action(
@@ -1444,9 +1547,21 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|workspace, _: &FocusLocalPane, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.focus_pane(PaneSide::Local, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &FocusRemotePane, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.focus_pane(PaneSide::Remote, window, cx);
             }))
             .on_action(
@@ -1615,7 +1730,7 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|workspace, _: &OpenSettings, window, cx| {
-                if workspace.can_switch_surface() {
+                if workspace.can_switch_surface(cx) {
                     workspace.modal_inputs.about_open = false;
                     workspace.surface = WorkspaceSurface::Settings;
                     workspace.settings.section = SettingsSection::General;
@@ -1624,7 +1739,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|workspace, _: &OpenProfiles, window, cx| {
-                if workspace.can_switch_surface() {
+                if workspace.can_switch_surface(cx) {
                     workspace.modal_inputs.about_open = false;
                     workspace.surface = WorkspaceSurface::Settings;
                     workspace.set_settings_section(SettingsSection::Profiles, cx);
@@ -1633,7 +1748,7 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|workspace, _: &ShowAbout, _window, cx| {
-                if workspace.can_switch_surface() {
+                if workspace.can_switch_surface(cx) {
                     workspace.modal_inputs.about_open = true;
                     cx.notify();
                 }

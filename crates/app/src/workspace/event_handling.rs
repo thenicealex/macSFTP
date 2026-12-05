@@ -29,10 +29,18 @@ impl crate::workspace::Workspace {
                 // sent; nothing to update.
             }
             WindowEvent::HostKeyUnknown(prompt) => {
+                let request_id = prompt.request_id;
                 if let Some(tab) = self.state.tabs.find_tab_mut(prompt.tab_id) {
                     tab.await_host_key(prompt.session_id, prompt.request_id);
                     self.state.modals.active.push(ModalRequest::HostKey(prompt));
-                    window.focus(&self.modal_focus, cx);
+                    if self.top_overlay(cx)
+                        == Some(crate::workspace::modals::OverlayKind::HostKeyTrust)
+                        && self
+                            .active_host_key_prompt()
+                            .is_some_and(|active| active.request_id == request_id)
+                    {
+                        window.focus(&self.modal_focus, cx);
+                    }
                 }
             }
             WindowEvent::KeyboardInteractivePrompt(prompt) => {
@@ -146,7 +154,7 @@ impl crate::workspace::Workspace {
                 }
                 let had_modal = self.drain_expired_modals();
                 if had_modal {
-                    self.focus_pane(self.focused_side, window, cx);
+                    self.restore_focus_after_modal(window, cx);
                 }
             }
             WindowEvent::AuthFailed(scoped) => {
@@ -155,7 +163,7 @@ impl crate::workspace::Workspace {
                 }
                 let had_modal = self.drain_expired_modals();
                 if had_modal {
-                    self.focus_pane(self.focused_side, window, cx);
+                    self.restore_focus_after_modal(window, cx);
                 }
             }
             WindowEvent::RemoteDirLoading(scoped) => {

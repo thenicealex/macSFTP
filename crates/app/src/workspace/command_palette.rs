@@ -41,7 +41,7 @@ impl Workspace {
         self.palette.open = false;
         self.palette.input.clear();
         self.palette.selected = 0;
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 

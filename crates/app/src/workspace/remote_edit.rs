@@ -456,6 +456,18 @@ impl Workspace {
         execute_edit_effects(&mut host, effects);
     }
 
+    /// Active edit-conflict session owned by the active tab, if any.
+    /// Single source of truth shared by `OverlayKind::EditConflict`,
+    /// `CancelActiveModal`, and `render_edit_conflict_modal`.
+    pub(crate) fn active_edit_conflict_session(&self, cx: &gpui_kit::App) -> Option<EditSessionId> {
+        let tab = self.active_tab()?;
+        cx.resources()
+            .edit_sessions
+            .conflict_sessions()
+            .find(|session| session.tab_id == tab.id)
+            .map(|session| session.id)
+    }
+
     pub(crate) fn render_large_edit_modal(
         &self,
         window: &mut Window,
@@ -474,6 +486,8 @@ impl Workspace {
         };
 
         let card = div()
+            .key_context("EditConflictModal")
+            .track_focus(&self.modal_focus)
             .flex()
             .flex_col()
             .gap_3()
@@ -504,16 +518,18 @@ impl Workspace {
                     .gap_2()
                     .child(
                         text_button("large-edit-cancel", "Cancel").on_click(cx.listener(
-                            |workspace, _event, _window, cx| {
+                            |workspace, _event, window, cx| {
                                 workspace.cancel_large_edit(cx);
+                                workspace.restore_focus_after_modal(window, cx);
                             },
                         )),
                     )
                     .child(
                         text_button("large-edit-confirm", "Open for Editing")
                             .primary(true)
-                            .on_click(cx.listener(|workspace, _event, _window, cx| {
+                            .on_click(cx.listener(|workspace, _event, window, cx| {
                                 workspace.confirm_large_edit(cx);
+                                workspace.restore_focus_after_modal(window, cx);
                             })),
                     ),
             );
@@ -541,13 +557,7 @@ impl Workspace {
     ) -> Option<gpui_kit::AnyElement> {
         // One lookup feeds both the fade and the body, so the two can never
         // disagree about whether a conflict is up.
-        let conflict = self.active_tab().and_then(|tab| {
-            cx.resources()
-                .edit_sessions
-                .conflict_sessions()
-                .find(|session| session.tab_id == tab.id)
-                .map(|session| session.id)
-        });
+        let conflict = self.active_edit_conflict_session(cx);
         let fade = OverlayFade::sample("edit-conflict", conflict.is_some(), window, cx);
         let id = conflict?;
         let theme = cx.theme().clone();
@@ -568,6 +578,8 @@ impl Workspace {
             .unwrap_or((false, None));
 
         let card = div()
+            .key_context("EditConflictModal")
+            .track_focus(&self.modal_focus)
             .flex()
             .flex_col()
             .gap_3()
@@ -640,34 +652,37 @@ impl Workspace {
                             .gap_2()
                             .child(
                                 text_button("edit-conflict-later", "Decide Later").on_click(
-                                    cx.listener(move |workspace, _event, _window, cx| {
+                                    cx.listener(move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::Later,
                                             cx,
                                         );
+                                        workspace.restore_focus_after_modal(window, cx);
                                     }),
                                 ),
                             )
                             .child(
                                 text_button("edit-conflict-discard", "Discard My Changes")
-                                    .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                                    .on_click(cx.listener(move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::DiscardLocal,
                                             cx,
                                         );
+                                        workspace.restore_focus_after_modal(window, cx);
                                     })),
                             )
                             .child(
                                 text_button("edit-conflict-overwrite", "Replace Server File")
                                     .danger(true)
-                                    .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                                    .on_click(cx.listener(move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::Overwrite,
                                             cx,
                                         );
+                                        workspace.restore_focus_after_modal(window, cx);
                                     })),
                             ),
                     ),

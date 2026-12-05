@@ -12381,3 +12381,481 @@ fn settings_imports_selected_ssh_config_hosts_via_save_request(cx: &mut TestAppC
         );
     });
 }
+
+#[gpui_kit::test]
+fn dismissing_top_modal_keeps_focus_on_next_queued_modal(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let conflict_prompt = TransferConflictPrompt {
+        request_id: ConflictRequestId(10),
+        plan_id: TransferPlanId(1),
+        transfer_id: TransferId(1),
+        source: TransferEndpoint::Local(LocalPath::new("/tmp/a.txt")),
+        destination: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+        source_size: Some(10),
+        source_modified_at: None,
+    };
+    let host_key_prompt = HostKeyPrompt {
+        request_id: TrustRequestId(20),
+        tab_id: TabId(1),
+        session_id: SessionId(1),
+        session_epoch: 1,
+        host: "example.com".to_string(),
+        port: 22,
+        algorithm: "ssh-ed25519".to_string(),
+        fingerprint_sha256: "SHA256:test".to_string(),
+    };
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let tab = workspace.active_tab_mut().expect("active tab");
+        tab.begin_connect(SessionId(1));
+        workspace.present_transfer_conflict(conflict_prompt.clone(), window, cx);
+        workspace.handle_window_event(WindowEvent::HostKeyUnknown(host_key_prompt), window, cx);
+    });
+    cx.run_until_parked();
+
+    // HostKeyTrust sits above TransferConflict; dismissing it must keep focus
+    // on modal_focus while TransferConflict remains queued.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.accept_host_key(TrustRequestId(20), window, cx);
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::TransferConflict)
+        );
+        assert!(
+            workspace.modal_focus.is_focused(window),
+            "focus must stay on modal_focus while TransferConflict is still queued"
+        );
+        assert!(!workspace.local_pane_focus.is_focused(window));
+    });
+
+    // Resolving the final modal returns focus to the active file pane.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.resolve_transfer_conflict(
+            &conflict_prompt,
+            ConflictDecision::Skip {
+                apply_to_all: false,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(workspace.top_overlay(cx), None);
+        assert!(
+            workspace.local_pane_focus.is_focused(window),
+            "focus must return to the active pane once all modals are dismissed"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn background_tab_handshake_prompts_do_not_steal_focus_from_active_pane(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    // Put TabId(1) into Connecting, then open and focus TabId(2).
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace
+            .state
+            .tabs
+            .find_tab_mut(TabId(1))
+            .expect("tab 1")
+            .begin_connect(SessionId(1));
+        workspace.open_new_tab(window, cx);
+        workspace.focus_pane(PaneSide::Local, window, cx);
+    });
+    cx.run_until_parked();
+
+    // Background tab receives HostKeyUnknown: must NOT steal focus from TabId(2).
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(workspace.state.tabs.active_tab_id(), Some(TabId(2)));
+        assert!(workspace.local_pane_focus.is_focused(window));
+
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(30),
+                tab_id: TabId(1),
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "bg.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:bg".to_string(),
+            }),
+            window,
+            cx,
+        );
+        assert!(
+            workspace.local_pane_focus.is_focused(window),
+            "background HostKeyUnknown must not steal focus from active pane"
+        );
+        assert!(!workspace.modal_focus.is_focused(window));
+
+        // Background tab receives KeyboardInteractivePrompt: must NOT steal focus either.
+        workspace.handle_window_event(
+            WindowEvent::KeyboardInteractivePrompt(KeyboardInteractivePrompt {
+                request_id: KeyboardInteractiveRequestId(31),
+                scope: RemoteEventScope::new(TabId(1), SessionId(1), 1),
+                name: "2FA".to_string(),
+                instruction: "Enter code".to_string(),
+                prompts: vec![KeyboardInteractivePromptField {
+                    prompt: "Code:".to_string(),
+                    echo: false,
+                }],
+            }),
+            window,
+            cx,
+        );
+        assert!(
+            workspace.local_pane_focus.is_focused(window),
+            "background KeyboardInteractivePrompt must not steal focus from active pane"
+        );
+        assert!(!workspace.modal_focus.is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
+fn accept_and_reject_host_key_update_prompt_tab_not_active_tab(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace
+            .state
+            .tabs
+            .find_tab_mut(TabId(1))
+            .expect("tab 1")
+            .begin_connect(SessionId(1));
+        workspace.open_new_tab(window, cx);
+        workspace
+            .state
+            .tabs
+            .find_tab_mut(TabId(2))
+            .expect("tab 2")
+            .begin_connect(SessionId(2));
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(40),
+                tab_id: TabId(1),
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "one.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:one".to_string(),
+            }),
+            window,
+            cx,
+        );
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(41),
+                tab_id: TabId(2),
+                session_id: SessionId(2),
+                session_epoch: 1,
+                host: "two.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:two".to_string(),
+            }),
+            window,
+            cx,
+        );
+    });
+
+    // TabId(2) is active, but accepting TrustRequestId(40) must update TabId(1).
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(workspace.state.tabs.active_tab_id(), Some(TabId(2)));
+        workspace.accept_host_key(TrustRequestId(40), window, cx);
+        assert!(matches!(
+            workspace
+                .state
+                .tabs
+                .find_tab(TabId(1))
+                .expect("tab 1")
+                .connection,
+            ConnectionState::Connecting {
+                session_id: SessionId(1),
+                session_epoch: 1
+            }
+        ));
+        assert!(matches!(
+            workspace
+                .state
+                .tabs
+                .find_tab(TabId(2))
+                .expect("tab 2")
+                .connection,
+            ConnectionState::AwaitingHostKey {
+                request_id: TrustRequestId(41),
+                ..
+            }
+        ));
+    });
+
+    // Now put TabId(1) back into AwaitingHostKey with TrustRequestId(42) and
+    // reject it while TabId(2) is still active.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(42),
+                tab_id: TabId(1),
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "one.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:one".to_string(),
+            }),
+            window,
+            cx,
+        );
+        workspace.reject_host_key(TrustRequestId(42), window, cx);
+        assert!(matches!(
+            workspace
+                .state
+                .tabs
+                .find_tab(TabId(1))
+                .expect("tab 1")
+                .connection,
+            ConnectionState::Disconnected {
+                reason: DisconnectReason::UserRequested
+            }
+        ));
+        assert!(
+            matches!(
+                workspace
+                    .state
+                    .tabs
+                    .find_tab(TabId(2))
+                    .expect("tab 2")
+                    .connection,
+                ConnectionState::AwaitingHostKey {
+                    request_id: TrustRequestId(41),
+                    ..
+                }
+            ),
+            "rejecting Tab 1's host key must not disconnect active Tab 2"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn edit_conflict_is_top_overlay_blocks_pane_input_and_escape_returns_to_editing(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let id = register_conflict_session(
+        &workspace,
+        &mut cx,
+        RemotePath::new("/home/tester/conflict.txt"),
+        LocalPath::new("/tmp/edits/1/conflict.txt"),
+    );
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::EditConflict)
+        );
+        assert!(crate::workspace::modals::OverlayKind::EditConflict.blocks_pane_input());
+        assert!(!workspace.can_switch_surface(cx));
+    });
+
+    // Keyboard tab/pane actions must not penetrate EditConflict.
+    cx.dispatch_action(NewTab);
+    cx.dispatch_action(crate::app_actions::FocusRemotePane);
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.state.tabs.tabs().len(), 1);
+        assert_eq!(workspace.focused_side, PaneSide::Local);
+    });
+
+    // Escape routes through CancelActiveModal -> ConflictChoice::Later -> Editing.
+    cx.dispatch_action(CancelActiveModal);
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(workspace.top_overlay(cx), None);
+        assert_eq!(
+            cx.resources()
+                .edit_sessions
+                .session(id)
+                .map(|session| session.phase.clone()),
+            Some(EditPhase::Editing)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn overlays_bind_to_target_tab_id_and_abort_safely_when_closed(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    // Open TabId(2) so TabId(1) remains alive when TabId(2) closes.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_new_tab(window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. ConnectForm captures target_tab_id and aborts if its target tab is gone.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_mut()
+            .expect("connect form opens");
+        assert_eq!(form.target_tab_id, Some(TabId(2)));
+        form.host.set_value("example.com");
+        form.username.set_value("alice");
+        form.password.set_value("secret");
+        // Simulate a stale target tab (closed without clearing) to assert the submit guard.
+        form.target_tab_id = Some(TabId(999));
+        workspace.submit_connect_form(window, cx);
+        assert!(workspace.connect_form_ui.form.is_none());
+        assert_eq!(
+            workspace
+                .status_message
+                .as_deref()
+                .map(|msg| msg.to_string()),
+            Some("The target tab was closed.".to_string())
+        );
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "stale ConnectForm must not send ConnectTab for another tab"
+    );
+
+    // 2. GoToPath captures target_tab_id and aborts safely if its target tab is gone.
+    let tab1_local_before = workspace.read_with(&cx, |workspace, _| {
+        workspace
+            .state
+            .tabs
+            .find_tab(TabId(1))
+            .expect("tab 1")
+            .local
+            .path
+            .clone()
+    });
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_go_to_path(window, cx);
+        assert_eq!(workspace.go_to_path.target_tab_id, Some(TabId(2)));
+        workspace.go_to_path.input.set_value("/tmp");
+        workspace.go_to_path.target_tab_id = Some(TabId(999));
+        workspace.submit_go_to_path(window, cx);
+        assert!(!workspace.go_to_path.open);
+        assert_eq!(
+            workspace
+                .state
+                .tabs
+                .find_tab(TabId(1))
+                .expect("tab 1")
+                .local
+                .path,
+            tab1_local_before,
+            "stale GoToPath must not navigate another tab"
+        );
+    });
+
+    // 3. InlineEdit captures target_tab_id and aborts safely if its target tab is gone.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.begin_new_folder(window, cx);
+        let edit = workspace
+            .modal_inputs
+            .inline_edit
+            .as_mut()
+            .expect("inline edit opens");
+        assert_eq!(edit.target_tab_id, TabId(2));
+        edit.target_tab_id = TabId(999);
+        workspace.submit_inline_edit(window, cx);
+        assert!(workspace.modal_inputs.inline_edit.is_none());
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "stale InlineEdit must not dispatch filesystem operations"
+    );
+
+    // 4. close_tab_by_id clears overlays bound to the closed tab automatically.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        workspace.go_to_path.open = true;
+        workspace.go_to_path.target_tab_id = Some(TabId(2));
+        workspace.modal_inputs.inline_edit = Some(crate::workspace::file_ops::InlineEditState {
+            target_tab_id: TabId(2),
+            side: PaneSide::Local,
+            kind: crate::workspace::file_ops::InlineEditKind::NewFolder {
+                parent: macsftp_core::FsPath::Local(LocalPath::new("/tmp")),
+            },
+            input: InputState::with_value("folder"),
+            error: None,
+        });
+        workspace.modal_inputs.delete_confirm =
+            Some(crate::workspace::file_ops::DeleteConfirmState {
+                scope: macsftp_core::FsScope::Local { tab_id: TabId(2) },
+                entries: vec![],
+                dont_ask_again: false,
+            });
+        workspace.close_tab_by_id(TabId(2), window, cx);
+        assert!(workspace.connect_form_ui.form.is_none());
+        assert!(!workspace.go_to_path.open);
+        assert!(workspace.modal_inputs.inline_edit.is_none());
+        assert!(workspace.modal_inputs.delete_confirm.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn blocking_modal_guards_workspace_tab_and_pane_keyboard_actions(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace
+            .active_tab_mut()
+            .expect("tab 1")
+            .begin_connect(SessionId(1));
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(55),
+                tab_id: TabId(1),
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "guard.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:guard".to_string(),
+            }),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // Keyboard actions must be blocked while HostKeyTrust is active.
+    cx.dispatch_action(NewTab);
+    cx.dispatch_action(CloseTab);
+    cx.dispatch_action(crate::app_actions::FocusRemotePane);
+    cx.dispatch_action(crate::app_actions::TabSwitcherNext);
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.tabs.tabs().len(),
+            1,
+            "NewTab and CloseTab must not fire while a blocking modal is open"
+        );
+        assert_eq!(
+            workspace.focused_side,
+            PaneSide::Local,
+            "FocusRemotePane must not steal focus while a blocking modal is open"
+        );
+        assert!(
+            !workspace.tab_switcher.open,
+            "TabSwitcherNext must not open while a blocking modal is open"
+        );
+    });
+
+    // Programmatic close_tab_by_id still closes the tab and drains its modal.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.close_tab_by_id(TabId(1), window, cx);
+        assert!(workspace.state.tabs.tabs().is_empty());
+        assert!(workspace.state.modals.active.is_empty());
+    });
+}

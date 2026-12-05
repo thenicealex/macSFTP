@@ -202,6 +202,8 @@ impl TabSwitcherUi {
 /// Go-to-path popover state (path jump within the focused pane).
 pub(crate) struct GoToPathUi {
     pub(crate) open: bool,
+    pub(crate) target_tab_id: Option<macsftp_core::TabId>,
+    pub(crate) target_side: Option<crate::workspace::PaneSide>,
     pub(crate) input: InputState,
     pub(crate) error: Option<gpui_kit::SharedString>,
     /// The dialog pre-filled with the pane's current path; the fresh text
@@ -214,6 +216,8 @@ impl GoToPathUi {
     pub(crate) fn new() -> Self {
         Self {
             open: false,
+            target_tab_id: None,
+            target_side: None,
             input: InputState::new(),
             error: None,
             select_on_first_render: false,
