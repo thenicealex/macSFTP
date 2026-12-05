@@ -571,14 +571,27 @@ impl crate::workspace::Workspace {
         .into_any_element()
     }
 
+    fn update_config_setting(
+        &mut self,
+        label: &'static str,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(
+            &mut macsftp_storage::ConfigStore,
+        ) -> Result<(), macsftp_storage::ConfigError>,
+    ) {
+        let result = apply(&mut cx.resources_mut().config);
+        self.finish_config_change(result, label, cx);
+        cx.notify();
+    }
+
     pub(crate) fn set_confirm_delete_setting(
         &mut self,
         confirm_delete: bool,
         cx: &mut Context<Self>,
     ) {
-        let result = cx.resources_mut().config.set_confirm_delete(confirm_delete);
-        self.finish_config_change(result, "confirm_delete", cx);
-        cx.notify();
+        self.update_config_setting("confirm_delete", cx, |config| {
+            config.set_confirm_delete(confirm_delete)
+        });
     }
 
     pub(crate) fn set_show_local_hidden_files_setting(
@@ -586,12 +599,9 @@ impl crate::workspace::Workspace {
         show_local_hidden_files: bool,
         cx: &mut Context<Self>,
     ) {
-        let result = cx
-            .resources_mut()
-            .config
-            .set_show_local_hidden_files(show_local_hidden_files);
-        self.finish_config_change(result, "show_local_hidden_files", cx);
-        cx.notify();
+        self.update_config_setting("show_local_hidden_files", cx, |config| {
+            config.set_show_local_hidden_files(show_local_hidden_files)
+        });
     }
 
     pub(crate) fn set_show_remote_hidden_files_setting(
@@ -599,12 +609,9 @@ impl crate::workspace::Workspace {
         show_remote_hidden_files: bool,
         cx: &mut Context<Self>,
     ) {
-        let result = cx
-            .resources_mut()
-            .config
-            .set_show_remote_hidden_files(show_remote_hidden_files);
-        self.finish_config_change(result, "show_remote_hidden_files", cx);
-        cx.notify();
+        self.update_config_setting("show_remote_hidden_files", cx, |config| {
+            config.set_show_remote_hidden_files(show_remote_hidden_files)
+        });
     }
 
     pub(crate) fn set_metadata_preserve_mtime(
@@ -612,12 +619,9 @@ impl crate::workspace::Workspace {
         preserve_mtime: bool,
         cx: &mut Context<Self>,
     ) {
-        let result = cx
-            .resources_mut()
-            .config
-            .set_metadata_preserve_mtime(preserve_mtime);
-        self.finish_config_change(result, "metadata preserve_mtime", cx);
-        cx.notify();
+        self.update_config_setting("metadata preserve_mtime", cx, |config| {
+            config.set_metadata_preserve_mtime(preserve_mtime)
+        });
     }
 
     pub(crate) fn set_metadata_preserve_permissions(
@@ -625,12 +629,9 @@ impl crate::workspace::Workspace {
         preserve_permissions: bool,
         cx: &mut Context<Self>,
     ) {
-        let result = cx
-            .resources_mut()
-            .config
-            .set_metadata_preserve_permissions(preserve_permissions);
-        self.finish_config_change(result, "metadata preserve_permissions", cx);
-        cx.notify();
+        self.update_config_setting("metadata preserve_permissions", cx, |config| {
+            config.set_metadata_preserve_permissions(preserve_permissions)
+        });
     }
 
     /// Focus the Settings → Editor external-editor field (click or key entry).
@@ -1174,21 +1175,7 @@ impl crate::workspace::Workspace {
             labeled_row(label, input)
                 .id(("profile-editor-field", field as usize))
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
-                    workspace.settings.profile_filter_focused = false;
-                    if let Some(editor) = workspace.settings.profile_editor.as_mut() {
-                        editor.focused_field = field;
-                    }
-                    if let Some(input) = workspace
-                        .settings
-                        .profile_editor
-                        .as_ref()
-                        .and_then(|editor| editor.inputs.get(&field))
-                    {
-                        input.focus(window, cx);
-                    } else {
-                        window.focus(&workspace.modal_focus, cx);
-                    }
-                    cx.notify();
+                    workspace.focus_profile_editor_field(field, window, cx);
                 }))
                 .into_any_element()
         };
@@ -1342,21 +1329,7 @@ impl crate::workspace::Workspace {
             div()
                 .id(("profile-editor-field", field as usize))
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
-                    workspace.settings.profile_filter_focused = false;
-                    if let Some(editor) = workspace.settings.profile_editor.as_mut() {
-                        editor.focused_field = field;
-                    }
-                    if let Some(input) = workspace
-                        .settings
-                        .profile_editor
-                        .as_ref()
-                        .and_then(|editor| editor.inputs.get(&field))
-                    {
-                        input.focus(window, cx);
-                    } else {
-                        window.focus(&workspace.modal_focus, cx);
-                    }
-                    cx.notify();
+                    workspace.focus_profile_editor_field(field, window, cx);
                 }))
                 .child(plain_text_field(
                     ("profile-editor-input", field as usize),
@@ -2374,5 +2347,28 @@ impl crate::workspace::Workspace {
                     ),
             )
             .into_any_element()
+    }
+
+    fn focus_profile_editor_field(
+        &mut self,
+        field: ProfileEditorField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.profile_filter_focused = false;
+        if let Some(editor) = self.settings.profile_editor.as_mut() {
+            editor.focused_field = field;
+        }
+        if let Some(input) = self
+            .settings
+            .profile_editor
+            .as_ref()
+            .and_then(|editor| editor.inputs.get(&field))
+        {
+            input.focus(window, cx);
+        } else {
+            window.focus(&self.modal_focus, cx);
+        }
+        cx.notify();
     }
 }

@@ -2,8 +2,8 @@ use std::path::Path;
 
 use gpui_kit::base::Button;
 use gpui_kit::{
-    Context, IntoElement, KeyDownEvent, ParentElement, SharedString, Styled, Window, div,
-    prelude::*, px,
+    Context, Div, IntoElement, KeyDownEvent, ParentElement, SharedString, Stateful, Styled, Window,
+    div, prelude::*, px,
 };
 use macsftp_core::{
     AppCommand, AuthMethodKind, ConflictDecision, ConflictDecisionCommand, ConflictRequestId,
@@ -13,8 +13,9 @@ use macsftp_core::{
     TrustRequestId,
 };
 use macsftp_ui::{
-    ActiveTheme, IconName, InputKeyResult, InputState, TextFieldModel, TextRoleExt, copy_name,
-    format_size, format_timestamp, icon_button, plain_text_field, text_button, text_field,
+    ActiveTheme, IconName, InputKeyResult, InputState, TextFieldModel, TextRoleExt, Theme,
+    copy_name, format_size, format_timestamp, icon_button, plain_text_field, text_button,
+    text_field,
 };
 
 use crate::resources::{ActiveResources, ActiveTransfers};
@@ -25,6 +26,51 @@ use crate::workspace::profiles::{SettingsSection, profile_list_label};
 use crate::workspace::view_state::KeyboardInteractiveUi;
 use crate::workspace::*;
 use macsftp_core::HistoryOp;
+
+fn modal_scrim(id: &'static str, theme: &Theme, opacity: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme.scrim())
+        .opacity(opacity)
+}
+
+fn modal_card(theme: &Theme, width: f32) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .w(px(width))
+        .p_4()
+        .bg(theme.colors.elevated_surface)
+        .border_1()
+        .border_color(theme.colors.border)
+        .rounded(theme.sizes.modal_radius)
+        .shadow(theme.shadow_modal())
+}
+
+fn modal_title(theme: &Theme, title: impl Into<SharedString>) -> Div {
+    div()
+        .text_role(theme, theme.typography.title)
+        .text_color(theme.colors.text)
+        .child(title.into())
+}
+
+fn modal_secondary_text(theme: &Theme, text: impl Into<SharedString>) -> Div {
+    div()
+        .text_role(theme, theme.typography.secondary)
+        .text_color(theme.colors.text_muted)
+        .child(text.into())
+}
+
+fn modal_action_row() -> Div {
+    div().flex().flex_wrap().justify_end().gap_2()
+}
 
 /// Every modal, sheet, surface, or popover that can sit above the file panes
 /// and compete for Escape, surface switching, or pane keyboard input.
@@ -634,48 +680,26 @@ impl crate::workspace::Workspace {
         };
 
         Some(
-            div()
-                .id("go-to-path-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.scrim())
-                .opacity(fade.opacity())
+            modal_scrim("go-to-path-scrim", &theme, fade.opacity())
                 .child(
-                    div()
+                    modal_card(&theme, 460.0)
                         .key_context("GoToPath")
                         .track_focus(&self.modal_focus)
                         .on_key_down(cx.listener(Self::handle_go_to_path_key))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .w(px(460.0))
-                        .p_4()
-                        .bg(theme.colors.elevated_surface)
-                        .border_1()
-                        .border_color(theme.colors.border)
-                        .rounded(theme.sizes.modal_radius)
-                        .shadow(theme.shadow_modal())
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.title)
-                                .text_color(theme.colors.text)
-                                .child(format!("Go to Folder ({side_label})")),
-                        )
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.secondary)
-                                .text_color(theme.colors.text_muted)
-                                .child(if self.go_to_path.input.value().is_empty() {
-                                    "Enter a full folder path. Press Enter to open or Esc to cancel."
-                                } else {
-                                    "Edit the path, then press Enter to open or Esc to cancel."
-                                }),
-                        )
-                        .child(self.render_text_input(TextInputTarget::GoToPath, "go-to-path-input", cx))
+                        .child(modal_title(&theme, format!("Go to Folder ({side_label})")))
+                        .child(modal_secondary_text(
+                            &theme,
+                            if self.go_to_path.input.value().is_empty() {
+                                "Enter a full folder path. Press Enter to open or Esc to cancel."
+                            } else {
+                                "Edit the path, then press Enter to open or Esc to cancel."
+                            },
+                        ))
+                        .child(self.render_text_input(
+                            TextInputTarget::GoToPath,
+                            "go-to-path-input",
+                            cx,
+                        ))
                         .when_some(self.go_to_path.error.clone(), |card, error| {
                             card.child(
                                 div()
@@ -685,11 +709,7 @@ impl crate::workspace::Workspace {
                             )
                         })
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap_2()
+                            modal_action_row()
                                 .child(text_button("go-to-path-cancel", "Cancel").on_click(
                                     cx.listener(|workspace, _event, window, cx| {
                                         workspace.close_go_to_path(window, cx);
@@ -819,7 +839,7 @@ impl crate::workspace::Workspace {
             row
         };
 
-        let mut card = div()
+        let mut card = modal_card(&theme, 476.0)
             .key_context(crate::app_actions::CONNECT_FORM_CONTEXT)
             .on_action(cx.listener(
                 |workspace, _: &crate::app_actions::FocusNextField, window, cx| {
@@ -833,22 +853,7 @@ impl crate::workspace::Workspace {
             ))
             .track_focus(&self.connect_form_ui.focus)
             .on_key_down(cx.listener(Self::handle_connect_form_key))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(px(476.0))
-            .p_4()
-            .bg(theme.colors.elevated_surface)
-            .border_1()
-            .border_color(theme.colors.border)
-            .rounded(theme.sizes.modal_radius)
-            .shadow(theme.shadow_modal())
-            .child(
-                div()
-                    .text_role(&theme, theme.typography.title)
-                    .text_color(theme.colors.text)
-                    .child("Connect to Server"),
-            );
+            .child(modal_title(&theme, "Connect to Server"));
 
         if let Some(error) = &form.error {
             card = card.child(
@@ -1410,11 +1415,7 @@ impl crate::workspace::Workspace {
         };
 
         card = card.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_2()
+            modal_action_row()
                 .child(
                     text_button("connect-cancel", "Cancel").on_click(cx.listener(
                         |workspace, _event, window, cx| {
@@ -1432,16 +1433,7 @@ impl crate::workspace::Workspace {
         );
 
         Some(
-            div()
-                .id("connect-form-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.scrim())
-                .opacity(fade.opacity())
+            modal_scrim("connect-form-scrim", &theme, fade.opacity())
                 .child(card)
                 .into_any_element(),
         )
@@ -1512,39 +1504,22 @@ impl crate::workspace::Workspace {
             .get(&prompt.request_id)?;
         let theme = cx.theme().clone();
         let request_id = prompt.request_id;
-        let mut card = div()
+        let mut card = modal_card(&theme, 520.0)
             .id("keyboard-interactive-card")
             .key_context("KeyboardInteractive")
             .track_focus(&self.modal_focus)
             .on_key_down(cx.listener(Self::handle_keyboard_interactive_key))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(px(520.0))
             .max_w_full()
-            .p_4()
-            .rounded(theme.sizes.modal_radius)
-            .border_1()
-            .border_color(theme.colors.border)
-            .bg(theme.colors.elevated_surface)
-            .shadow(theme.shadow_modal())
-            .child(
-                div()
-                    .text_role(&theme, theme.typography.title)
-                    .text_color(theme.colors.text)
-                    .child(if prompt.name.is_empty() {
-                        "Complete Sign-In".to_string()
-                    } else {
-                        prompt.name.clone()
-                    }),
-            );
+            .child(modal_title(
+                &theme,
+                if prompt.name.is_empty() {
+                    "Complete Sign-In".to_string()
+                } else {
+                    prompt.name.clone()
+                },
+            ));
         if !prompt.instruction.is_empty() {
-            card = card.child(
-                div()
-                    .text_role(&theme, theme.typography.secondary)
-                    .text_color(theme.colors.text_muted)
-                    .child(prompt.instruction.clone()),
-            );
+            card = card.child(modal_secondary_text(&theme, prompt.instruction.clone()));
         }
         for (index, field) in prompt.prompts.iter().enumerate() {
             let input = inputs.inputs.get(index)?;
@@ -1604,18 +1579,9 @@ impl crate::workspace::Workspace {
                 ),
         );
         Some(
-            div()
-                .id("keyboard-interactive-scrim")
+            modal_scrim("keyboard-interactive-scrim", &theme, fade.opacity())
                 .debug_selector(|| "keyboard-interactive-scrim".into())
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
                 .p_4()
-                .bg(theme.scrim())
-                .opacity(fade.opacity())
                 .child(card)
                 .into_any_element(),
         )
@@ -1663,44 +1629,16 @@ impl crate::workspace::Workspace {
         };
 
         Some(
-            div()
-                .id("host-key-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.scrim())
-                .opacity(fade.opacity())
+            modal_scrim("host-key-scrim", &theme, fade.opacity())
                 .child(
-                    div()
+                    modal_card(&theme, 460.0)
                         .key_context("HostKeyModal")
                         .track_focus(&self.modal_focus)
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .w(px(460.0))
-                        .p_4()
-                        .bg(theme.colors.elevated_surface)
-                        .border_1()
-                        .border_color(theme.colors.border)
-                        .rounded(theme.sizes.modal_radius)
-                        .shadow(theme.shadow_modal())
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.title)
-                                .text_color(theme.colors.text)
-                                .child("Verify Server"),
-                        )
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.secondary)
-                                .text_color(theme.colors.text_muted)
-                                .child(
-                                    "This server’s identity isn’t verified. Check its fingerprint with your administrator before trusting it.",
-                                ),
-                        )
+                        .child(modal_title(&theme, "Verify Server"))
+                        .child(modal_secondary_text(
+                            &theme,
+                            "This server’s identity isn’t verified. Check its fingerprint with your administrator before trusting it.",
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -1731,11 +1669,7 @@ impl crate::workspace::Workspace {
                                 )),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .justify_end()
-                                .gap_2()
+                            modal_action_row()
                                 .child(text_button("host-key-cancel", "Cancel").on_click(
                                     cx.listener(move |workspace, _event, window, cx| {
                                         workspace.reject_host_key(request_id, window, cx);
@@ -1848,50 +1782,24 @@ impl crate::workspace::Workspace {
         };
 
         Some(
-            div()
-                .id("transfer-conflict-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.scrim())
-                .opacity(fade.opacity())
+            modal_scrim("transfer-conflict-scrim", &theme, fade.opacity())
                 .child(
-                    div()
+                    modal_card(&theme, 460.0)
                         .key_context("TransferConflictModal")
                         .track_focus(&self.modal_focus)
                         .on_key_down(cx.listener(Self::handle_transfer_conflict_key))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .w(px(460.0))
-                        .p_4()
-                        .bg(theme.colors.elevated_surface)
-                        .border_1()
-                        .border_color(theme.colors.border)
-                        .rounded(theme.sizes.modal_radius)
-                        .shadow(theme.shadow_modal())
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(
-                                    div()
-                                        .text_role(&theme, theme.typography.title)
-                                        .text_color(theme.colors.text)
-                                        .child("File Already Exists"),
-                                )
-                                .child(
-                                    div()
-                                        .text_role(&theme, theme.typography.secondary)
-                                        .text_color(theme.colors.text_muted)
-                                        .child(format!(
-                                            "“{file_name}” already exists in the destination folder."
-                                        )),
-                                ),
+                                .child(modal_title(&theme, "File Already Exists"))
+                                .child(modal_secondary_text(
+                                    &theme,
+                                    format!(
+                                        "“{file_name}” already exists in the destination folder."
+                                    ),
+                                )),
                         )
                         .child(
                             div()
@@ -2085,7 +1993,7 @@ impl crate::workspace::Workspace {
         };
         let theme = cx.theme().clone();
 
-        let card = div()
+        let card = modal_card(&theme, 420.0)
             .key_context("ProfileDeleteConfirmModal")
             .track_focus(&self.modal_focus)
             .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
@@ -2097,34 +2005,10 @@ impl crate::workspace::Workspace {
                     workspace.confirm_delete_profile(window, cx);
                 }
             }))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(px(420.0))
-            .p_4()
-            .bg(theme.colors.elevated_surface)
-            .border_1()
-            .border_color(theme.colors.border)
-            .rounded(theme.sizes.modal_radius)
-            .shadow(theme.shadow_modal())
+            .child(modal_title(&theme, "Delete Saved Connection?"))
+            .child(modal_secondary_text(&theme, body))
             .child(
-                div()
-                    .text_role(&theme, theme.typography.title)
-                    .text_color(theme.colors.text)
-                    .child("Delete Saved Connection?"),
-            )
-            .child(
-                div()
-                    .text_role(&theme, theme.typography.secondary)
-                    .text_color(theme.colors.text_muted)
-                    .child(body),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
+                modal_action_row()
                     .child(
                         text_button("profile-delete-cancel", "Cancel")
                             .primary(true)
@@ -2142,16 +2026,7 @@ impl crate::workspace::Workspace {
             );
 
         Some(
-            div()
-                .id("profile-delete-confirm-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.scrim())
-                .opacity(fade.opacity())
+            modal_scrim("profile-delete-confirm-scrim", &theme, fade.opacity())
                 .child(card)
                 .into_any_element(),
         )

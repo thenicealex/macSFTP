@@ -60,12 +60,6 @@ impl<'a> QueryMatcher<'a> {
     }
 }
 
-/// Case-insensitive basename substring match; empty query matches everything.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn name_matches(name: &str, query: &str) -> bool {
-    QueryMatcher::new(query).matches(name)
-}
-
 /// Case-insensitive prefix matcher for type-select jumps with an ASCII fast path.
 pub(crate) struct PrefixMatcher<'a> {
     prefix: &'a str,
@@ -100,12 +94,6 @@ impl<'a> PrefixMatcher<'a> {
         }
         name.to_lowercase().starts_with(&self.lower_prefix)
     }
-}
-
-/// Case-insensitive starts_with with the same ASCII fast path.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn name_has_prefix(name: &str, prefix: &str) -> bool {
-    PrefixMatcher::new(prefix).matches(name)
 }
 
 /// Visible index of the first name starting with `prefix`, scanning from
@@ -297,9 +285,17 @@ mod tests {
     use macsftp_core::{FileKind, LocalEntry, LocalPath, RemoteEntry, RemotePath};
 
     use super::{
-        first_prefix_match, is_dotfile, name_has_prefix, name_matches, visible_local_indices,
+        PrefixMatcher, QueryMatcher, first_prefix_match, is_dotfile, visible_local_indices,
         visible_remote_indices,
     };
+
+    fn name_matches(name: &str, query: &str) -> bool {
+        QueryMatcher::new(query).matches(name)
+    }
+
+    fn name_has_prefix(name: &str, prefix: &str) -> bool {
+        PrefixMatcher::new(prefix).matches(name)
+    }
 
     #[test]
     fn filter_query_case_insensitive_substring() {

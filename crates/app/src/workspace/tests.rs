@@ -152,6 +152,61 @@ fn unique_temp_dir(label: &str) -> std::path::PathBuf {
     ))
 }
 
+fn edit_session_fixture(
+    id: EditSessionId,
+    remote_path: RemotePath,
+    local_temp_path: LocalPath,
+) -> EditSession {
+    EditSession {
+        id,
+        io_path: remote_path.clone(),
+        remote_path,
+        tab_id: TabId(1),
+        session_epoch: 1,
+        profile_id: ProfileId(0),
+        connection_key: manual_connection_key(),
+        local_temp_path,
+        phase: EditPhase::Editing,
+        remote_snapshot: RemoteSnapshot {
+            size: Some(10),
+            modified_at: None,
+        },
+        pending_check_id: None,
+        checking_local_mtime: None,
+        local_modified: false,
+        local_baseline: None,
+    }
+}
+
+fn write_edit_temp_fixture(
+    cx: &mut App,
+    file_name: &str,
+    contents: &[u8],
+) -> (EditSessionId, LocalPath) {
+    let session_id = cx.resources_mut().edit_sessions.next_id();
+    let temp_path = LocalPath::new(format!(
+        "{}/{}/{}/{file_name}",
+        cx.resources().app_paths.edits_dir.as_str(),
+        cx.resources().edit_run_id,
+        session_id.0
+    ));
+    let parent = std::path::Path::new(temp_path.as_str())
+        .parent()
+        .expect("edit temp has a parent directory");
+    std::fs::create_dir_all(parent).expect("create edit temp directory");
+    std::fs::write(temp_path.as_str(), contents).expect("write edit temp");
+    (session_id, temp_path)
+}
+
+fn write_unique_temp_file(label: &str, file_name: &str, contents: &[u8]) -> (std::path::PathBuf, LocalPath) {
+    let dir = unique_temp_dir(label);
+    std::fs::create_dir_all(&dir).expect("create temp fixture directory");
+    let file = dir.join(file_name);
+    std::fs::write(&file, contents).expect("write temp fixture file");
+    let path = LocalPath::new(file.to_string_lossy().to_string());
+    (dir, path)
+}
+
 thread_local! {
     static REOPENED_EDIT_PATHS: RefCell<Vec<LocalPath>> = const { RefCell::new(Vec::new()) };
     /// Paths the workspace asked macOS to open, in call order.
@@ -4088,36 +4143,13 @@ fn duplicate_edit_reopens_existing_temp_without_downloading(cx: &mut TestAppCont
 
     let remote_path = RemotePath::new("/home/tester/notes.txt");
     let (session_id, temp_path) = workspace.update_in(&mut cx, |_workspace, _window, cx| {
-        let session_id = cx.resources_mut().edit_sessions.next_id();
-        let temp_path = LocalPath::new(format!(
-            "{}/{}/{}/notes.txt",
-            cx.resources().app_paths.edits_dir.as_str(),
-            cx.resources().edit_run_id,
-            session_id.0
-        ));
-        let parent = std::path::Path::new(temp_path.as_str())
-            .parent()
-            .expect("edit temp has a parent directory");
-        std::fs::create_dir_all(parent).expect("create edit temp directory");
-        std::fs::write(temp_path.as_str(), b"existing edit").expect("write existing edit temp");
+        let (session_id, temp_path) = write_edit_temp_fixture(cx, "notes.txt", b"existing edit");
         cx.resources_mut().edit_sessions.register(EditSession {
-            id: session_id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path.clone(),
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(13),
                 modified_at: Some(Timestamp::from_secs_since_epoch(100)),
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(session_id, remote_path.clone(), temp_path.clone())
         });
         (session_id, temp_path)
     });
@@ -4169,36 +4201,15 @@ fn symlink_edit_uploads_through_to_the_resolved_target(cx: &mut TestAppContext) 
     let target_path = RemotePath::new("/home/tester/releases/2.txt");
 
     let (session_id, _temp_path) = workspace.update_in(&mut cx, |workspace, _window, cx| {
-        let session_id = cx.resources_mut().edit_sessions.next_id();
-        let temp_path = LocalPath::new(format!(
-            "{}/{}/{}/2.txt",
-            cx.resources().app_paths.edits_dir.as_str(),
-            cx.resources().edit_run_id,
-            session_id.0
-        ));
-        let parent = std::path::Path::new(temp_path.as_str())
-            .parent()
-            .expect("edit temp has a parent directory");
-        std::fs::create_dir_all(parent).expect("create edit temp directory");
-        std::fs::write(temp_path.as_str(), b"modified through link").expect("write edit temp");
+        let (session_id, temp_path) =
+            write_edit_temp_fixture(cx, "2.txt", b"modified through link");
         cx.resources_mut().edit_sessions.register(EditSession {
-            id: session_id,
-            remote_path: link_path.clone(),
             io_path: target_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path.clone(),
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(9),
                 modified_at: Some(Timestamp::from_secs_since_epoch(100)),
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(session_id, link_path.clone(), temp_path.clone())
         });
         let tab = workspace.active_tab_mut().expect("active tab");
         tab.selection.selected_paths = vec![EntryPath::Remote(link_path.clone())];
@@ -4242,36 +4253,13 @@ fn upload_modified_file_is_explicit_and_checks_remote_first(cx: &mut TestAppCont
     let remote_path = RemotePath::new("/home/tester/notes.txt");
 
     let session_id = workspace.update_in(&mut cx, |workspace, _window, cx| {
-        let session_id = cx.resources_mut().edit_sessions.next_id();
-        let temp_path = LocalPath::new(format!(
-            "{}/{}/{}/notes.txt",
-            cx.resources().app_paths.edits_dir.as_str(),
-            cx.resources().edit_run_id,
-            session_id.0
-        ));
-        let parent = std::path::Path::new(temp_path.as_str())
-            .parent()
-            .expect("edit temp has a parent directory");
-        std::fs::create_dir_all(parent).expect("create edit temp directory");
-        std::fs::write(temp_path.as_str(), b"modified locally").expect("write modified edit temp");
+        let (session_id, temp_path) = write_edit_temp_fixture(cx, "notes.txt", b"modified locally");
         cx.resources_mut().edit_sessions.register(EditSession {
-            id: session_id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path,
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(13),
                 modified_at: Some(Timestamp::from_secs_since_epoch(100)),
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(session_id, remote_path.clone(), temp_path)
         });
         let tab = workspace.active_tab_mut().expect("active tab");
         tab.selection.selected_paths = vec![EntryPath::Remote(remote_path.clone())];
@@ -4332,23 +4320,11 @@ fn edit_metadata_failure_preserves_session_and_temp_directory(cx: &mut TestAppCo
     let session_id = workspace.update_in(&mut cx, |workspace, _window, cx| {
         let session_id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id: session_id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: invalid_temp_path,
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(21),
                 modified_at: Some(Timestamp::from_secs_since_epoch(100)),
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(session_id, remote_path.clone(), invalid_temp_path)
         });
         workspace
             .active_tab_mut()
@@ -4393,37 +4369,16 @@ fn edit_reaps_orphaned_existing_session_and_retries(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     connect_and_drain(&workspace, &mut cx, &channels);
     let remote_path = RemotePath::new("/home/tester/notes.txt");
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let stale_dir = std::env::temp_dir().join(format!(
-        "macsftp-stale-edit-{}-{}",
-        std::process::id(),
-        SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&stale_dir).expect("create stale edit directory");
-    let stale_file = stale_dir.join("notes.txt");
-    std::fs::write(&stale_file, b"stale").expect("write stale edit file");
-    let stale_temp = LocalPath::new(stale_file.to_string_lossy().to_string());
+    let (stale_dir, stale_temp) = write_unique_temp_file("stale-edit", "notes.txt", b"stale");
     let stale_id = workspace.update_in(&mut cx, |_workspace, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
             tab_id: TabId(999),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: stale_temp,
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(5),
                 modified_at: None,
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(id, remote_path.clone(), stale_temp)
         });
         id
     });
@@ -4897,23 +4852,12 @@ fn register_conflict_session(
     workspace.update(cx, |_workspace, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            io_path: remote_path.clone(),
-            remote_path,
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path,
             phase: EditPhase::RemoteConflict,
             remote_snapshot: RemoteSnapshot {
                 size: Some(10),
                 modified_at: Some(Timestamp::from_secs_since_epoch(100)),
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(id, remote_path, temp_path)
         });
         id
     })
@@ -5105,23 +5049,13 @@ fn edit_dedup_follows_captured_connection_key_not_profile_id(cx: &mut TestAppCon
         // happens to carry the same ProfileId(0) placeholder.
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
             tab_id: TabId(99),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
             connection_key: test_connection_key(SessionId(7)),
-            local_temp_path: LocalPath::new("/tmp/edits/other/config.json"),
-            phase: EditPhase::Editing,
-            remote_snapshot: RemoteSnapshot {
-                size: Some(10),
-                modified_at: None,
-            },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(
+                id,
+                remote_path.clone(),
+                LocalPath::new("/tmp/edits/other/config.json"),
+            )
         });
     });
     while channels.command_rx.try_recv().is_ok() {}
@@ -5214,23 +5148,13 @@ fn saved_profile_host_change_does_not_hit_old_connections_edit(cx: &mut TestAppC
         );
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
             profile_id: ProfileId(1),
             connection_key: key.clone(),
-            local_temp_path: LocalPath::new("/tmp/edits/old/config.json"),
-            phase: EditPhase::Editing,
-            remote_snapshot: RemoteSnapshot {
-                size: Some(10),
-                modified_at: None,
-            },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(
+                id,
+                remote_path.clone(),
+                LocalPath::new("/tmp/edits/old/config.json"),
+            )
         });
         key
     });
@@ -5606,20 +5530,13 @@ fn seed_editing_session_on_tab1(
     workspace.update_in(cx, |_workspace, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: RemotePath::new("/home/tester/doc.txt"),
-            io_path: RemotePath::new("/home/tester/doc.txt"),
-            tab_id: TabId(1),
-            session_epoch: 1,
             profile_id: ProfileId(1),
-            connection_key: manual_connection_key(),
-            local_temp_path: LocalPath::new("/tmp/edits/doc.txt"),
-            phase: EditPhase::Editing,
             remote_snapshot: snapshot,
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(
+                id,
+                RemotePath::new("/home/tester/doc.txt"),
+                LocalPath::new("/tmp/edits/doc.txt"),
+            )
         });
         id
     })
@@ -6701,31 +6618,19 @@ fn link_edit_conflict_compare_downloads_the_write_through_target(cx: &mut TestAp
 
     let link_path = RemotePath::new("/home/tester/latest.txt");
     let target_path = RemotePath::new("/home/tester/releases/2.txt");
-    let temp_dir = unique_temp_dir("link-compare");
-    std::fs::create_dir_all(&temp_dir).expect("create compare dir");
-    let temp_path = LocalPath::new(temp_dir.join("2.txt").to_string_lossy().to_string());
-    std::fs::write(temp_path.as_str(), b"local").expect("write temp copy");
+    let (_temp_dir, temp_path) = write_unique_temp_file("link-compare", "2.txt", b"local");
 
     let session_id = workspace.update_in(&mut cx, |_workspace, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: link_path.clone(),
             io_path: target_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path.clone(),
             phase: EditPhase::RemoteConflict,
             remote_snapshot: RemoteSnapshot {
                 size: Some(5),
                 modified_at: None,
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
             local_modified: true,
-            local_baseline: None,
+            ..edit_session_fixture(id, link_path.clone(), temp_path.clone())
         });
         id
     });
@@ -6754,31 +6659,17 @@ fn refresh_does_not_resync_a_write_through_session_baseline(cx: &mut TestAppCont
 
     let link_path = RemotePath::new("/home/tester/latest.txt");
     let target_path = RemotePath::new("/home/tester/releases/2.txt");
-    let temp_dir = unique_temp_dir("link-resync");
-    std::fs::create_dir_all(&temp_dir).expect("create resync dir");
-    let temp_path = LocalPath::new(temp_dir.join("2.txt").to_string_lossy().to_string());
-    std::fs::write(temp_path.as_str(), b"local").expect("write temp copy");
+    let (_temp_dir, temp_path) = write_unique_temp_file("link-resync", "2.txt", b"local");
 
     workspace.update_in(&mut cx, |_workspace, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: link_path.clone(),
             io_path: target_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path.clone(),
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(100),
                 modified_at: Some(Timestamp::from_secs_since_epoch(100)),
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(id, link_path.clone(), temp_path.clone())
         });
     });
 
@@ -9165,33 +9056,18 @@ fn close_tab_tears_down_its_edit_sessions_and_temp_dir(cx: &mut TestAppContext) 
 
     // A real temp dir on disk so the cleanup has something to remove,
     // mirroring production's `<edits>/<run>/<id>/<file>` layout.
-    let session_dir =
-        std::env::temp_dir().join(format!("macsftp-close-tab-{}", std::process::id()));
-    std::fs::create_dir_all(&session_dir).expect("create session temp dir");
-    let temp_file = session_dir.join("doc.txt");
-    std::fs::write(&temp_file, b"edited").expect("write temp file");
-    let temp_path = LocalPath::new(temp_file.to_string_lossy().to_string());
+    let (session_dir, temp_path) = write_unique_temp_file("close-tab", "doc.txt", b"edited");
 
     let id = workspace.update_in(&mut cx, |_ws, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: RemotePath::new("/srv/doc.txt"),
-            io_path: RemotePath::new("/srv/doc.txt"),
             tab_id: TabId(2),
-            session_epoch: 1,
             profile_id: ProfileId(1),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path.clone(),
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(6),
                 modified_at: None,
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(id, RemotePath::new("/srv/doc.txt"), temp_path.clone())
         });
         id
     });
@@ -9221,32 +9097,17 @@ fn window_closed_callback_reaps_orphaned_edit_session(cx: &mut TestAppContext) {
         cx.on_window_closed(|cx, _| crate::workspace::cleanup_orphaned_edit_sessions(cx))
             .detach();
     });
-    let session_dir =
-        std::env::temp_dir().join(format!("macsftp-close-window-edit-{}", std::process::id()));
-    std::fs::create_dir_all(&session_dir).expect("create session temp dir");
-    let temp_file = session_dir.join("doc.txt");
-    std::fs::write(&temp_file, b"edited").expect("write temp file");
-    let temp_path = LocalPath::new(temp_file.to_string_lossy().to_string());
+    let (session_dir, temp_path) =
+        write_unique_temp_file("close-window-edit", "doc.txt", b"edited");
     let id = workspace.update_in(&mut cx, |_workspace, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: RemotePath::new("/srv/doc.txt"),
-            io_path: RemotePath::new("/srv/doc.txt"),
-            tab_id: TabId(1),
-            session_epoch: 1,
             profile_id: ProfileId(1),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path,
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(6),
                 modified_at: None,
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(id, RemotePath::new("/srv/doc.txt"), temp_path)
         });
         id
     });
@@ -10729,23 +10590,11 @@ fn remote_row_shows_dirty_indicator_when_locally_modified(cx: &mut TestAppContex
 
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path,
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(7),
                 modified_at: None,
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
-            local_modified: false,
-            local_baseline: None,
+            ..edit_session_fixture(id, remote_path.clone(), temp_path)
         });
         id
     });
@@ -10788,36 +10637,17 @@ fn upload_edited_file_action_dispatches_check(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     let remote_path = RemotePath::new("/home/tester/notes.txt");
-    let session_dir = std::env::temp_dir().join(format!(
-        "macsftp-upload-action-{}-{}",
-        std::process::id(),
-        "test"
-    ));
-    std::fs::create_dir_all(&session_dir).expect("create session dir");
-    let temp_file = session_dir.join("notes.txt");
-    std::fs::write(&temp_file, b"content").expect("write temp file");
-    let temp_path = LocalPath::new(temp_file.to_string_lossy().to_string());
+    let (session_dir, temp_path) = write_unique_temp_file("upload-action", "notes.txt", b"content");
 
     let session_id = workspace.update_in(&mut cx, |workspace, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path,
-            phase: EditPhase::Editing,
             remote_snapshot: RemoteSnapshot {
                 size: Some(7),
                 modified_at: None,
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
             local_modified: true,
-            local_baseline: None,
+            ..edit_session_fixture(id, remote_path.clone(), temp_path)
         });
         let tab = workspace.active_tab_mut().expect("active tab");
         tab.selection.selected_paths = vec![EntryPath::Remote(remote_path.clone())];
@@ -10870,36 +10700,19 @@ fn compare_edit_conflict_dispatches_download_transfer(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     let remote_path = RemotePath::new("/home/tester/notes.txt");
-    let session_dir = std::env::temp_dir().join(format!(
-        "macsftp-compare-conflict-{}-{}",
-        std::process::id(),
-        "test"
-    ));
-    std::fs::create_dir_all(&session_dir).expect("create session dir");
-    let temp_file = session_dir.join("notes.txt");
-    std::fs::write(&temp_file, b"content").expect("write temp file");
-    let temp_path = LocalPath::new(temp_file.to_string_lossy().to_string());
+    let (session_dir, temp_path) =
+        write_unique_temp_file("compare-conflict", "notes.txt", b"content");
 
     let session_id = workspace.update_in(&mut cx, |_ws, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            id,
-            remote_path: remote_path.clone(),
-            io_path: remote_path.clone(),
-            tab_id: TabId(1),
-            session_epoch: 1,
-            profile_id: ProfileId(0),
-            connection_key: manual_connection_key(),
-            local_temp_path: temp_path.clone(),
             phase: EditPhase::RemoteConflict,
             remote_snapshot: RemoteSnapshot {
                 size: Some(7),
                 modified_at: None,
             },
-            pending_check_id: None,
-            checking_local_mtime: None,
             local_modified: true,
-            local_baseline: None,
+            ..edit_session_fixture(id, remote_path.clone(), temp_path.clone())
         });
         id
     });
