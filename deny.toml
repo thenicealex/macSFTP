@@ -15,6 +15,7 @@ ignore = [
     { id = "RUSTSEC-2026-0192", reason = "GPUI SVG/font transitive dependency; no direct replacement is selectable from macSFTP" },
     { id = "RUSTSEC-2026-0206", reason = "GPUI SVG/font transitive dependency; remove when GPUI adopts harfrust" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained advisory (no patched 0.4.x release); used for local timestamp formatting without untrusted input parsing" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 5.0.0-rc.1 transitive dependency via vendor-russh/ed25519-dalek 3.0.0-rc.1; advisory only affects nightly builds with --cfg curve25519_dalek_backend=\"unstable_avx512\", whereas macSFTP builds on stable Rust without that backend. Remove once russh/ed25519-dalek upgrades to curve25519-dalek >=5.1.0." },
 ]
 
 [licenses]
