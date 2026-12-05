@@ -288,10 +288,14 @@ mod tests {
                     .downcast::<Workspace>()
                     .expect("Base Root must retain Workspace content");
                 workspace.update(cx, |workspace, _cx| {
-                    let tab = workspace.active_tab_mut().expect("first default tab");
-                    tab.title = "first.example".into();
-                    tab.local.path = Some(LocalPath::new("/tmp/first"));
-                    tab.remote.path = Some(RemotePath::new("/srv/first"));
+                    let left = workspace.left_tab_mut().expect("first default left tab");
+                    left.title = "first-local".into();
+                    left.local_mut().expect("left local tab").path =
+                        Some(LocalPath::new("/tmp/first"));
+                    let right = workspace.right_tab_mut().expect("first default right tab");
+                    right.switch_to_remote("first.example", false);
+                    right.remote_mut().expect("right remote tab").pane.path =
+                        Some(RemotePath::new("/srv/first"));
                 });
             })
             .expect("first workspace should be open");
@@ -303,10 +307,14 @@ mod tests {
                     .downcast::<Workspace>()
                     .expect("Base Root must retain Workspace content");
                 workspace.update(cx, |workspace, _cx| {
-                    let tab = workspace.active_tab_mut().expect("second default tab");
-                    tab.title = "second.example".into();
-                    tab.local.path = Some(LocalPath::new("/tmp/second"));
-                    tab.remote.path = Some(RemotePath::new("/srv/second"));
+                    let left = workspace.left_tab_mut().expect("second default left tab");
+                    left.title = "second-local".into();
+                    left.local_mut().expect("left local tab").path =
+                        Some(LocalPath::new("/tmp/second"));
+                    let right = workspace.right_tab_mut().expect("second default right tab");
+                    right.switch_to_remote("second.example", false);
+                    right.remote_mut().expect("right remote tab").pane.path =
+                        Some(RemotePath::new("/srv/second"));
                 });
             })
             .expect("second workspace should be open");
@@ -327,13 +335,19 @@ mod tests {
         assert_eq!(saved.file().windows.len(), 2);
         assert_eq!(saved.file().active_window_index, 1);
         assert_eq!(saved.file().windows[0].id, WindowSessionId(10));
-        assert_eq!(saved.file().windows[0].tabs[0].title, "first.example");
         assert_eq!(
-            saved.file().windows[0].tabs[0].remote_path.as_deref(),
+            saved.file().windows[0].right_pane.tabs[0].title,
+            "first.example"
+        );
+        assert_eq!(
+            saved.file().windows[0].right_pane.tabs[0].path.as_deref(),
             Some("/srv/first")
         );
         assert_eq!(saved.file().windows[1].id, WindowSessionId(20));
-        assert_eq!(saved.file().windows[1].tabs[0].title, "second.example");
+        assert_eq!(
+            saved.file().windows[1].right_pane.tabs[0].title,
+            "second.example"
+        );
 
         first
             .update(cx, |root, window, cx| {
@@ -343,7 +357,8 @@ mod tests {
                     .downcast::<Workspace>()
                     .expect("Base Root must retain Workspace content until close");
                 workspace.update(cx, |workspace, _cx| {
-                    workspace.active_tab_mut().expect("first tab").title = "late-change".into();
+                    workspace.right_tab_mut().expect("first right tab").title =
+                        "late-change".into();
                 });
                 window.remove_window();
             })
@@ -356,7 +371,7 @@ mod tests {
             .expect("frozen quit checkpoint should remain readable");
         assert_eq!(after_closes.file().windows.len(), 2);
         assert_eq!(
-            after_closes.file().windows[0].tabs[0].title,
+            after_closes.file().windows[0].right_pane.tabs[0].title,
             "first.example",
             "window-close callbacks must not overwrite the pre-quit snapshot"
         );
@@ -373,7 +388,10 @@ mod tests {
             .expect("normal close should checkpoint survivors");
         assert_eq!(one_window.file().windows.len(), 1);
         assert_eq!(one_window.file().windows[0].id, WindowSessionId(20));
-        assert_eq!(one_window.file().windows[0].tabs[0].title, "second.example");
+        assert_eq!(
+            one_window.file().windows[0].right_pane.tabs[0].title,
+            "second.example"
+        );
 
         second
             .update(cx, |_workspace, window, _cx| window.remove_window())

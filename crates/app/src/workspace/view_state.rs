@@ -139,13 +139,16 @@ impl TypeSelect {
     }
 }
 
-/// Filter, type-select and scrolling state for one file pane.
+/// Filter, type-select, scrolling, and selection-anchor state for one pane slot.
 #[derive(Default)]
 pub(crate) struct PaneUi {
     pub(crate) filter: PaneFilter,
     pub(crate) type_select: TypeSelect,
     pub(crate) scroll: UniformListScrollHandle,
     pub(crate) scrollbar: ScrollbarState,
+    pub(crate) empty_scroll: gpui_kit::ScrollHandle,
+    pub(crate) empty_scrollbar: ScrollbarState,
+    pub(crate) selection_anchor: Option<macsftp_core::EntryPath>,
 }
 
 impl PaneUi {
@@ -155,6 +158,9 @@ impl PaneUi {
             type_select: TypeSelect::default(),
             scroll: UniformListScrollHandle::new(),
             scrollbar: ScrollbarState::new(),
+            empty_scroll: gpui_kit::ScrollHandle::new(),
+            empty_scrollbar: ScrollbarState::new(),
+            selection_anchor: None,
         }
     }
 }
@@ -199,11 +205,11 @@ impl TabSwitcherUi {
     }
 }
 
-/// Go-to-path popover state (path jump within the focused pane).
+/// Go-to-path popover state (path jump within the targeted tab).
 pub(crate) struct GoToPathUi {
     pub(crate) open: bool,
     pub(crate) target_tab_id: Option<macsftp_core::TabId>,
-    pub(crate) target_side: Option<crate::workspace::PaneSide>,
+    pub(crate) target_slot: Option<macsftp_core::PaneSlot>,
     pub(crate) input: InputState,
     pub(crate) error: Option<gpui_kit::SharedString>,
     /// The dialog pre-filled with the pane's current path; the fresh text
@@ -217,7 +223,7 @@ impl GoToPathUi {
         Self {
             open: false,
             target_tab_id: None,
-            target_side: None,
+            target_slot: None,
             input: InputState::new(),
             error: None,
             select_on_first_render: false,
@@ -225,20 +231,36 @@ impl GoToPathUi {
     }
 }
 
-/// Entries the user copied out of a pane, waiting to be pasted into the other.
+/// Entries the user copied out of a pane, waiting to be pasted into another.
 ///
-/// Finder's convention, with the app's two panes as the two locations: copy on
-/// one side, paste on the other, and the paste becomes the upload or download
-/// that moves them. Kept in view state because it is a scratch buffer — a
-/// restart has nothing to paste from.
+/// Tracks `source_tab_id` and `source_slot` so pasting validates the live
+/// source tab and resolves the transfer direction deterministically regardless
+/// of which slot hosts Local vs Remote.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FileClipboard {
+    source_tab_id: Option<macsftp_core::TabId>,
+    source_slot: Option<macsftp_core::PaneSlot>,
     paths: Vec<macsftp_core::EntryPath>,
 }
 
 impl FileClipboard {
-    pub(crate) fn set(&mut self, paths: Vec<macsftp_core::EntryPath>) {
+    pub(crate) fn set(
+        &mut self,
+        source_tab_id: macsftp_core::TabId,
+        source_slot: macsftp_core::PaneSlot,
+        paths: Vec<macsftp_core::EntryPath>,
+    ) {
+        self.source_tab_id = Some(source_tab_id);
+        self.source_slot = Some(source_slot);
         self.paths = paths;
+    }
+
+    pub(crate) fn source_tab_id(&self) -> Option<macsftp_core::TabId> {
+        self.source_tab_id
+    }
+
+    pub(crate) fn source_slot(&self) -> Option<macsftp_core::PaneSlot> {
+        self.source_slot
     }
 
     pub(crate) fn paths(&self) -> &[macsftp_core::EntryPath] {

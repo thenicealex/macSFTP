@@ -7,15 +7,16 @@ use gpui_kit::{
 };
 use macsftp_core::{
     AppCommand, AppState, CommandDispatchError, ConnectCommand, ConnectionKey,
-    ConnectionPoolIdentity, ConnectionSettings, ConnectionState, EntryPath, LocalPath, ProfileId,
-    RemoteEventScope, RemotePath, RemoteSnapshot, TabId, TabState, WindowSessionId,
-    is_bidi_or_control,
+    ConnectionPoolIdentity, ConnectionSettings, ConnectionState, EntryPath, LocalPath, PaneSlot,
+    PaneTabState, PaneTarget, ProfileId, RemoteEventScope, RemotePath, RemoteSnapshot, TabId,
+    WindowSessionId, is_bidi_or_control,
 };
 use macsftp_sftp::RuntimeClient;
 use macsftp_storage::{
-    AppearancePreference, ConfigError, RecentEntryInput, SessionTabSnapshot, SessionWindowSnapshot,
+    AppearancePreference, ConfigError, RecentEntryInput, SessionPaneGroupSnapshot, SessionTabKind,
+    SessionTabSnapshot, SessionWindowSnapshot,
 };
-use macsftp_ui::{ActiveTheme, ScrollbarState, Theme, empty_state, text_button};
+use macsftp_ui::{ActiveTheme, ScrollbarState, Theme};
 use tracing::warn;
 
 /// How the workspace asks macOS to open or reveal a local path.
@@ -100,15 +101,16 @@ pub(crate) fn open_local_path(cx: &mut App, path: &Path) {
 use crate::app_actions::{
     ActivateNextTab, ActivatePrevTab, CancelActiveModal, CancelAllTransfers, CloseTab,
     ConfirmTabSwitcher, ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, CopyVersionInfo,
-    DeleteSelection, DownloadSelection, FilterPane, FocusLocalPane, FocusRemotePane, ForgetRecent,
-    GoToPath, MinimizeWindow, NavigateBack, NavigateForward, NewFolder, NewTab, OpenCommandPalette,
-    OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings, PageDown, PageUp,
-    ParentDirectory, PasteFiles, ReconnectTab, RefreshPane, RenameEntry, SelectAllEntries,
-    SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend, SelectPrevEntry,
-    SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
+    DeleteSelection, DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, ForgetRecent,
+    GoToPath, MinimizeWindow, MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder,
+    NewTab, OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings,
+    PageDown, PageUp, ParentDirectory, PasteFiles, ReconnectTab, RefreshPane, RenameEntry,
+    SelectAllEntries, SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend,
+    SelectPrevEntry, SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
     SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
-    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, TabSwitcherNext,
-    TabSwitcherPrev, ToggleHiddenFiles, UploadEditedFile, UploadSelection, ZoomWindow,
+    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
+    TabSwitcherNext, TabSwitcherPrev, ToggleHiddenFiles, TransferSelection, UploadEditedFile,
+    UploadSelection, ZoomWindow,
 };
 use crate::resources::ActiveResources;
 use crate::session_coordinator::SessionCoordinator;
@@ -120,13 +122,6 @@ pub(crate) const STATUS_BUSY_TRY_AGAIN: &str = "Busy. Try again in a moment.";
 /// Status bar copy when the connection service can no longer accept commands.
 pub(crate) const STATUS_CONNECTION_SERVICE_UNAVAILABLE: &str =
     "The connection service is unavailable.";
-
-/// Which file pane an action targets. Local is the default focus side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaneSide {
-    Local,
-    Remote,
-}
 
 use crate::workspace::view_state::{PaneFilter, TypeSelect};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,15 +152,12 @@ pub struct Workspace {
     state: AppState,
     runtime_client: RuntimeClient,
     workspace_focus: FocusHandle,
-    local_pane_focus: FocusHandle,
-    remote_pane_focus: FocusHandle,
+    left_pane_focus: FocusHandle,
+    right_pane_focus: FocusHandle,
     modal_focus: FocusHandle,
-    focused_side: PaneSide,
     surface: WorkspaceSurface,
     settings: view_state::SettingsUi,
     text_inputs: std::collections::HashMap<TextInputTarget, macsftp_ui::PlainInput>,
-    /// Pending large-file edit confirmation. Holds the edit params until the
-    /// user accepts the size warning; accepting starts the download.
     transfer_drawer: view_state::TransferDrawerUi,
 
     default_local_path: LocalPath,
@@ -174,8 +166,6 @@ pub struct Workspace {
     /// newer line that replaced it.
     status_generation: u64,
     /// The link resolution whose “Checking the link…” line is still showing.
-    /// Held here so a dropped result (tab switched, directory changed) can clear
-    /// its own status without clobbering a newer message.
     pending_link_check: Option<PendingLinkCheck>,
     config_error: Option<SharedString>,
     log_file: LocalPath,
@@ -190,27 +180,16 @@ pub struct Workspace {
 
     tab_switcher: view_state::TabSwitcherUi,
 
-    /// Files copied out of a pane, waiting to be pasted into the other.
+    /// Files copied out of a pane, waiting to be pasted into another.
     file_clipboard: view_state::FileClipboard,
-    /// Share of the content area given to the local pane, adjustable by
+    /// Share of the content area given to the left pane, adjustable by
     /// dragging the divider between the panes.
     pane_split_ratio: f32,
-    /// The divider drag in flight: the pointer's x when the drag started and
-    /// the split ratio at that moment, so the panes follow the pointer 1:1
-    /// instead of accumulating rounding error.
     pane_split_drag: Option<view_state::PaneSplitDrag>,
 
-    /// Active-tab type-to-filter state (cleared on tab switch / navigate).
-    local: view_state::PaneUi,
-    remote: view_state::PaneUi,
-    remote_empty_scroll: gpui_kit::ScrollHandle,
-    remote_empty_scrollbar: ScrollbarState,
-    /// Anchor path for shift-range multi-select (view-local; single-select resets it).
-    selection_anchor: Option<EntryPath>,
-    /// Session credentials per tab, kept in memory only so Reconnect
-    /// works without re-typing. Replaced by Keychain-backed profiles.
-    /// Per-tab cached credentials (reconnect without re-typing) and
-    /// session-restore metadata now live on `TabState` in core.
+    /// Per-slot view state (filter, type-select, scroll handles, selection anchor).
+    left: view_state::PaneUi,
+    right: view_state::PaneUi,
     _appearance_subscription: Subscription,
 }
 
@@ -280,10 +259,9 @@ impl Workspace {
             state,
             runtime_client,
             workspace_focus: cx.focus_handle(),
-            local_pane_focus: cx.focus_handle(),
-            remote_pane_focus: cx.focus_handle(),
+            left_pane_focus: cx.focus_handle(),
+            right_pane_focus: cx.focus_handle(),
             modal_focus: cx.focus_handle(),
-            focused_side: PaneSide::Local,
             surface: WorkspaceSurface::Files,
 
             transfer_drawer: view_state::TransferDrawerUi::new(),
@@ -311,17 +289,12 @@ impl Workspace {
             file_clipboard: view_state::FileClipboard::default(),
             pane_split_ratio: pane_split::DEFAULT_SPLIT_RATIO,
             pane_split_drag: None,
-            local: view_state::PaneUi::new(),
-            remote: view_state::PaneUi::new(),
-            remote_empty_scroll: gpui_kit::ScrollHandle::new(),
-            remote_empty_scrollbar: ScrollbarState::new(),
-            selection_anchor: None,
+            left: view_state::PaneUi::new(),
+            right: view_state::PaneUi::new(),
             _appearance_subscription: appearance_subscription,
         };
         // Restored tabs remain disconnected until the user explicitly connects.
         if let Some(snapshot) = restore_session.as_ref() {
-            // Layout first: the panes below read the split, and a height is
-            // clamped against this window's viewport, not the old one's.
             if let Some(ratio) = snapshot.pane_split_ratio {
                 workspace.pane_split_ratio = pane_split::clamp_split_ratio(ratio);
             }
@@ -333,9 +306,32 @@ impl Workspace {
             }
             workspace.restore_session_tabs(snapshot, window, cx);
         }
-        if workspace.state.tabs.tabs().is_empty() {
-            workspace.open_new_tab(window, cx);
+        // Invariant: neither left nor right pane may start empty.
+        // Fresh windows open with Left = Local (default home) and Right = Empty launcher.
+        if workspace.state.left.is_empty() {
+            let tab_id = cx.resources().next_tab_id();
+            let path = workspace.default_local_path.clone();
+            let title = local_tab_title(&path);
+            let show_hidden = cx.resources().config.config().show_local_hidden_files;
+            workspace
+                .state
+                .left
+                .open_and_activate_tab(PaneTabState::new_local(
+                    tab_id,
+                    title,
+                    Some(path.clone()),
+                    show_hidden,
+                ));
+            workspace.request_local_directory(tab_id, path, cx);
         }
+        if workspace.state.right.is_empty() {
+            let tab_id = cx.resources().next_tab_id();
+            workspace
+                .state
+                .right
+                .open_and_activate_tab(PaneTabState::new_empty(tab_id));
+        }
+        workspace.focus_pane(PaneSlot::Left, window, cx);
         workspace.register_runtime_tabs(cx);
         workspace
     }
@@ -353,18 +349,33 @@ impl Workspace {
         self.set_drawer_height(self.transfer_drawer.height, viewport_height);
     }
 
-    /// Rebuild disconnected tabs from one window snapshot. Does not send ConnectTab.
+    /// Rebuild disconnected tabs for both panes from a v3 window snapshot.
+    /// Does not send `ConnectTab`.
     fn restore_session_tabs(
         &mut self,
         snapshot: &SessionWindowSnapshot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if snapshot.tabs.is_empty() {
+        self.restore_pane_group(PaneSlot::Left, &snapshot.left_pane, cx);
+        self.restore_pane_group(PaneSlot::Right, &snapshot.right_pane, cx);
+        self.clear_filters();
+        self.reset_scroll_positions();
+        self.focus_pane(PaneSlot::Left, window, cx);
+        cx.notify();
+    }
+
+    fn restore_pane_group(
+        &mut self,
+        slot: PaneSlot,
+        group: &SessionPaneGroupSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        if group.tabs.is_empty() {
             return;
         }
         let mut restored_ids = Vec::new();
-        for snap in &snapshot.tabs {
+        for snap in &group.tabs {
             let tab_id = cx.resources().next_tab_id();
             let raw_title = if snap.title.is_empty() {
                 &snap.host
@@ -375,121 +386,203 @@ impl Workspace {
                 .chars()
                 .filter(|c| !is_bidi_or_control(*c))
                 .collect();
-            let title = if title.is_empty() {
-                "Untitled".to_string()
-            } else {
-                title
+            let mut tab = match snap.kind {
+                SessionTabKind::Empty => {
+                    let mut tab = PaneTabState::new_empty(tab_id);
+                    tab.show_hidden = snap.show_hidden;
+                    tab
+                }
+                SessionTabKind::Local => {
+                    let local_path = snap
+                        .path
+                        .as_ref()
+                        .map(|local| LocalPath::new(local.clone()))
+                        .unwrap_or_else(|| self.default_local_path.clone());
+                    let title = if title.is_empty() {
+                        local_tab_title(&local_path)
+                    } else {
+                        title
+                    };
+                    PaneTabState::new_local(tab_id, title, Some(local_path), snap.show_hidden)
+                }
+                SessionTabKind::Remote => {
+                    let title = if title.is_empty() {
+                        "Restored Connection".to_string()
+                    } else {
+                        title
+                    };
+                    let mut tab = PaneTabState::new_remote(tab_id, title, snap.show_hidden);
+                    if let Some(remote) = tab.remote_mut() {
+                        remote.profile_id = snap.profile_id.map(ProfileId);
+                        remote.connection = ConnectionState::Empty;
+                        let remote_path =
+                            snap.path.as_ref().map(|path| RemotePath::new(path.clone()));
+                        remote.restored_target = Some(Box::new(RestoredTabTarget {
+                            host: snap.host.clone(),
+                            port: if snap.port == 0 { 22 } else { snap.port },
+                            username: snap.username.clone(),
+                            profile_id: snap.profile_id.map(ProfileId),
+                            remote_path: remote_path.clone(),
+                        }));
+                        remote.pane.path = remote_path;
+                    }
+                    tab
+                }
             };
-            let mut tab = TabState::new(tab_id, title);
-            tab.profile_id = snap.profile_id.map(ProfileId);
-            tab.connection = ConnectionState::Empty;
-            tab.restored_target = Some(Box::new(RestoredTabTarget {
-                host: snap.host.clone(),
-                port: snap.port,
-                username: snap.username.clone(),
-                profile_id: snap.profile_id.map(ProfileId),
-                remote_path: snap
-                    .remote_path
-                    .as_ref()
-                    .map(|path| RemotePath::new(path.clone())),
-            }));
-            let local_path = snap
-                .local_path
-                .as_ref()
-                .map(|local| LocalPath::new(local.clone()))
-                .unwrap_or_else(|| self.default_local_path.clone());
-            tab.local.path = Some(local_path.clone());
-            if let Some(remote) = &snap.remote_path {
-                tab.remote.path = Some(RemotePath::new(remote.clone()));
-                tab.remote.entries.clear();
+            tab.sort = snap.sort.clone();
+            let local_to_load = tab.local().and_then(|local| local.path.clone());
+            self.state.pane_mut(slot).open_tab(tab);
+            if let Some(local_path) = local_to_load {
+                self.request_local_directory(tab_id, local_path, cx);
             }
-            self.state.tabs.open_tab(tab);
-            self.request_local_directory(tab_id, local_path, cx);
             restored_ids.push(tab_id);
         }
-        let active_index = snapshot
+        let active_index = group
             .active_tab_index
             .min(restored_ids.len().saturating_sub(1));
         if let Some(active_id) = restored_ids.get(active_index).copied() {
-            self.state.tabs.activate_tab(active_id);
+            self.state.pane_mut(slot).activate_tab(active_id);
         }
-        self.clear_filters();
-        self.reset_scroll_positions();
-        self.focus_pane(PaneSide::Local, window, cx);
-        cx.notify();
     }
 
-    pub(crate) fn build_session_snapshot(&self) -> SessionWindowSnapshot {
-        let tabs: Vec<SessionTabSnapshot> = self
-            .state
-            .tabs
+    fn build_pane_group_snapshot(&self, slot: PaneSlot) -> SessionPaneGroupSnapshot {
+        let pane = self.state.pane(slot);
+        let tabs: Vec<SessionTabSnapshot> = pane
             .tabs()
             .iter()
-            .map(|tab| {
-                let settings = tab.connection_settings.as_ref();
-                let restored = tab.restored_target.as_ref();
-                SessionTabSnapshot {
+            .map(|tab| match &tab.target {
+                PaneTarget::Empty => SessionTabSnapshot {
+                    kind: SessionTabKind::Empty,
                     title: tab.title.clone(),
-                    profile_id: tab.profile_id.map(|id| id.0),
-                    host: settings
-                        .map(|s| s.host.clone())
-                        .or_else(|| restored.map(|r| r.host.clone()))
-                        .unwrap_or_else(|| tab.title.clone()),
-                    port: settings
-                        .map(|s| s.port)
-                        .or_else(|| restored.map(|r| r.port))
-                        .unwrap_or(22),
-                    username: settings
-                        .map(|s| s.username.clone())
-                        .or_else(|| restored.map(|r| r.username.clone()))
-                        .unwrap_or_default(),
-                    local_path: tab.local.path.as_ref().map(|p| p.as_str().to_string()),
-                    remote_path: tab
-                        .remote
-                        .path
-                        .as_ref()
-                        .map(|p| p.as_str().to_string())
-                        .or_else(|| {
-                            restored.and_then(|r| {
-                                r.remote_path.as_ref().map(|path| path.as_str().to_string())
-                            })
-                        }),
+                    profile_id: None,
+                    host: String::new(),
+                    port: 0,
+                    username: String::new(),
+                    path: None,
+                    sort: tab.sort.clone(),
+                    show_hidden: tab.show_hidden,
+                },
+                PaneTarget::Local(local) => SessionTabSnapshot {
+                    kind: SessionTabKind::Local,
+                    title: tab.title.clone(),
+                    profile_id: None,
+                    host: String::new(),
+                    port: 0,
+                    username: String::new(),
+                    path: local.path.as_ref().map(|p| p.as_str().to_string()),
+                    sort: tab.sort.clone(),
+                    show_hidden: tab.show_hidden,
+                },
+                PaneTarget::Remote(remote) => {
+                    let settings = remote.connection_settings.as_ref();
+                    let restored = remote.restored_target.as_ref();
+                    SessionTabSnapshot {
+                        kind: SessionTabKind::Remote,
+                        title: tab.title.clone(),
+                        profile_id: remote.profile_id.map(|id| id.0),
+                        host: settings
+                            .map(|s| s.host.clone())
+                            .or_else(|| restored.map(|r| r.host.clone()))
+                            .unwrap_or_else(|| tab.title.clone()),
+                        port: settings
+                            .map(|s| s.port)
+                            .or_else(|| restored.map(|r| r.port))
+                            .unwrap_or(22),
+                        username: settings
+                            .map(|s| s.username.clone())
+                            .or_else(|| restored.map(|r| r.username.clone()))
+                            .unwrap_or_default(),
+                        path: remote
+                            .pane
+                            .path
+                            .as_ref()
+                            .map(|p| p.as_str().to_string())
+                            .or_else(|| {
+                                restored.and_then(|r| {
+                                    r.remote_path.as_ref().map(|path| path.as_str().to_string())
+                                })
+                            }),
+                        sort: tab.sort.clone(),
+                        show_hidden: tab.show_hidden,
+                    }
                 }
             })
             .collect();
-        let active_tab_index = self
-            .state
-            .tabs
+        let active_tab_index = pane
             .active_tab_id()
-            .and_then(|id| self.state.tabs.tabs().iter().position(|t| t.id == id))
+            .and_then(|id| pane.tabs().iter().position(|t| t.id == id))
             .unwrap_or(0);
-        SessionWindowSnapshot {
-            id: self.window_session_id,
+        SessionPaneGroupSnapshot {
             active_tab_index,
             tabs,
+        }
+    }
+
+    pub(crate) fn build_session_snapshot(&self) -> SessionWindowSnapshot {
+        SessionWindowSnapshot {
+            id: self.window_session_id,
+            left_pane: self.build_pane_group_snapshot(PaneSlot::Left),
+            right_pane: self.build_pane_group_snapshot(PaneSlot::Right),
             pane_split_ratio: Some(self.pane_split_ratio),
             transfer_drawer_height: Some(f32::from(self.transfer_drawer.height)),
         }
     }
-    pub(crate) fn active_tab(&self) -> Option<&TabState> {
-        self.state.tabs.active_tab()
-    }
-    pub(crate) fn active_tab_mut(&mut self) -> Option<&mut TabState> {
-        let active_tab_id = self.state.tabs.active_tab_id()?;
-        self.state.tabs.find_tab_mut(active_tab_id)
-    }
-    pub(crate) fn pane_focus(&self, side: PaneSide) -> &FocusHandle {
-        match side {
-            PaneSide::Local => &self.local_pane_focus,
-            PaneSide::Remote => &self.remote_pane_focus,
+
+    pub(crate) fn pane_ui(&self, slot: PaneSlot) -> &view_state::PaneUi {
+        match slot {
+            PaneSlot::Left => &self.left,
+            PaneSlot::Right => &self.right,
         }
     }
-    pub(crate) fn scroll_handle(&self, side: PaneSide) -> &UniformListScrollHandle {
-        match side {
-            PaneSide::Local => &self.local.scroll,
-            PaneSide::Remote => &self.remote.scroll,
+
+    pub(crate) fn pane_ui_mut(&mut self, slot: PaneSlot) -> &mut view_state::PaneUi {
+        match slot {
+            PaneSlot::Left => &mut self.left,
+            PaneSlot::Right => &mut self.right,
         }
     }
+
+    pub(crate) fn active_tab(&self, slot: PaneSlot) -> Option<&PaneTabState> {
+        self.state.active_tab(slot)
+    }
+
+    pub(crate) fn active_tab_mut(&mut self, slot: PaneSlot) -> Option<&mut PaneTabState> {
+        self.state.active_tab_mut(slot)
+    }
+
+    pub(crate) fn left_tab(&self) -> Option<&PaneTabState> {
+        self.state.active_tab(PaneSlot::Left)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn left_tab_mut(&mut self) -> Option<&mut PaneTabState> {
+        self.state.active_tab_mut(PaneSlot::Left)
+    }
+
+    pub(crate) fn right_tab(&self) -> Option<&PaneTabState> {
+        self.state.active_tab(PaneSlot::Right)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn right_tab_mut(&mut self) -> Option<&mut PaneTabState> {
+        self.state.active_tab_mut(PaneSlot::Right)
+    }
+
+    pub(crate) fn focused_tab(&self) -> Option<&PaneTabState> {
+        self.state.focused_tab()
+    }
+
+    pub(crate) fn pane_focus(&self, slot: PaneSlot) -> &FocusHandle {
+        match slot {
+            PaneSlot::Left => &self.left_pane_focus,
+            PaneSlot::Right => &self.right_pane_focus,
+        }
+    }
+
+    pub(crate) fn scroll_handle(&self, slot: PaneSlot) -> &UniformListScrollHandle {
+        &self.pane_ui(slot).scroll
+    }
+
     pub(crate) fn transfer_scroll(&self) -> &gpui_kit::ScrollHandle {
         &self.transfer_drawer.scroll
     }
@@ -514,29 +607,108 @@ impl Workspace {
     pub(crate) fn tab_switcher_scrollbar(&self) -> &ScrollbarState {
         &self.tab_switcher.scrollbar
     }
-    pub(crate) fn pane_scrollbar(&self, side: PaneSide) -> &ScrollbarState {
-        match side {
-            PaneSide::Local => &self.local.scrollbar,
-            PaneSide::Remote => &self.remote.scrollbar,
-        }
+    pub(crate) fn pane_scrollbar(&self, slot: PaneSlot) -> &ScrollbarState {
+        &self.pane_ui(slot).scrollbar
     }
-    pub(crate) fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+
+    pub(crate) fn open_new_tab_in(
+        &mut self,
+        slot: PaneSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab_id = cx.resources().next_tab_id();
-        let mut tab = TabState::new(tab_id, "New Connection");
-        let local_path = self.default_local_path.clone();
-        tab.local.path = Some(local_path.clone());
-        self.state.tabs.open_tab(tab);
-        self.register_runtime_tab(tab_id, cx);
-        self.request_local_directory(tab_id, local_path, cx);
-        self.state.tabs.activate_tab(tab_id);
-        self.clear_filters();
-        self.reset_scroll_positions();
-        self.focus_pane(PaneSide::Local, window, cx);
+        self.state
+            .pane_mut(slot)
+            .open_and_activate_tab(PaneTabState::new_empty(tab_id));
+        self.clear_filter(slot);
+        self.pane_ui_mut(slot).selection_anchor = None;
+        self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
+        self.focus_pane(slot, window, cx);
         cx.notify();
     }
+
+    pub(crate) fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_new_tab_in(self.state.focused_slot, window, cx);
+    }
+
+    /// Tear down a live remote session before switching `tab_id` in place to
+    /// `Local` or `Empty`, with async fallback retry if the command channel is full.
+    fn disconnect_remote_session_for_switch(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if self
+            .state
+            .find_tab(tab_id)
+            .is_none_or(|tab| tab.remote().is_none())
+        {
+            return;
+        }
+        cleanup_edit_sessions_for_tab(cx, tab_id);
+        if self.send_command(AppCommand::DisconnectTab { tab_id }, cx) {
+            self.mark_runtime_tab_released(tab_id, cx);
+        } else {
+            self.retry_disconnect_tab(tab_id, cx);
+        }
+    }
+
+    pub(crate) fn switch_tab_to_local(
+        &mut self,
+        tab_id: TabId,
+        path: LocalPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.find_tab(tab_id).is_none() {
+            return;
+        }
+        self.disconnect_remote_session_for_switch(tab_id, cx);
+        let cleared_overlay = self.clear_overlays_for_tab(tab_id, cx);
+        let title = local_tab_title(&path);
+        let show_hidden = cx.resources().config.config().show_local_hidden_files;
+        if let Some(tab) = self.state.find_tab_mut(tab_id) {
+            tab.switch_to_local(title, Some(path.clone()), show_hidden);
+        }
+        let drained = self.drain_expired_modals();
+        if let Some(slot) = self.state.slot_of_active_tab(tab_id) {
+            self.clear_filter(slot);
+            self.pane_ui_mut(slot).selection_anchor = None;
+            self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
+        }
+        self.request_local_directory(tab_id, path, cx);
+        if cleared_overlay || drained {
+            self.restore_focus_after_modal(window, cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn switch_tab_to_empty(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.find_tab(tab_id).is_none() {
+            return;
+        }
+        self.disconnect_remote_session_for_switch(tab_id, cx);
+        let cleared_overlay = self.clear_overlays_for_tab(tab_id, cx);
+        if let Some(tab) = self.state.find_tab_mut(tab_id) {
+            tab.switch_to_empty();
+        }
+        let drained = self.drain_expired_modals();
+        if let Some(slot) = self.state.slot_of_active_tab(tab_id) {
+            self.clear_filter(slot);
+            self.pane_ui_mut(slot).selection_anchor = None;
+            self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
+        }
+        if cleared_overlay || drained {
+            self.restore_focus_after_modal(window, cx);
+        }
+        cx.notify();
+    }
+
     /// Clear every view-local overlay bound to `tab_id` so closing (or
-    /// resetting) a tab never leaves a dangling sheet/prompt targeting it.
-    /// Returns whether any blocking overlay was dismissed.
+    /// switching) a tab never leaves a dangling sheet/prompt targeting it.
     pub(crate) fn clear_overlays_for_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) -> bool {
         let mut cleared = false;
         if self
@@ -552,12 +724,7 @@ impl Workspace {
             .modal_inputs
             .delete_confirm
             .as_ref()
-            .is_some_and(|state| match state.scope {
-                macsftp_core::FsScope::Local { tab_id: scope_tab }
-                | macsftp_core::FsScope::Remote {
-                    tab_id: scope_tab, ..
-                } => scope_tab == tab_id,
-            })
+            .is_some_and(|state| state.scope.tab_id() == tab_id)
         {
             self.modal_inputs.delete_confirm = None;
             cleared = true;
@@ -575,7 +742,7 @@ impl Workspace {
         if self.go_to_path.open && self.go_to_path.target_tab_id == Some(tab_id) {
             self.go_to_path.open = false;
             self.go_to_path.target_tab_id = None;
-            self.go_to_path.target_side = None;
+            self.go_to_path.target_slot = None;
             self.go_to_path.input.clear();
             self.go_to_path.error = None;
             self.go_to_path.select_on_first_render = false;
@@ -601,17 +768,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.tabs.close_tab(tab_id).is_none() {
+        let Some(slot) = self.state.locate_tab_slot(tab_id) else {
+            return;
+        };
+        let was_remote = self
+            .state
+            .find_tab(tab_id)
+            .is_some_and(|tab| tab.remote().is_some());
+        let fallback_tab_id = cx.resources().next_tab_id();
+        if self.state.close_tab(tab_id, fallback_tab_id).is_none() {
             return;
         }
         let cleared_overlay = self.clear_overlays_for_tab(tab_id, cx);
-        // Tear down any edit sessions on this tab and delete their temp dirs.
-        // A closed tab can never advance its edit sessions, and a lingering
-        // session would block re-editing the file forever (find_active keys on
-        // connection+path, not tab).
         cleanup_edit_sessions_for_tab(cx, tab_id);
         if self.tab_switcher.open {
-            let recent_tabs = self.state.tabs.recent_tabs();
+            let recent_tabs = self.state.pane(self.state.focused_slot).recent_tabs();
             if recent_tabs.is_empty() {
                 self.tab_switcher.open = false;
                 self.tab_switcher.index = 0;
@@ -619,79 +790,151 @@ impl Workspace {
                 self.tab_switcher.index = self.tab_switcher.index.min(recent_tabs.len() - 1);
             }
         }
-        // Tell the runtime to cancel the tab's actor and reject its
-        // pending trust requests; late events are dropped by the stale
-        // event guard because the tab no longer exists.
-        if self.send_command(AppCommand::CloseTab { tab_id }, cx) {
-            self.mark_runtime_tab_released(tab_id, cx);
-        } else {
-            self.retry_close_tab(tab_id, cx);
+        if was_remote {
+            if self.send_command(AppCommand::CloseTab { tab_id }, cx) {
+                self.mark_runtime_tab_released(tab_id, cx);
+            } else {
+                self.retry_close_tab(tab_id, cx);
+            }
         }
-        // Modals bound to the closed tab's session are now stale; drop
-        // them so their confirm buttons can never act (current architecture §6).
         let drained_modals = self.drain_expired_modals();
-        if self.state.tabs.tabs().is_empty() {
-            window.focus(&self.workspace_focus, cx);
-        } else if cleared_overlay || drained_modals {
+        self.clear_filter(slot);
+        self.pane_ui_mut(slot).selection_anchor = None;
+        self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
+        if cleared_overlay || drained_modals {
             self.restore_focus_after_modal(window, cx);
         }
-        self.reset_scroll_positions();
         cx.notify();
     }
-    pub(crate) fn activate_tab(
+
+    pub(crate) fn move_tab_to_slot(
         &mut self,
         tab_id: TabId,
-        _window: &mut Window,
+        target_slot: PaneSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(source_slot) = self.state.locate_tab_slot(tab_id) else {
+            return false;
+        };
+        let fallback_tab_id = cx.resources().next_tab_id();
+        if !self
+            .state
+            .move_tab_to_slot(tab_id, target_slot, fallback_tab_id)
+        {
+            return false;
+        }
+        for slot in [source_slot, target_slot] {
+            self.clear_filter(slot);
+            self.pane_ui_mut(slot).selection_anchor = None;
+            self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
+        }
+        if self.tab_switcher.open {
+            self.tab_switcher.open = false;
+            self.tab_switcher.index = 0;
+        }
+        self.focus_pane(target_slot, window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn move_focused_tab_to_opposite_pane(
+        &mut self,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let previous_tab = self.state.tabs.active_tab_id();
-        if self.state.tabs.activate_tab(tab_id) {
+        let source_slot = self.state.focused_slot;
+        let Some(tab_id) = self.state.pane(source_slot).active_tab_id() else {
+            return;
+        };
+        self.move_tab_to_slot(tab_id, source_slot.opposite(), window, cx);
+    }
+
+    pub(crate) fn swap_active_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.state.swap_active_tabs() {
+            return false;
+        }
+        self.clear_filters();
+        self.left.selection_anchor = None;
+        self.right.selection_anchor = None;
+        self.reset_scroll_positions();
+        if self.tab_switcher.open {
+            self.tab_switcher.open = false;
+            self.tab_switcher.index = 0;
+        }
+        self.focus_pane(self.state.focused_slot, window, cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn activate_tab_in(
+        &mut self,
+        slot: PaneSlot,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_tab = self.state.pane(slot).active_tab_id();
+        if self.state.pane_mut(slot).activate_tab(tab_id) {
             if self.tab_switcher.open {
                 self.tab_switcher.open = false;
                 self.tab_switcher.index = 0;
             }
-            self.clear_filters();
-            self.selection_anchor = None;
-            // A link check started in the previous tab can no longer show a
-            // result here; drop its status line with it. Re-activating the tab
-            // that is already active must not cancel a check in flight.
+            self.clear_filter(slot);
+            self.pane_ui_mut(slot).selection_anchor = None;
             if let Some(previous_tab) = previous_tab.filter(|previous| *previous != tab_id) {
                 self.clear_pending_link_check_for_tab(previous_tab, cx);
             }
-            self.reset_scroll_positions();
+            self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
+            self.focus_pane(slot, window, cx);
             cx.notify();
         }
     }
-    /// Creation-order cycle for `cmd-shift-[` / `]`. Does **not** walk MRU.
+
+    #[cfg(test)]
+    pub(crate) fn activate_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(slot) = self.state.locate_tab_slot(tab_id) {
+            self.activate_tab_in(slot, tab_id, window, cx);
+        }
+    }
+
+    /// Creation-order cycle for `cmd-shift-[` / `]` within the focused pane.
     pub(crate) fn activate_tab_in_direction(
         &mut self,
         offset: isize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tabs = self.state.tabs.tabs();
+        let slot = self.state.focused_slot;
+        let pane = self.state.pane(slot);
+        let tabs = pane.tabs();
         if tabs.is_empty() {
             return;
         }
-        let current_index = self
-            .state
-            .tabs
+        let current_index = pane
             .active_tab_id()
             .and_then(|active_tab_id| tabs.iter().position(|tab| tab.id == active_tab_id))
             .unwrap_or(0);
         let tab_count = tabs.len() as isize;
         let next_index = (current_index as isize + offset).rem_euclid(tab_count) as usize;
-        let next_tab_id = tabs[next_index].id;
-        self.activate_tab(next_tab_id, window, cx);
+        if let Some(next_tab) = tabs.get(next_index) {
+            let next_tab_id = next_tab.id;
+            self.activate_tab_in(slot, next_tab_id, window, cx);
+        }
     }
+
     pub(crate) fn tab_switcher_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.state.tabs.recent_tabs().len();
+        let count = self.state.pane(self.state.focused_slot).recent_tabs().len();
         if count == 0 {
             return;
         }
         if !self.tab_switcher.open {
             self.tab_switcher.open = true;
-            // First press targets the previous tab (MRU[1]), matching OS switchers.
             self.tab_switcher.index = if count > 1 { 1 } else { 0 };
             window.focus(&self.modal_focus, cx);
         } else {
@@ -699,8 +942,9 @@ impl Workspace {
         }
         cx.notify();
     }
+
     pub(crate) fn tab_switcher_prev(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let count = self.state.tabs.recent_tabs().len();
+        let count = self.state.pane(self.state.focused_slot).recent_tabs().len();
         if count == 0 {
             return;
         }
@@ -714,6 +958,7 @@ impl Workspace {
         }
         cx.notify();
     }
+
     pub(crate) fn close_tab_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tab_switcher.open {
             return;
@@ -723,28 +968,32 @@ impl Workspace {
         self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
+
     pub(crate) fn confirm_tab_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tab_switcher.open {
             return;
         }
+        let slot = self.state.focused_slot;
         let tab_id = self
             .state
-            .tabs
+            .pane(slot)
             .recent_tabs()
             .get(self.tab_switcher.index)
             .copied();
         self.tab_switcher.open = false;
         self.tab_switcher.index = 0;
         if let Some(tab_id) = tab_id {
-            self.activate_tab(tab_id, window, cx);
+            self.activate_tab_in(slot, tab_id, window, cx);
         }
         self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
+
     pub(crate) fn reset_scroll_positions(&mut self) {
-        self.local.scroll = UniformListScrollHandle::new();
-        self.remote.scroll = UniformListScrollHandle::new();
+        self.left.scroll = UniformListScrollHandle::new();
+        self.right.scroll = UniformListScrollHandle::new();
     }
+
     pub(crate) fn send_command(&mut self, command: AppCommand, cx: &mut Context<Self>) -> bool {
         match self.runtime_client.try_send(command) {
             Ok(()) => true,
@@ -765,7 +1014,7 @@ impl Workspace {
         if !cx.has_global::<SessionCoordinator>() {
             return;
         }
-        let tab_ids = self.state.tabs.tabs().iter().map(|tab| tab.id);
+        let tab_ids = self.state.all_tabs().map(|tab| tab.id);
         cx.global_mut::<SessionCoordinator>().register_runtime_tabs(
             self.window_session_id,
             self.runtime_client.clone(),
@@ -817,44 +1066,65 @@ impl Workspace {
         })
         .detach();
     }
+
+    fn retry_disconnect_tab(&self, tab_id: TabId, cx: &mut App) {
+        let runtime_client = self.runtime_client.clone();
+        let window_session_id = self.window_session_id;
+        cx.spawn(async move |cx| {
+            match runtime_client
+                .send_async(AppCommand::DisconnectTab { tab_id })
+                .await
+            {
+                Ok(()) => {
+                    cx.update(|cx| {
+                        if cx.has_global::<SessionCoordinator>() {
+                            cx.global_mut::<SessionCoordinator>()
+                                .mark_runtime_tab_released(window_session_id, tab_id);
+                        }
+                    });
+                }
+                Err(error) => {
+                    warn!(
+                        tab_id = tab_id.0,
+                        ?error,
+                        "failed to disconnect switched tab session"
+                    );
+                }
+            }
+        })
+        .detach();
+    }
     /// Clone of this window's runtime client for process-wide event handling
     /// that must dispatch to the session owning a tab. `RuntimeClient` is a
     /// cheap channel handle.
     pub(crate) fn runtime_client(&self) -> RuntimeClient {
         self.runtime_client.clone()
     }
-    /// Whether this window holds the tab with `tab_id`.
+    /// Whether this window holds the tab with `tab_id` in either pane.
     pub(crate) fn owns_tab(&self, tab_id: TabId) -> bool {
-        self.state.tabs.find_tab(tab_id).is_some()
+        self.state.find_tab(tab_id).is_some()
     }
+
     /// Whether this window owns the tab referenced by `scope` and that tab's
-    /// session is still live at `scope`'s epoch. Used by the process-wide
-    /// coordinator (Task 5) to resolve which window owns an authoritative
-    /// edit-check result before applying it exactly once.
+    /// session is still live at `scope`'s epoch.
     pub(crate) fn accepts_remote_scope(&self, scope: &RemoteEventScope) -> bool {
-        self.state.tabs.accepts_remote_event(scope)
+        self.state.accepts_remote_event(scope)
     }
-    /// The ids of every tab this window currently holds. Used after a window
-    /// closes to garbage-collect edit sessions whose owning tab no longer
-    /// exists in any window.
+
+    /// The ids of every tab this window currently holds across both panes.
     pub(crate) fn tab_ids(&self) -> Vec<TabId> {
-        self.state.tabs.tabs().iter().map(|tab| tab.id).collect()
+        self.state.all_tabs().map(|tab| tab.id).collect()
     }
-    /// The most recent remote `(size, mtime)` for `remote_path` from the tab's
-    /// existing directory listing, or `None` when the tab or entry is absent.
-    /// Read-side counterpart to [`Self::sync_remote_entry_snapshot`]: the
-    /// authoritative edit-check (PR 3) no longer consults the cached listing,
-    /// so this helper now exists mainly so the upload-back rebase round-trip
-    /// can be asserted in tests.
+
     #[cfg(test)]
     pub(crate) fn remote_entry_snapshot(
         &self,
         tab_id: TabId,
         remote_path: &RemotePath,
     ) -> Option<RemoteSnapshot> {
-        let tab = self.state.tabs.find_tab(tab_id)?;
-        let entry = tab
-            .remote
+        let remote = self.state.find_tab(tab_id)?.remote()?;
+        let entry = remote
+            .pane
             .entries
             .iter()
             .find(|entry| &entry.path == remote_path)?;
@@ -863,23 +1133,22 @@ impl Workspace {
             modified_at: entry.modified_at,
         })
     }
-    /// Write-side mirror of [`Self::remote_entry_snapshot`]: rebase the tab's
-    /// existing listing entry for `remote_path` to `snapshot`'s `(size, mtime)`
-    /// so the listing baseline stays consistent with the edit session's
-    /// `remote_snapshot` after an upload-back. Returns `true` when an entry was
-    /// found and updated; `false` (a no-op) when the tab or entry is absent —
-    /// the snapshot rebase alone is enough in that case.
+
     pub(crate) fn sync_remote_entry_snapshot(
         &mut self,
         tab_id: TabId,
         remote_path: &RemotePath,
         snapshot: RemoteSnapshot,
     ) -> bool {
-        let Some(tab) = self.state.tabs.find_tab_mut(tab_id) else {
+        let Some(remote) = self
+            .state
+            .find_tab_mut(tab_id)
+            .and_then(|tab| tab.remote_mut())
+        else {
             return false;
         };
-        let Some(entry) = tab
-            .remote
+        let Some(entry) = remote
+            .pane
             .entries
             .iter_mut()
             .find(|entry| &entry.path == remote_path)
@@ -936,16 +1205,15 @@ impl Workspace {
         .detach();
     }
 
-    /// Add a tab without going through the runtime, for tests that need a
-    /// second tab in a known state. The active tab is unchanged.
+    /// Add a tab to `slot` without going through the runtime, for tests.
     #[cfg(test)]
-    pub(crate) fn open_tab_for_test(&mut self, tab: TabState) {
-        self.state.tabs.open_tab(tab);
+    pub(crate) fn open_tab_in_for_test(&mut self, slot: PaneSlot, tab: PaneTabState) {
+        self.state.pane_mut(slot).open_tab(tab);
     }
 
     #[cfg(test)]
-    pub(crate) fn tab_for_test(&self, tab_id: TabId) -> Option<&TabState> {
-        self.state.tabs.find_tab(tab_id)
+    pub(crate) fn tab_for_test(&self, tab_id: TabId) -> Option<&PaneTabState> {
+        self.state.find_tab(tab_id)
     }
 
     #[cfg(test)]
@@ -1040,30 +1308,33 @@ impl Workspace {
             self.clear_pending_link_check_status(cx);
         }
     }
-    pub(crate) fn request_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        if crate::workspace::helpers::connection_in_flight(&tab.connection) {
-            return;
-        }
-        let cached_settings = tab.connection_settings.clone();
-        match cached_settings {
-            Some(settings) => self.connect_with(*settings, tab.profile_id, window, cx),
-            None => self.open_connect_form(window, cx),
-        }
-    }
-    pub(crate) fn connect_with(
+    pub(crate) fn request_connect_for_tab(
         &mut self,
-        settings: ConnectionSettings,
-        profile_id: Option<ProfileId>,
+        tab_id: TabId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab_id) = self.state.tabs.active_tab_id() else {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
-        self.connect_tab_with(tab_id, settings, profile_id, window, cx);
+        if let Some(remote) = tab.remote() {
+            if crate::workspace::helpers::connection_in_flight(&remote.connection) {
+                return;
+            }
+            if let Some(settings) = remote.connection_settings.clone() {
+                let profile_id = remote.profile_id;
+                self.connect_tab_with(tab_id, *settings, profile_id, window, cx);
+                return;
+            }
+        }
+        self.open_connect_form_for_tab(tab_id, window, cx);
+    }
+
+    pub(crate) fn request_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.state.pane(self.state.focused_slot).active_tab_id() else {
+            return;
+        };
+        self.request_connect_for_tab(tab_id, window, cx);
     }
 
     pub(crate) fn connect_tab_with(
@@ -1074,37 +1345,31 @@ impl Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
-        if crate::workspace::helpers::connection_in_flight(&tab.connection) {
+        if tab.remote().is_some_and(|remote| {
+            crate::workspace::helpers::connection_in_flight(&remote.connection)
+        }) {
             return;
         }
-        let next_epoch = tab.session_epoch + 1;
-        let is_reconnect = matches!(tab.connection, ConnectionState::Connected { .. });
+        let was_remote = tab.remote().is_some();
+        let next_epoch = tab.session_epoch.saturating_add(1);
+        let is_reconnect = tab
+            .remote()
+            .is_some_and(|remote| matches!(remote.connection, ConnectionState::Connected { .. }));
 
-        // Session identity authority is process-wide (see `AppResources`);
-        // two windows must never mint the same id for a manual connection.
         let session_id = cx.resources().next_session_id();
         let pool_identity = profile_id
             .and_then(|profile_id| cx.resources().profiles.auth_fingerprint(profile_id))
             .map(ConnectionPoolIdentity::Saved)
             .unwrap_or(ConnectionPoolIdentity::Ephemeral(session_id));
-        // The same key the pool derives from these settings for reuse
-        // decisions, captured once per attempt: remote-edit dedup must follow
-        // the physical connection as it was established, not re-derive it at
-        // edit time (a profile edited mid-connection would then change the
-        // key under a live connection).
         let connection_key = ConnectionKey::new(&settings, pool_identity.clone());
         let sent = self.send_command(
             AppCommand::ConnectTab(ConnectCommand {
                 tab_id,
                 session_id,
                 session_epoch: next_epoch,
-                // Credentials are carried directly on the command; the
-                // Keychain holds the persisted copy (architecture §11). The
-                // profile id links the tab to a saved entry when one
-                // was used, so transfers and reconnects stay associated.
                 profile_id: profile_id.unwrap_or(ProfileId(0)),
                 pool_identity,
                 settings: settings.clone(),
@@ -1114,41 +1379,42 @@ impl Workspace {
         if !sent {
             return;
         }
+        // Idempotently register the tab in SessionCoordinator whenever ConnectTab
+        // enters the runtime, so in-place switches and replacement tabs never leak actors.
+        self.register_runtime_tab(tab_id, cx);
 
-        if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
-            // Drop any stale restored target from another endpoint so switching
-            // servers inside an existing tab never inherits the old remote path.
-            let target_matches_settings = tab.restored_target.as_ref().is_some_and(|target| {
-                target.host == settings.host
-                    && target.port == settings.port
-                    && target.username == settings.username
-            });
-            if !target_matches_settings {
-                tab.restored_target = None;
+        if !was_remote {
+            self.clear_overlays_for_tab(tab_id, cx);
+        }
+        let default_remote_hidden = cx.resources().config.config().show_remote_hidden_files;
+        if let Some(tab) = self.state.find_tab_mut(tab_id) {
+            if !was_remote {
+                tab.show_hidden = default_remote_hidden;
             }
-            tab.title = settings.host.clone();
-            tab.profile_id = profile_id;
-            tab.connection_key = Some(Box::new(connection_key));
             if is_reconnect {
                 tab.begin_reconnect(session_id);
             } else {
                 tab.begin_connect(session_id);
             }
+            tab.title = settings.host.clone();
+            if let Some(remote) = tab.remote_mut() {
+                let target_matches_settings =
+                    remote.restored_target.as_ref().is_some_and(|target| {
+                        target.host == settings.host
+                            && target.port == settings.port
+                            && target.username == settings.username
+                    });
+                if !target_matches_settings {
+                    remote.restored_target = None;
+                }
+                remote.profile_id = profile_id;
+                remote.connection_key = Some(Box::new(connection_key));
+                remote.connection_settings = Some(Box::new(settings));
+            }
         }
-        // A reconnect bumps the tab's epoch. Any edit session preserved across
-        // the disconnect still holds the OLD epoch; refresh it to the new epoch
-        // so its next explicit upload is accepted by the runtime instead of
-        // being rejected as stale.
         cx.resources_mut()
             .edit_sessions
             .update_epoch_for_tab(tab_id, next_epoch);
-        // Keep the credentials for this tab's lifetime so Reconnect
-        // works without re-typing. The persisted copy lives in the
-        // Keychain (architecture §11); this in-memory copy is zeroized with the tab.
-        if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
-            tab.connection_settings = Some(Box::new(settings));
-        }
-        // The epoch bump invalidates any modal from a previous session.
         self.drain_expired_modals();
         cx.notify();
     }
@@ -1226,9 +1492,10 @@ impl Workspace {
     }
 
     /// Record a successful connection in `recents.json` (deduped by host/port/user/profile).
-    fn recent_endpoint_for_tab(tab: &TabState) -> Option<macsftp_storage::RecentEndpoint> {
-        let settings = tab.connection_settings.as_ref();
-        let restored = tab.restored_target.as_ref();
+    fn recent_endpoint_for_tab(tab: &PaneTabState) -> Option<macsftp_storage::RecentEndpoint> {
+        let remote = tab.remote()?;
+        let settings = remote.connection_settings.as_ref();
+        let restored = remote.restored_target.as_ref();
         let host = settings
             .map(|s| s.host.clone())
             .or_else(|| restored.map(|r| r.host.clone()))
@@ -1248,12 +1515,12 @@ impl Workspace {
             host,
             port,
             username,
-            profile_id: tab.profile_id.map(|id| id.0),
+            profile_id: remote.profile_id.map(|id| id.0),
         })
     }
 
     pub(crate) fn record_recent_for_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
-        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
         let Some(endpoint) = Self::recent_endpoint_for_tab(tab) else {
@@ -1266,9 +1533,8 @@ impl Workspace {
                 .map(|profile| profile.name.clone())
         });
         let last_remote_path = tab
-            .remote
-            .path
-            .as_ref()
+            .remote()
+            .and_then(|remote| remote.pane.path.as_ref())
             .map(|path| path.as_str().to_string());
         let last_connected_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1292,10 +1558,10 @@ impl Workspace {
         tab_id: TabId,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
-        let Some(remote_path) = tab.remote.path.as_ref() else {
+        let Some(remote_path) = tab.remote().and_then(|remote| remote.pane.path.as_ref()) else {
             return;
         };
         let Some(endpoint) = Self::recent_endpoint_for_tab(tab) else {
@@ -1311,11 +1577,10 @@ impl Workspace {
         }
     }
 
-    /// Open a recent connection: remember path for post-connect navigation.
-    /// With a live profile and Keychain secret, auto-connects; otherwise opens
-    /// the connect form prefilled (profile metadata or host/user/port).
-    pub(crate) fn open_recent_connection(
+    /// Open a recent connection inside `target_tab_id`.
+    pub(crate) fn open_recent_connection_for_tab(
         &mut self,
+        target_tab_id: TabId,
         recent_id: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1331,35 +1596,37 @@ impl Workspace {
             return;
         };
 
-        if let Some(tab_id) = self.state.tabs.active_tab_id() {
-            let remote_path = entry
-                .last_remote_path
-                .as_ref()
-                .map(|path| RemotePath::new(path.clone()));
-            if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
-                tab.restored_target = Some(Box::new(RestoredTabTarget {
+        let remote_path = entry
+            .last_remote_path
+            .as_ref()
+            .map(|path| RemotePath::new(path.clone()));
+        let default_remote_hidden = cx.resources().config.config().show_remote_hidden_files;
+        if let Some(tab) = self.state.find_tab_mut(target_tab_id) {
+            if tab.remote().is_none() {
+                tab.switch_to_remote(entry.host.clone(), default_remote_hidden);
+            }
+            if let Some(remote) = tab.remote_mut() {
+                remote.restored_target = Some(Box::new(RestoredTabTarget {
                     host: entry.host.clone(),
                     port: entry.port,
                     username: entry.username.clone(),
                     profile_id: entry.profile_id.map(ProfileId),
                     remote_path: remote_path.clone(),
                 }));
-                tab.profile_id = entry.profile_id.map(ProfileId);
+                remote.profile_id = entry.profile_id.map(ProfileId);
                 if let Some(path) = remote_path {
-                    tab.remote.path = Some(path);
+                    remote.pane.path = Some(path);
                 }
             }
         }
 
-        // Profile still exists → use_profile (Keychain) then auto-connect only when
-        // required credentials are present (password non-empty, or private-key
-        // path set). Missing Keychain password must leave the form open — not
-        // auto-connect with an empty password. Manual connect still allows
-        // empty password via submit_connect_form.
-        // Missing/deleted profile falls through to host-meta prefill only.
         if let Some(profile_id) = entry.profile_id.map(ProfileId)
             && cx.resources().profiles.find_profile(profile_id).is_some()
         {
+            // Seed target_tab_id before use_profile so auto-connect targets this exact tab.
+            let mut seed = connect_form::ConnectForm::empty();
+            seed.target_tab_id = Some(target_tab_id);
+            self.connect_form_ui.form = Some(seed);
             self.use_profile(profile_id, cx);
             if self
                 .connect_form_ui
@@ -1375,8 +1642,33 @@ impl Workspace {
             return;
         }
 
-        self.open_connect_form(window, cx);
+        self.open_connect_form_for_tab(target_tab_id, window, cx);
     }
+
+    pub(crate) fn open_recent_connection(
+        &mut self,
+        recent_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_tab_id) = self.state.pane(self.state.focused_slot).active_tab_id() else {
+            return;
+        };
+        self.open_recent_connection_for_tab(target_tab_id, recent_id, window, cx);
+    }
+}
+
+fn local_tab_title(path: &LocalPath) -> String {
+    let raw = path.as_str();
+    if raw == "/" || raw.is_empty() {
+        return "/".to_string();
+    }
+    Path::new(raw)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| "Local".to_string())
 }
 impl Focusable for Workspace {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -1390,12 +1682,7 @@ impl Render for Workspace {
         self.prepare_profile_inputs(window, cx);
         self.prepare_text_inputs(window, cx);
         let theme = cx.theme().clone();
-        let has_tabs = !self.state.tabs.tabs().is_empty();
 
-        // Open and close settle instead of jumping, and a resize drag suspends
-        // travel so the height stays glued to the pointer. The drawer stays in
-        // the tree while it springs shut and leaves once the height is exactly
-        // zero, which is the value a settled spring resolves to.
         let drawer_height = gpui_kit::base::motion::spring(
             ("transfer-drawer", "height"),
             if self.transfer_drawer.open {
@@ -1409,47 +1696,22 @@ impl Render for Workspace {
         );
         let drawer_mounted = self.transfer_drawer.open || drawer_height > px(0.0);
 
-        let main_area: gpui_kit::AnyElement = if has_tabs {
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                // Drag events are dispatched by hitbox, so the divider's own
-                // five points cannot own them: the pointer leaves that box the
-                // moment a horizontal drag starts. The whole content row
-                // receives them, and the listener only acts while a divider
-                // drag is in flight.
-                .on_mouse_move(cx.listener(
-                    |workspace, event: &gpui_kit::MouseMoveEvent, window, cx| {
-                        workspace.apply_pane_divider_drag(event.position.x, window, cx);
-                    },
-                ))
-                // The resize cursor covers the content row for the duration of
-                // the drag, because the pointer is no longer over the divider.
-                .when(self.pane_split_drag.is_some(), |row| {
-                    row.cursor_col_resize()
-                })
-                .child(self.render_pane(PaneSide::Local, window, cx))
-                .child(self.render_pane_divider(window, cx))
-                .child(self.render_pane(PaneSide::Remote, window, cx))
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .child(empty_state(
-                    "No connections yet",
-                    vec![
-                        text_button("open-connection", "New Connection (⌘T)").on_click(
-                            cx.listener(|workspace, _event, window, cx| {
-                                workspace.open_new_tab(window, cx);
-                            }),
-                        ),
-                    ],
-                ))
-                .into_any_element()
-        };
+        let main_area = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .on_mouse_move(cx.listener(
+                |workspace, event: &gpui_kit::MouseMoveEvent, window, cx| {
+                    workspace.apply_pane_divider_drag(event.position.x, window, cx);
+                },
+            ))
+            .when(self.pane_split_drag.is_some(), |row| {
+                row.cursor_col_resize()
+            })
+            .child(self.render_pane(PaneSlot::Left, window, cx))
+            .child(self.render_pane_divider(window, cx))
+            .child(self.render_pane(PaneSlot::Right, window, cx))
+            .into_any_element();
 
         let workspace_content = if self.surface == WorkspaceSurface::Settings {
             self.render_settings(window, cx)
@@ -1459,7 +1721,7 @@ impl Render for Workspace {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .child(self.render_tab_bar(cx))
+                .child(self.render_window_chrome(cx))
                 .child(main_area)
                 .when(drawer_mounted, |workspace_root| {
                     workspace_root.child(self.render_transfer_drawer(drawer_height, window, cx))
@@ -1503,9 +1765,33 @@ impl Render for Workspace {
                 {
                     return;
                 }
-                if let Some(active_tab_id) = workspace.state.tabs.active_tab_id() {
+                if let Some(active_tab_id) = workspace
+                    .state
+                    .pane(workspace.state.focused_slot)
+                    .active_tab_id()
+                {
                     workspace.close_tab_by_id(active_tab_id, window, cx);
                 }
+            }))
+            .on_action(
+                cx.listener(|workspace, _: &MoveTabToOppositePane, window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
+                    workspace.move_focused_tab_to_opposite_pane(window, cx);
+                }),
+            )
+            .on_action(cx.listener(|workspace, _: &SwapActiveTabs, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
+                workspace.swap_active_tabs(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &ActivateNextTab, window, cx| {
                 if workspace
@@ -1546,23 +1832,23 @@ impl Render for Workspace {
                     workspace.confirm_tab_switcher(window, cx);
                 }),
             )
-            .on_action(cx.listener(|workspace, _: &FocusLocalPane, window, cx| {
+            .on_action(cx.listener(|workspace, _: &FocusLeftPane, window, cx| {
                 if workspace
                     .top_overlay(cx)
                     .is_some_and(modals::OverlayKind::blocks_pane_input)
                 {
                     return;
                 }
-                workspace.focus_pane(PaneSide::Local, window, cx);
+                workspace.focus_pane(PaneSlot::Left, window, cx);
             }))
-            .on_action(cx.listener(|workspace, _: &FocusRemotePane, window, cx| {
+            .on_action(cx.listener(|workspace, _: &FocusRightPane, window, cx| {
                 if workspace
                     .top_overlay(cx)
                     .is_some_and(modals::OverlayKind::blocks_pane_input)
                 {
                     return;
                 }
-                workspace.focus_pane(PaneSide::Remote, window, cx);
+                workspace.focus_pane(PaneSlot::Right, window, cx);
             }))
             .on_action(
                 cx.listener(|workspace, _: &ShowTransferDrawer, _window, cx| {
@@ -1576,6 +1862,11 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|workspace, _: &CancelAllTransfers, _window, cx| {
                     workspace.cancel_all_transfers(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, _: &TransferSelection, _window, cx| {
+                    workspace.transfer_selection_to_opposite_pane(workspace.state.focused_slot, cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &UploadSelection, _window, cx| {
@@ -1601,40 +1892,40 @@ impl Render for Workspace {
                 workspace.cancel_active_modal(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectNextEntry, _window, cx| {
-                workspace.move_selection(workspace.focused_side, 1, cx);
+                workspace.move_selection(workspace.state.focused_slot, 1, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectPrevEntry, _window, cx| {
-                workspace.move_selection(workspace.focused_side, -1, cx);
+                workspace.move_selection(workspace.state.focused_slot, -1, cx);
             }))
             .on_action(
                 cx.listener(|workspace, _: &SelectNextEntryExtend, _window, cx| {
-                    workspace.move_selection_extend(workspace.focused_side, 1, cx);
+                    workspace.move_selection_extend(workspace.state.focused_slot, 1, cx);
                 }),
             )
             .on_action(
                 cx.listener(|workspace, _: &SelectPrevEntryExtend, _window, cx| {
-                    workspace.move_selection_extend(workspace.focused_side, -1, cx);
+                    workspace.move_selection_extend(workspace.state.focused_slot, -1, cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &PageDown, _window, cx| {
-                workspace.page_selection(workspace.focused_side, 1, cx);
+                workspace.page_selection(workspace.state.focused_slot, 1, cx);
             }))
             .on_action(cx.listener(|workspace, _: &PageUp, _window, cx| {
-                workspace.page_selection(workspace.focused_side, -1, cx);
+                workspace.page_selection(workspace.state.focused_slot, -1, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectFirstEntry, _window, cx| {
-                let side = workspace.focused_side;
-                workspace.select_index(side, 0, cx);
+                let slot = workspace.state.focused_slot;
+                workspace.select_index(slot, 0, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectLastEntry, _window, cx| {
-                let side = workspace.focused_side;
-                let n = workspace.entry_count(side, cx);
+                let slot = workspace.state.focused_slot;
+                let n = workspace.entry_count(slot);
                 if n > 0 {
-                    workspace.select_index(side, n - 1, cx);
+                    workspace.select_index(slot, n - 1, cx);
                 }
             }))
             .on_action(cx.listener(|workspace, _: &SelectAllEntries, _window, cx| {
-                workspace.select_all_visible(workspace.focused_side, cx);
+                workspace.select_all_visible(workspace.state.focused_slot, cx);
             }))
             .on_action(cx.listener(|workspace, _: &OpenSelectedEntry, window, cx| {
                 workspace.open_selected_entry(window, cx);

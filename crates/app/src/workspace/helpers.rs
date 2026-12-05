@@ -1,7 +1,8 @@
 use std::path::Path;
 
 use macsftp_core::{
-    ConnectionKey, ConnectionState, LocalPath, ProfileId, RemotePath, TabState, is_bidi_or_control,
+    ConnectionKey, ConnectionState, LocalPath, PaneTabState, ProfileId, RemotePath,
+    is_bidi_or_control,
 };
 use macsftp_storage::RecentEntry;
 
@@ -33,22 +34,24 @@ pub(crate) fn expand_home(path: &str) -> String {
     path.to_string()
 }
 
-pub(crate) fn connected_transfer_session(tab: &TabState) -> Option<(u64, ProfileId)> {
-    match tab.connection {
+pub(crate) fn connected_transfer_session(tab: &PaneTabState) -> Option<(u64, ProfileId)> {
+    let remote = tab.remote()?;
+    match remote.connection {
         ConnectionState::Connected { session_epoch, .. } => {
-            Some((session_epoch, tab.profile_id.unwrap_or(ProfileId(0))))
+            Some((session_epoch, remote.profile_id.unwrap_or(ProfileId(0))))
         }
         _ => None,
     }
 }
 
-/// `(session_epoch, connection_key)` of a connected tab. The key is the one
-/// captured at connect time — the same identity the connection pool used for
+/// `(session_epoch, connection_key)` of a connected remote tab. The key is the
+/// one captured at connect time — the same identity the connection pool used for
 /// this physical connection. Remote-edit dedup keys on it rather than
 /// `profile_id`, so two manual connections to different servers (or a saved
 /// profile re-pointed at another host) never share one edit temp file.
-pub(crate) fn connected_edit_session(tab: &TabState) -> Option<(u64, ConnectionKey)> {
-    match (&tab.connection, tab.connection_key.as_deref()) {
+pub(crate) fn connected_edit_session(tab: &PaneTabState) -> Option<(u64, ConnectionKey)> {
+    let remote = tab.remote()?;
+    match (&remote.connection, remote.connection_key.as_deref()) {
         (ConnectionState::Connected { session_epoch, .. }, Some(connection_key)) => {
             Some((*session_epoch, connection_key.clone()))
         }

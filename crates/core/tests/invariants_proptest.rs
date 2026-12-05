@@ -8,14 +8,14 @@ use macsftp_core::{
     EditCheckId, EditCheckOutcome, EditCheckResult, EditEffect, EditNotice, EditPhase,
     EditTransferFinished, ErrorCode, FileKind, FileSort, FileSortField, HostKeyPrompt, IdMatcher,
     KeyboardInteractivePrompt, KeyboardInteractiveRequestId, LocalEntry, LocalFileFacts, LocalPath,
-    MetadataPolicy, ModalRequest, PaneNavHistory, PendingEdit, ProfileId, RemoteEditLifecycle,
-    RemoteEventScope, RemotePath, RemoteScoped, RemoteSnapshot, ResolvedConnectionRoute, SessionId,
-    SortDirection, TabConnected, TabId, TabState, Timestamp, TransferConflictPrompt,
-    TransferDirection, TransferEndpoint, TransferEvent, TransferFailure, TransferId, TransferJob,
-    TransferPlan, TransferPlanId, TransferPlanProgress, TransferPlanSnapshot, TransferPlanState,
-    TransferProgress, TransferSnapshot, TransferState, TransferStore, TrustRequestId,
-    UploadRequest, UserFacingError, WindowEvent, conflict_remote_path, is_bidi_or_control,
-    sort_entries,
+    MetadataPolicy, ModalRequest, PaneNavHistory, PaneSlot, PaneTabState, PendingEdit, ProfileId,
+    RemoteEditLifecycle, RemoteEventScope, RemotePath, RemoteScoped, RemoteSnapshot,
+    ResolvedConnectionRoute, SessionId, SortDirection, TabConnected, TabId, Timestamp,
+    TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferEvent, TransferFailure,
+    TransferId, TransferJob, TransferPlan, TransferPlanId, TransferPlanProgress,
+    TransferPlanSnapshot, TransferPlanState, TransferProgress, TransferSnapshot, TransferState,
+    TransferStore, TrustRequestId, UploadRequest, UserFacingError, WindowEvent,
+    conflict_remote_path, is_bidi_or_control, sort_entries,
 };
 use proptest::prelude::*;
 
@@ -486,14 +486,18 @@ proptest! {
 }
 
 // ============================================================================
-// 5. TabStore, Stale Event Guard & Modal Expiry State-Machine Invariants
+// 5. Dual-Pane TabStore, Stale Event Guard & Modal Expiry Invariants
 // ============================================================================
 
 #[derive(Debug, Clone)]
 enum TabAction {
-    OpenNew,
+    OpenNew(PaneSlot, bool),
     Activate(u64),
     Close(u64),
+    MoveToOpposite(u64),
+    SwapActive,
+    SwitchToLocal(u64),
+    SwitchToEmpty(u64),
     BeginConnect(u64),
     AwaitHostKey(u64),
     CompleteConnect(u64),
@@ -506,19 +510,27 @@ enum TabAction {
     DrainExpiredModals,
 }
 
+fn arb_slot() -> impl Strategy<Value = PaneSlot> {
+    prop_oneof![Just(PaneSlot::Left), Just(PaneSlot::Right)]
+}
+
 fn arb_tab_action() -> impl Strategy<Value = TabAction> {
     prop_oneof![
-        Just(TabAction::OpenNew),
-        (1u64..=5).prop_map(TabAction::Activate),
-        (1u64..=5).prop_map(TabAction::Close),
-        (1u64..=5).prop_map(TabAction::BeginConnect),
-        (1u64..=5).prop_map(TabAction::AwaitHostKey),
-        (1u64..=5).prop_map(TabAction::CompleteConnect),
-        (1u64..=5).prop_map(TabAction::BeginReconnect),
-        (1u64..=5).prop_map(TabAction::Disconnect),
-        (1u64..=5).prop_map(TabAction::Fail),
-        (1u64..=5).prop_map(TabAction::AddHostKeyModal),
-        (1u64..=5).prop_map(TabAction::AddKbiModal),
+        (arb_slot(), any::<bool>()).prop_map(|(s, is_remote)| TabAction::OpenNew(s, is_remote)),
+        (1u64..=10).prop_map(TabAction::Activate),
+        (1u64..=10).prop_map(TabAction::Close),
+        (1u64..=10).prop_map(TabAction::MoveToOpposite),
+        Just(TabAction::SwapActive),
+        (1u64..=10).prop_map(TabAction::SwitchToLocal),
+        (1u64..=10).prop_map(TabAction::SwitchToEmpty),
+        (1u64..=10).prop_map(TabAction::BeginConnect),
+        (1u64..=10).prop_map(TabAction::AwaitHostKey),
+        (1u64..=10).prop_map(TabAction::CompleteConnect),
+        (1u64..=10).prop_map(TabAction::BeginReconnect),
+        (1u64..=10).prop_map(TabAction::Disconnect),
+        (1u64..=10).prop_map(TabAction::Fail),
+        (1u64..=10).prop_map(TabAction::AddHostKeyModal),
+        (1u64..=10).prop_map(TabAction::AddKbiModal),
         Just(TabAction::AddConflictModal),
         Just(TabAction::DrainExpiredModals),
     ]
@@ -531,7 +543,14 @@ proptest! {
         actions in prop::collection::vec(arb_tab_action(), 1..100),
     ) {
         let mut app = AppState::new();
-        let mut next_tab_id = 1u64;
+        app.left.open_tab(PaneTabState::new_local(
+            TabId(1),
+            "Local",
+            Some(LocalPath::new("/tmp")),
+            false,
+        ));
+        app.right.open_tab(PaneTabState::new_empty(TabId(2)));
+        let mut next_tab_id = 3u64;
         let mut next_session_id = 1u64;
         let mut next_req_id = 1u64;
         let mut retired_scopes: Vec<RemoteEventScope> = Vec::new();
@@ -540,38 +559,79 @@ proptest! {
 
         for action in actions {
             match action {
-                TabAction::OpenNew => {
+                TabAction::OpenNew(slot, is_remote) => {
                     let id = TabId(next_tab_id);
                     next_tab_id += 1;
-                    app.tabs.open_tab(TabState::new(id, format!("Tab {}", id.0)));
+                    let tab = if is_remote {
+                        PaneTabState::new_remote(id, format!("Tab {}", id.0), false)
+                    } else {
+                        PaneTabState::new_empty(id)
+                    };
+                    app.pane_mut(slot).open_tab(tab);
                 }
                 TabAction::Activate(raw) => {
                     let id = TabId(raw);
-                    let existed = app.tabs.find_tab(id).is_some();
-                    let ok = app.tabs.activate_tab(id);
-                    prop_assert_eq!(ok, existed);
-                    if ok {
-                        prop_assert_eq!(app.tabs.active_tab_id(), Some(id));
-                        prop_assert_eq!(app.tabs.recent_tabs().first().copied(), Some(id));
+                    if let Some(slot) = app.locate_tab_slot(id) {
+                        let ok = app.pane_mut(slot).activate_tab(id);
+                        prop_assert!(ok);
+                        prop_assert_eq!(app.pane(slot).active_tab_id(), Some(id));
+                        prop_assert_eq!(app.pane(slot).recent_tabs().first().copied(), Some(id));
                     }
                 }
                 TabAction::Close(raw) => {
                     let id = TabId(raw);
-                    if let Some((sid, epoch)) = active_sessions.remove(&id) {
-                        retired_scopes.push(RemoteEventScope::new(id, sid, epoch));
-                    }
-                    let removed = app.tabs.close_tab(id);
+                    let fallback = TabId(next_tab_id);
+                    next_tab_id += 1;
+                    let removed = app.close_tab(id, fallback);
                     if removed.is_some() {
-                        prop_assert!(app.tabs.find_tab(id).is_none());
-                        // Regression for f145cc6: closing the active tab keeps MRU head aligned
-                        if let Some(active) = app.tabs.active_tab_id() {
-                            prop_assert_eq!(app.tabs.recent_tabs().first().copied(), Some(active));
+                        if let Some((sid, epoch)) = active_sessions.remove(&id) {
+                            retired_scopes.push(RemoteEventScope::new(id, sid, epoch));
                         }
+                        prop_assert!(app.find_tab(id).is_none());
+                    }
+                }
+                TabAction::MoveToOpposite(raw) => {
+                    let id = TabId(raw);
+                    if let Some(source_slot) = app.locate_tab_slot(id) {
+                        let target_slot = source_slot.opposite();
+                        let fallback = TabId(next_tab_id);
+                        next_tab_id += 1;
+                        let moved = app.move_tab_to_slot(id, target_slot, fallback);
+                        if moved {
+                            prop_assert_eq!(app.locate_tab_slot(id), Some(target_slot));
+                            prop_assert_eq!(app.pane(target_slot).active_tab_id(), Some(id));
+                        }
+                    }
+                }
+                TabAction::SwapActive => {
+                    let prev_left = app.left.active_tab_id();
+                    let prev_right = app.right.active_tab_id();
+                    if app.swap_active_tabs() {
+                        prop_assert_eq!(app.left.active_tab_id(), prev_right);
+                        prop_assert_eq!(app.right.active_tab_id(), prev_left);
+                    }
+                }
+                TabAction::SwitchToLocal(raw) => {
+                    let id = TabId(raw);
+                    if let Some(tab) = app.find_tab_mut(id) {
+                        if let Some((old_sid, old_epoch)) = active_sessions.remove(&id) {
+                            retired_scopes.push(RemoteEventScope::new(id, old_sid, old_epoch));
+                        }
+                        tab.switch_to_local("Local", Some(LocalPath::new("/tmp")), false);
+                    }
+                }
+                TabAction::SwitchToEmpty(raw) => {
+                    let id = TabId(raw);
+                    if let Some(tab) = app.find_tab_mut(id) {
+                        if let Some((old_sid, old_epoch)) = active_sessions.remove(&id) {
+                            retired_scopes.push(RemoteEventScope::new(id, old_sid, old_epoch));
+                        }
+                        tab.switch_to_empty();
                     }
                 }
                 TabAction::BeginConnect(raw) => {
                     let id = TabId(raw);
-                    if let Some(tab) = app.tabs.find_tab_mut(id) {
+                    if let Some(tab) = app.find_tab_mut(id) {
                         if let Some((old_sid, old_epoch)) = active_sessions.remove(&id) {
                             retired_scopes.push(RemoteEventScope::new(id, old_sid, old_epoch));
                         }
@@ -584,7 +644,7 @@ proptest! {
                 TabAction::AwaitHostKey(raw) => {
                     let id = TabId(raw);
                     if let Some(&(sid, _)) = active_sessions.get(&id)
-                        && let Some(tab) = app.tabs.find_tab_mut(id)
+                        && let Some(tab) = app.find_tab_mut(id)
                     {
                         let req = TrustRequestId(next_req_id);
                         next_req_id += 1;
@@ -594,14 +654,16 @@ proptest! {
                 TabAction::CompleteConnect(raw) => {
                     let id = TabId(raw);
                     if let Some(&(sid, _)) = active_sessions.get(&id)
-                        && let Some(tab) = app.tabs.find_tab_mut(id)
+                        && let Some(tab) = app.find_tab_mut(id)
                     {
                         tab.complete_connect(sid, Timestamp::from_secs_since_epoch(100));
                     }
                 }
                 TabAction::BeginReconnect(raw) => {
                     let id = TabId(raw);
-                    if let Some(tab) = app.tabs.find_tab_mut(id) {
+                    if let Some(tab) = app.find_tab_mut(id)
+                        && tab.remote().is_some()
+                    {
                         if let Some((old_sid, old_epoch)) = active_sessions.remove(&id) {
                             retired_scopes.push(RemoteEventScope::new(id, old_sid, old_epoch));
                         }
@@ -613,7 +675,9 @@ proptest! {
                 }
                 TabAction::Disconnect(raw) => {
                     let id = TabId(raw);
-                    if let Some(tab) = app.tabs.find_tab_mut(id) {
+                    if let Some(tab) = app.find_tab_mut(id)
+                        && tab.remote().is_some()
+                    {
                         if let Some((old_sid, old_epoch)) = active_sessions.remove(&id) {
                             retired_scopes.push(RemoteEventScope::new(id, old_sid, old_epoch));
                         }
@@ -622,7 +686,9 @@ proptest! {
                 }
                 TabAction::Fail(raw) => {
                     let id = TabId(raw);
-                    if let Some(tab) = app.tabs.find_tab_mut(id) {
+                    if let Some(tab) = app.find_tab_mut(id)
+                        && tab.remote().is_some()
+                    {
                         if let Some((old_sid, old_epoch)) = active_sessions.remove(&id) {
                             retired_scopes.push(RemoteEventScope::new(id, old_sid, old_epoch));
                         }
@@ -709,10 +775,10 @@ proptest! {
                                     prompt.session_id,
                                     prompt.session_epoch,
                                 );
-                                prop_assert!(app.tabs.accepts_remote_event(&scope));
+                                prop_assert!(app.accepts_remote_event(&scope));
                             }
                             ModalRequest::KeyboardInteractive(prompt) => {
-                                prop_assert!(app.tabs.accepts_remote_event(&prompt.scope));
+                                prop_assert!(app.accepts_remote_event(&prompt.scope));
                             }
                             ModalRequest::TransferConflict(_) => {}
                         }
@@ -720,15 +786,22 @@ proptest! {
                 }
             }
 
-            // TabStore structural invariants
-            let tab_ids: HashSet<TabId> = app.tabs.tabs().iter().map(|t| t.id).collect();
-            let recent_ids: HashSet<TabId> = app.tabs.recent_tabs().iter().copied().collect();
-            prop_assert_eq!(tab_ids.len(), app.tabs.tabs().len());
-            prop_assert_eq!(recent_ids.len(), app.tabs.recent_tabs().len());
-            prop_assert_eq!(tab_ids, recent_ids);
-            match app.tabs.active_tab_id() {
-                None => prop_assert!(app.tabs.tabs().is_empty()),
-                Some(active) => prop_assert!(app.tabs.find_tab(active).is_some()),
+            // Dual-pane structural invariants: neither pane ever becomes empty,
+            // TabIds are globally unique across left + right, and MRU matches tabs.
+            let left_ids: HashSet<TabId> = app.left.tabs().iter().map(|t| t.id).collect();
+            let right_ids: HashSet<TabId> = app.right.tabs().iter().map(|t| t.id).collect();
+            prop_assert!(!app.left.is_empty(), "left pane must never be empty");
+            prop_assert!(!app.right.is_empty(), "right pane must never be empty");
+            prop_assert!(left_ids.is_disjoint(&right_ids), "left/right TabIds must be disjoint");
+            for slot in [PaneSlot::Left, PaneSlot::Right] {
+                let pane = app.pane(slot);
+                let tab_ids: HashSet<TabId> = pane.tabs().iter().map(|t| t.id).collect();
+                let recent_ids: HashSet<TabId> = pane.recent_tabs().iter().copied().collect();
+                prop_assert_eq!(tab_ids.len(), pane.tabs().len());
+                prop_assert_eq!(recent_ids.len(), pane.recent_tabs().len());
+                prop_assert_eq!(tab_ids, recent_ids);
+                let active = pane.active_tab_id().expect("non-empty pane must have active tab");
+                prop_assert!(pane.find_tab(active).is_some());
             }
 
             // Stale-event guard: EVERY retired scope MUST be rejected

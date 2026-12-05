@@ -965,14 +965,16 @@ impl crate::workspace::Workspace {
                             "could not decouple recents from deleted profile"
                         );
                     }
-                    for tab in self.state.tabs.tabs_mut() {
-                        if tab.profile_id == Some(profile_id) {
-                            tab.profile_id = None;
-                        }
-                        if let Some(target) = tab.restored_target.as_mut()
-                            && target.profile_id == Some(profile_id)
-                        {
-                            target.profile_id = None;
+                    for tab in self.state.all_tabs_mut() {
+                        if let Some(remote) = tab.remote_mut() {
+                            if remote.profile_id == Some(profile_id) {
+                                remote.profile_id = None;
+                            }
+                            if let Some(target) = remote.restored_target.as_mut()
+                                && target.profile_id == Some(profile_id)
+                            {
+                                target.profile_id = None;
+                            }
                         }
                     }
                     self.show_status("Saved connection deleted.".into(), cx);

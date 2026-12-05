@@ -260,7 +260,7 @@ impl RemoteEditLifecycle {
                 let notice = match existing_phase {
                     EditPhase::Editing | EditPhase::UploadingBack => {
                         return BeginEdit::Handled(vec![EditEffect::OpenEditor {
-                            tab_id: existing_tab_id,
+                            tab_id: pending.tab_id,
                             temp_path: existing_temp_path,
                         }]);
                     }
@@ -802,6 +802,17 @@ impl RemoteEditLifecycle {
         io_path: &RemotePath,
     ) -> Option<&EditSession> {
         self.store.find_active(connection_key, io_path)
+    }
+
+    /// Find any live edit session on `connection_key` covering `remote_path`
+    /// (matching `io_path` or `remote_path`), regardless of which tab owns it.
+    pub fn find_active_for_connection_remote_path(
+        &self,
+        connection_key: &ConnectionKey,
+        remote_path: &RemotePath,
+    ) -> Option<&EditSession> {
+        self.store
+            .find_active_for_connection_remote_path(connection_key, remote_path)
     }
 
     /// Every `Editing` session owned by `tab_id`.
@@ -2168,5 +2179,38 @@ mod tests {
             }
             other => panic!("expected StartTransfer for conflict overwrite, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sibling_tab_reopen_routes_open_editor_to_acting_tab_and_lookup_sees_owner() {
+        let mut edits = lifecycle();
+        let session_id = seed_session(&mut edits, EditPhase::Editing, 1);
+        let temp_path = edits
+            .session(session_id)
+            .expect("session registered")
+            .local_temp_path
+            .clone();
+
+        let key = connection_key();
+        let active = edits
+            .find_active_for_connection_remote_path(&key, &RemotePath::new("/srv/a.txt"))
+            .expect("sibling tab query must find active session");
+        assert_eq!(active.id, session_id);
+        assert_eq!(active.tab_id, TabId(1));
+
+        // Sibling TabId(2) on the same connection reopens the same remote file.
+        let mut sibling_pending = pending("/srv/a.txt");
+        sibling_pending.tab_id = TabId(2);
+        let BeginEdit::Handled(effects) = edits.begin(sibling_pending, |_| true) else {
+            panic!("expected existing edit session to be reused");
+        };
+        assert_eq!(
+            effects,
+            vec![EditEffect::OpenEditor {
+                tab_id: TabId(2),
+                temp_path,
+            }],
+            "OpenEditor effect must route to the acting sibling tab, not the original owner tab"
+        );
     }
 }

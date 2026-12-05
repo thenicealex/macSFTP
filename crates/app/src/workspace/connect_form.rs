@@ -419,15 +419,20 @@ impl crate::workspace::Workspace {
         }
     }
 
-    /// Open the connect form for the active tab, prefilling any cached
+    /// Open the connect form for `target_tab_id`, prefilling any cached
     /// session credentials or restored non-secret connection metadata.
-    pub(crate) fn open_connect_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target_tab_id) = self.state.tabs.active_tab_id() else {
+    pub(crate) fn open_connect_form_for_tab(
+        &mut self,
+        target_tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.state.find_tab(target_tab_id) else {
             return;
         };
-        let tab = self.state.tabs.find_tab(target_tab_id);
-        let cached_settings = tab.and_then(|tab| tab.connection_settings.clone());
-        let restored_target = tab.and_then(|tab| tab.restored_target.clone());
+        let remote = tab.remote();
+        let cached_settings = remote.and_then(|remote| remote.connection_settings.clone());
+        let restored_target = remote.and_then(|remote| remote.restored_target.clone());
         let mut form = if let Some(settings) = cached_settings {
             Some(ConnectForm::prefilled(&settings))
         } else if let Some(restored) = restored_target {
@@ -454,6 +459,14 @@ impl crate::workspace::Workspace {
         cx.notify();
     }
 
+    /// Open the connect form for the focused pane's active tab.
+    pub(crate) fn open_connect_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target_tab_id) = self.state.pane(self.state.focused_slot).active_tab_id() else {
+            return;
+        };
+        self.open_connect_form_for_tab(target_tab_id, window, cx);
+    }
+
     pub(crate) fn close_connect_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.connect_form_ui.form = None;
         self.restore_focus_after_modal(window, cx);
@@ -470,7 +483,7 @@ impl crate::workspace::Workspace {
             cx.notify();
             return;
         };
-        if self.state.tabs.find_tab(target_tab_id).is_none() {
+        if self.state.find_tab(target_tab_id).is_none() {
             self.connect_form_ui.form = None;
             self.show_status("The target tab was closed.".into(), cx);
             self.restore_focus_after_modal(window, cx);
@@ -512,7 +525,7 @@ impl crate::workspace::Workspace {
             .form
             .as_ref()
             .and_then(|existing| existing.target_tab_id)
-            .or_else(|| self.state.tabs.active_tab_id());
+            .or_else(|| self.state.pane(self.state.focused_slot).active_tab_id());
         let mut form = ConnectForm::from_profile(&profile);
         form.target_tab_id = target_tab_id;
         match cx.resources().profiles.load_connection_settings(profile_id) {

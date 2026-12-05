@@ -2887,4 +2887,27 @@ mod tests {
         assert_eq!(controller.keyboard_interactive_registry.pending_count(), 0);
         controller.shutdown();
     }
+
+    #[tokio::test]
+    async fn dispatch_fs_command_ignores_local_scope_with_read_epoch() {
+        let (event_tx, event_rx) = flume::bounded(8);
+        let sessions: HashMap<TabId, RemoteSessionHandle> = HashMap::new();
+        let command = FsCommand {
+            scope: FsScope::Local {
+                tab_id: TabId(1),
+                read_epoch: 3,
+            },
+            op: macsftp_core::FsOp::CreateDirectory {
+                parent: macsftp_core::FsPath::Local(LocalPath::new("/tmp")),
+                name: "ignored".into(),
+            },
+        };
+
+        dispatch_fs_command(command, &sessions, &event_tx).await;
+
+        assert!(
+            event_rx.try_recv().is_err(),
+            "local FsCommand must be ignored by the SFTP runtime without emitting events"
+        );
+    }
 }

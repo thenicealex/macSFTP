@@ -115,7 +115,8 @@ impl Workspace {
         &self,
         cx: &gpui_kit::App,
     ) -> Option<(EditSessionId, EditPhase)> {
-        let tab = self.active_tab()?;
+        let tab = self.focused_tab()?;
+        tab.remote()?;
         let remote_path = tab
             .selection
             .selected_paths
@@ -146,7 +147,7 @@ impl Workspace {
         let Some(session) = cx.resources().edit_sessions.session(session_id) else {
             return;
         };
-        let Some(tab) = self.state.tabs.find_tab(session.tab_id) else {
+        let Some(tab) = self.state.find_tab(session.tab_id) else {
             return;
         };
         let Some((session_epoch, connection_key)) = connected_edit_session(tab) else {
@@ -187,30 +188,36 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn begin_edit(
+    pub(crate) fn begin_edit_for_tab(
         &mut self,
+        tab_id: TabId,
         remote_path: RemotePath,
         size: Option<u64>,
         modified_at: Option<Timestamp>,
         cx: &mut Context<Self>,
     ) {
-        // Plain entries (and local files) write straight to the listed path;
-        // a remote symlink overrides this with its resolved target.
-        self.begin_edit_resolved(remote_path.clone(), remote_path, size, modified_at, cx);
+        self.begin_edit_resolved_for_tab(
+            tab_id,
+            remote_path.clone(),
+            remote_path,
+            size,
+            modified_at,
+            cx,
+        );
     }
 
-    /// Start (or reopen) an edit session for `remote_path`, writing through to
-    /// `io_path`. `io_path` differs from `remote_path` only for a file symlink:
-    /// keeping the link intact while editing the file it points at.
-    pub(crate) fn begin_edit_resolved(
+    /// Start (or reopen) an edit session for `remote_path` in `tab_id`, writing
+    /// through to `io_path`.
+    pub(crate) fn begin_edit_resolved_for_tab(
         &mut self,
+        tab_id: TabId,
         remote_path: RemotePath,
         io_path: RemotePath,
         size: Option<u64>,
         modified_at: Option<Timestamp>,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
         let Some((session_epoch, connection_key)) = connected_edit_session(tab) else {
@@ -218,7 +225,10 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let tab_id = tab.id;
+        let profile_id = tab
+            .remote()
+            .and_then(|remote| remote.profile_id)
+            .unwrap_or_default();
         let Some(file_name) = std::path::Path::new(remote_path.as_str())
             .file_name()
             .and_then(|name| name.to_str())
@@ -253,7 +263,6 @@ impl Workspace {
                 return;
             }
         }
-        let profile_id = tab.profile_id.unwrap_or_default();
         let mut live_tabs: HashSet<TabId> = self.tab_ids().into_iter().collect();
         for window in workspace_windows(cx) {
             if let Ok(workspace) = window.read(cx) {
@@ -292,13 +301,12 @@ impl Workspace {
     }
 
     pub(crate) fn start_edit_download(&mut self, mut pending: PendingEdit, cx: &mut Context<Self>) {
-        // StartTransferCommand carries the profile id as metadata only —
-        // runtime routing keys transfers by (tab_id, session_epoch); only
-        // edit dedup uses `connection_key`. Read it from the live tab so a
-        // reconnect between arming and confirming the large-file modal
-        // refreshes both values.
-        if let Some(tab) = self.state.tabs.find_tab(pending.tab_id) {
-            pending.profile_id = tab.profile_id.unwrap_or_default();
+        if let Some(remote) = self
+            .state
+            .find_tab(pending.tab_id)
+            .and_then(|tab| tab.remote())
+        {
+            pending.profile_id = remote.profile_id.unwrap_or_default();
         }
         let started = match cx.resources_mut().edit_sessions.start_download(pending) {
             Ok(started) => started,
@@ -333,7 +341,7 @@ impl Workspace {
         let Some(mut pending) = self.modal_inputs.large_edit_confirm.take() else {
             return;
         };
-        let Some(tab) = self.state.tabs.find_tab(pending.tab_id) else {
+        let Some(tab) = self.state.find_tab(pending.tab_id) else {
             // The tab closed while the modal was open; nothing to edit into.
             self.show_status("Connect to the server before editing.".into(), cx);
             cx.notify();
@@ -344,11 +352,12 @@ impl Workspace {
             cx.notify();
             return;
         };
-        // Adopt the live epoch/connection identity; the captured ones may
-        // predate a reconnect.
         pending.session_epoch = session_epoch;
         pending.connection_key = connection_key;
-        pending.profile_id = tab.profile_id.unwrap_or_default();
+        pending.profile_id = tab
+            .remote()
+            .and_then(|remote| remote.profile_id)
+            .unwrap_or_default();
         self.start_edit_download(pending, cx);
     }
 
@@ -418,9 +427,9 @@ impl Workspace {
 
         let live_profile_id = self
             .state
-            .tabs
             .find_tab(tab_id)
-            .map(|tab| tab.profile_id.unwrap_or_default())
+            .and_then(|tab| tab.remote())
+            .and_then(|remote| remote.profile_id)
             .unwrap_or(profile_id);
 
         let Some(command) = cx
@@ -456,16 +465,22 @@ impl Workspace {
         execute_edit_effects(&mut host, effects);
     }
 
-    /// Active edit-conflict session owned by the active tab, if any.
-    /// Single source of truth shared by `OverlayKind::EditConflict`,
-    /// `CancelActiveModal`, and `render_edit_conflict_modal`.
+    /// Active edit-conflict session owned by the focused pane's active tab, or
+    /// falling back to the opposite pane's active tab. Single source of truth
+    /// shared by `OverlayKind::EditConflict`, `CancelActiveModal`, and
+    /// `render_edit_conflict_modal`.
     pub(crate) fn active_edit_conflict_session(&self, cx: &gpui_kit::App) -> Option<EditSessionId> {
-        let tab = self.active_tab()?;
-        cx.resources()
-            .edit_sessions
-            .conflict_sessions()
-            .find(|session| session.tab_id == tab.id)
-            .map(|session| session.id)
+        for tab_id in self.visible_tab_ids_by_priority().into_iter().flatten() {
+            if let Some(session) = cx
+                .resources()
+                .edit_sessions
+                .conflict_sessions()
+                .find(|session| session.tab_id == tab_id)
+            {
+                return Some(session.id);
+            }
+        }
+        None
     }
 
     pub(crate) fn render_large_edit_modal(
@@ -577,6 +592,11 @@ impl Workspace {
             .conflict_compare_for(id)
             .unwrap_or((false, None));
 
+        let target_label = cx
+            .resources()
+            .edit_sessions
+            .session(id)
+            .and_then(|session| self.modal_target_context(session.tab_id));
         let card = div()
             .key_context("EditConflictModal")
             .track_focus(&self.modal_focus)
@@ -596,6 +616,14 @@ impl Workspace {
                     .text_color(theme.colors.text)
                     .child("Server File Changed"),
             )
+            .when_some(target_label, |card, context| {
+                card.child(
+                    div()
+                        .text_role(&theme, theme.typography.label)
+                        .text_color(theme.colors.text_muted)
+                        .child(context),
+                )
+            })
             .child(
                 div()
                     .text_role(&theme, theme.typography.secondary)

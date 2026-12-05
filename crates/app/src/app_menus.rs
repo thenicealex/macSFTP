@@ -19,12 +19,13 @@ use gpui_kit::{Menu, MenuItem, OsAction, SystemMenuType};
 use crate::APP_NAME;
 use crate::app_actions::{
     BringAllToFront, CancelAllTransfers, CloseTab, CloseWindow, CopyVersionInfo, DeleteSelection,
-    DownloadSelection, FilterPane, FocusLocalPane, FocusRemotePane, GoToPath, HideApplication,
-    HideOtherApplications, MinimizeWindow, NewFolder, NewTab, NewWindow, OpenLogFolder,
-    OpenSettings, Quit, ReconnectTab, RefreshPane, RenameEntry, ShowAbout, ShowAllApplications,
-    ShowTransferDrawer, SortByDateModifiedAscending, SortByDateModifiedDescending,
-    SortByNameAscending, SortByNameDescending, SortBySizeAscending, SortBySizeDescending,
-    ToggleHiddenFiles, UploadEditedFile, UploadSelection, ZoomWindow,
+    DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, GoToPath, HideApplication,
+    HideOtherApplications, MinimizeWindow, MoveTabToOppositePane, NewFolder, NewTab, NewWindow,
+    OpenLogFolder, OpenSettings, Quit, ReconnectTab, RefreshPane, RenameEntry, ShowAbout,
+    ShowAllApplications, ShowTransferDrawer, SortByDateModifiedAscending,
+    SortByDateModifiedDescending, SortByNameAscending, SortByNameDescending, SortBySizeAscending,
+    SortBySizeDescending, SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile,
+    UploadSelection, ZoomWindow,
 };
 
 pub(crate) fn menu_bar() -> Vec<Menu> {
@@ -66,12 +67,13 @@ fn file_menu() -> Menu {
         // (workspace::context_menu).
         items: vec![
             MenuItem::action("New Window", NewWindow),
-            MenuItem::action("New Connection", NewTab),
+            MenuItem::action("New Tab", NewTab),
             MenuItem::separator(),
             MenuItem::action("New Folder…", NewFolder),
             MenuItem::action("Rename…", RenameEntry),
             MenuItem::action("Delete…", DeleteSelection),
             MenuItem::separator(),
+            MenuItem::action("Transfer to Opposite Pane", TransferSelection),
             MenuItem::action("Upload", UploadSelection),
             MenuItem::action("Upload Edited File", UploadEditedFile),
             MenuItem::action("Download", DownloadSelection),
@@ -119,8 +121,11 @@ fn view_menu() -> Menu {
         disabled: false,
         name: "View".into(),
         items: vec![
-            MenuItem::action("Select Local Files", FocusLocalPane),
-            MenuItem::action("Select Server Files", FocusRemotePane),
+            MenuItem::action("Focus Left Pane", FocusLeftPane),
+            MenuItem::action("Focus Right Pane", FocusRightPane),
+            MenuItem::separator(),
+            MenuItem::action("Swap Active Tabs", SwapActiveTabs),
+            MenuItem::action("Move Tab to Opposite Pane", MoveTabToOppositePane),
             MenuItem::separator(),
             MenuItem::action("Show Hidden Files", ToggleHiddenFiles),
             MenuItem::submenu(sort_by_submenu()),
@@ -224,7 +229,7 @@ mod tests {
                 None,
             ),
             (
-                "File ▸ New Connection".to_string(),
+                "File ▸ New Tab".to_string(),
                 Box::new(NewTab),
                 Some("cmd-t"),
                 Some("NewTab"),
@@ -246,6 +251,12 @@ mod tests {
                 Box::new(DeleteSelection),
                 Some("cmd-backspace"),
                 Some("DeleteSelection"),
+            ),
+            (
+                "File ▸ Transfer to Opposite Pane".to_string(),
+                Box::new(TransferSelection),
+                None,
+                Some("TransferSelection"),
             ),
             (
                 "File ▸ Upload".to_string(),
@@ -284,16 +295,28 @@ mod tests {
                 None,
             ),
             (
-                "View ▸ Select Local Files".to_string(),
-                Box::new(FocusLocalPane),
+                "View ▸ Focus Left Pane".to_string(),
+                Box::new(FocusLeftPane),
                 Some("cmd-1"),
-                Some("FocusLocalPane"),
+                Some("FocusLeftPane"),
             ),
             (
-                "View ▸ Select Server Files".to_string(),
-                Box::new(FocusRemotePane),
+                "View ▸ Focus Right Pane".to_string(),
+                Box::new(FocusRightPane),
                 Some("cmd-2"),
-                Some("FocusRemotePane"),
+                Some("FocusRightPane"),
+            ),
+            (
+                "View ▸ Swap Active Tabs".to_string(),
+                Box::new(SwapActiveTabs),
+                None,
+                Some("SwapActiveTabs"),
+            ),
+            (
+                "View ▸ Move Tab to Opposite Pane".to_string(),
+                Box::new(MoveTabToOppositePane),
+                None,
+                Some("MoveTabToOppositePane"),
             ),
             (
                 "View ▸ Show Hidden Files".to_string(),

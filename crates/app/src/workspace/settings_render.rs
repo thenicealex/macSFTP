@@ -384,7 +384,7 @@ impl crate::workspace::Workspace {
                             settings_switch_row(
                                 "settings-show-local-hidden-files",
                                 "Show hidden local files",
-                                Some("Dotfiles and macOS hidden items."),
+                                Some("Default for new local tabs. Dotfiles and macOS hidden items."),
                                 show_local_hidden_files,
                                 on_show_local_hidden,
                                 &theme,
@@ -393,7 +393,7 @@ impl crate::workspace::Workspace {
                             settings_switch_row(
                                 "settings-show-remote-hidden-files",
                                 "Show hidden server files",
-                                None,
+                                Some("Default for new server tabs."),
                                 show_remote_hidden_files,
                                 on_show_remote_hidden,
                                 &theme,

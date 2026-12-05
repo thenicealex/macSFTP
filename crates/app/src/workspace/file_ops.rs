@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use macsftp_core::{
     AppCommand, ConnectionState, EntryPath, FileKind, FsCommand, FsEntryRef, FsOp, FsPath, FsScope,
-    TabId, UserFacingError, is_bidi_or_control,
+    PaneSlot, PaneTarget, TabId, UserFacingError, is_bidi_or_control,
 };
 use macsftp_platform::{create_directory, delete_entry, local_fs_error, rename_entry};
 use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, icon, text_button};
@@ -90,21 +90,21 @@ pub(crate) enum InlineEditKind {
 #[derive(Debug, Clone)]
 pub(crate) struct InlineEditState {
     pub target_tab_id: TabId,
-    pub side: PaneSide,
+    pub slot: PaneSlot,
     pub kind: InlineEditKind,
     pub input: InputState,
     pub error: Option<SharedString>,
 }
 
 impl crate::workspace::Workspace {
-    pub(crate) fn selected_fs_entries(&self, side: PaneSide) -> Vec<FsEntryRef> {
-        let Some(tab) = self.active_tab() else {
+    pub(crate) fn selected_fs_entries(&self, slot: PaneSlot) -> Vec<FsEntryRef> {
+        let Some(tab) = self.active_tab(slot) else {
             return Vec::new();
         };
         let selected = &tab.selection.selected_paths;
-        match side {
-            PaneSide::Local => tab
-                .local
+        match &tab.target {
+            PaneTarget::Empty => Vec::new(),
+            PaneTarget::Local(local) => local
                 .entries
                 .iter()
                 .filter(|entry| selected.contains(&EntryPath::Local(entry.path.clone())))
@@ -113,8 +113,8 @@ impl crate::workspace::Workspace {
                     is_dir: entry.kind == FileKind::Directory,
                 })
                 .collect(),
-            PaneSide::Remote => tab
-                .remote
+            PaneTarget::Remote(remote) => remote
+                .pane
                 .entries
                 .iter()
                 .filter(|entry| selected.contains(&EntryPath::Remote(entry.path.clone())))
@@ -126,11 +126,15 @@ impl crate::workspace::Workspace {
         }
     }
 
-    pub(crate) fn fs_scope_for_tab_side(&self, tab_id: TabId, side: PaneSide) -> Option<FsScope> {
-        let tab = self.state.tabs.find_tab(tab_id)?;
-        match side {
-            PaneSide::Local => Some(FsScope::Local { tab_id: tab.id }),
-            PaneSide::Remote => match tab.connection {
+    pub(crate) fn fs_scope_for_tab(&self, tab_id: TabId) -> Option<FsScope> {
+        let tab = self.state.find_tab(tab_id)?;
+        match &tab.target {
+            PaneTarget::Empty => None,
+            PaneTarget::Local(_) => Some(FsScope::Local {
+                tab_id: tab.id,
+                read_epoch: tab.local_read_epoch,
+            }),
+            PaneTarget::Remote(remote) => match remote.connection {
                 ConnectionState::Connected { session_epoch, .. } => Some(FsScope::Remote {
                     tab_id: tab.id,
                     session_epoch,
@@ -140,20 +144,20 @@ impl crate::workspace::Workspace {
         }
     }
 
-    pub(crate) fn fs_scope_for_side(&self, side: PaneSide) -> Option<FsScope> {
-        let tab_id = self.state.tabs.active_tab_id()?;
-        self.fs_scope_for_tab_side(tab_id, side)
+    pub(crate) fn fs_scope_for_slot(&self, slot: PaneSlot) -> Option<FsScope> {
+        let tab_id = self.state.pane(slot).active_tab_id()?;
+        self.fs_scope_for_tab(tab_id)
     }
 
     pub(crate) fn request_delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let side = self.focused_side;
-        let entries = self.selected_fs_entries(side);
+        let slot = self.state.focused_slot;
+        let entries = self.selected_fs_entries(slot);
         if entries.is_empty() {
             self.show_status("Select files or folders to delete.".into(), cx);
             cx.notify();
             return;
         }
-        let Some(scope) = self.fs_scope_for_side(side) else {
+        let Some(scope) = self.fs_scope_for_slot(slot) else {
             self.show_status("Connect to the server before deleting files.".into(), cx);
             cx.notify();
             return;
@@ -207,17 +211,19 @@ impl crate::workspace::Workspace {
     }
 
     pub(crate) fn begin_rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target_tab_id) = self.state.tabs.active_tab_id() else {
+        let slot = self.state.focused_slot;
+        let Some(tab) = self.active_tab(slot) else {
             return;
         };
-        let side = self.focused_side;
-        let mut entries = self.selected_fs_entries(side);
+        let target_tab_id = tab.id;
+        let is_remote = tab.remote().is_some();
+        let mut entries = self.selected_fs_entries(slot);
         if entries.len() != 1 {
             self.show_status("Select one file or folder to rename.".into(), cx);
             cx.notify();
             return;
         }
-        if side == PaneSide::Remote && self.fs_scope_for_tab_side(target_tab_id, side).is_none() {
+        if is_remote && self.fs_scope_for_tab(target_tab_id).is_none() {
             self.show_status("Connect to the server before renaming files.".into(), cx);
             cx.notify();
             return;
@@ -230,31 +236,32 @@ impl crate::workspace::Workspace {
         self.text_inputs.remove(&TextInputTarget::InlineEdit);
         self.modal_inputs.inline_edit = Some(InlineEditState {
             target_tab_id,
-            side,
+            slot,
             kind: InlineEditKind::Rename { entry },
             input: InputState::with_value(name),
             error: None,
         });
-        window.focus(self.pane_focus(side), cx);
+        window.focus(self.pane_focus(slot), cx);
         cx.notify();
     }
 
     pub(crate) fn begin_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let side = self.focused_side;
-        let Some(tab) = self.active_tab() else {
+        let slot = self.state.focused_slot;
+        let Some(tab) = self.active_tab(slot) else {
             return;
         };
         let target_tab_id = tab.id;
-        let parent = match side {
-            PaneSide::Local => tab.local.path.clone().map(FsPath::Local),
-            PaneSide::Remote => {
-                if self.fs_scope_for_tab_side(target_tab_id, side).is_none() {
+        let parent = match &tab.target {
+            PaneTarget::Empty => None,
+            PaneTarget::Local(local) => local.path.clone().map(FsPath::Local),
+            PaneTarget::Remote(remote) => {
+                if self.fs_scope_for_tab(target_tab_id).is_none() {
                     self.status_message =
                         Some("Connect to the server before creating a folder.".into());
                     cx.notify();
                     return;
                 }
-                tab.remote.path.clone().map(FsPath::Remote)
+                remote.pane.path.clone().map(FsPath::Remote)
             }
         };
         let Some(parent) = parent else {
@@ -265,12 +272,12 @@ impl crate::workspace::Workspace {
         self.text_inputs.remove(&TextInputTarget::InlineEdit);
         self.modal_inputs.inline_edit = Some(InlineEditState {
             target_tab_id,
-            side,
+            slot,
             kind: InlineEditKind::NewFolder { parent },
             input: InputState::with_value("Untitled Folder"),
             error: None,
         });
-        window.focus(self.pane_focus(side), cx);
+        window.focus(self.pane_focus(slot), cx);
         cx.notify();
     }
 
@@ -283,7 +290,7 @@ impl crate::workspace::Workspace {
         let Some(edit) = self.modal_inputs.inline_edit.clone() else {
             return;
         };
-        let Some(target_tab) = self.state.tabs.find_tab(edit.target_tab_id) else {
+        let Some(target_tab) = self.state.find_tab(edit.target_tab_id) else {
             self.modal_inputs.inline_edit = None;
             self.text_inputs.remove(&TextInputTarget::InlineEdit);
             self.show_status("The target tab was closed.".into(), cx);
@@ -311,10 +318,10 @@ impl crate::workspace::Workspace {
             cx.notify();
             return;
         }
-        // Sibling name collision check against the target tab's listing.
-        let collision = match edit.side {
-            PaneSide::Local => target_tab.local.entries.iter().any(|e| e.name == name),
-            PaneSide::Remote => target_tab.remote.entries.iter().any(|e| e.name == name),
+        let collision = match &target_tab.target {
+            PaneTarget::Empty => false,
+            PaneTarget::Local(local) => local.entries.iter().any(|e| e.name == name),
+            PaneTarget::Remote(remote) => remote.pane.entries.iter().any(|e| e.name == name),
         };
         if collision {
             if let Some(edit) = &mut self.modal_inputs.inline_edit {
@@ -323,7 +330,7 @@ impl crate::workspace::Workspace {
             cx.notify();
             return;
         }
-        let Some(scope) = self.fs_scope_for_tab_side(edit.target_tab_id, edit.side) else {
+        let Some(scope) = self.fs_scope_for_tab(edit.target_tab_id) else {
             self.show_status("Not Connected".into(), cx);
             cx.notify();
             return;
@@ -383,7 +390,9 @@ impl crate::workspace::Workspace {
         cx: &mut Context<Self>,
     ) {
         match command.scope {
-            FsScope::Local { tab_id } => self.execute_local_fs(tab_id, command.op, window, cx),
+            FsScope::Local { tab_id, read_epoch } => {
+                self.execute_local_fs(tab_id, read_epoch, command.op, window, cx)
+            }
             FsScope::Remote { .. } => {
                 if !self.send_command(AppCommand::Fs(command), cx) {
                     return;
@@ -397,6 +406,7 @@ impl crate::workspace::Workspace {
     fn execute_local_fs(
         &mut self,
         tab_id: TabId,
+        read_epoch: u64,
         op: FsOp,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -405,6 +415,7 @@ impl crate::workspace::Workspace {
             Some(FsPath::Local(path)) => Some(path),
             _ => None,
         };
+        let origin_window_id = self.window_session_id;
         self.show_status("Working…".into(), cx);
         cx.notify();
         let operation_task = cx
@@ -412,17 +423,67 @@ impl crate::workspace::Workspace {
             .spawn(async move { execute_local_fs_operation(&op) });
         cx.spawn(async move |workspace, cx| {
             let result = operation_task.await;
+            let mut sync_other_windows_path: Option<LocalPath> = None;
             let _ = workspace.update(cx, |workspace, cx| match result {
                 Ok(()) => {
                     if let Some(path) = refresh_path {
-                        workspace.request_local_directory(tab_id, path, cx);
+                        if workspace
+                            .state
+                            .find_tab(tab_id)
+                            .is_some_and(|tab| tab.accepts_local_epoch(read_epoch))
+                        {
+                            workspace.request_local_directory(tab_id, path.clone(), cx);
+                        }
+                        // Reload every sibling local tab in this window showing `path`
+                        // while preserving its selection and scroll position.
+                        let sibling_tabs: Vec<TabId> = workspace
+                            .state
+                            .all_tabs()
+                            .filter(|tab| {
+                                tab.id != tab_id
+                                    && tab
+                                        .local()
+                                        .is_some_and(|local| local.path.as_ref() == Some(&path))
+                            })
+                            .map(|tab| tab.id)
+                            .collect();
+                        for sibling_id in sibling_tabs {
+                            workspace.reload_local_directory(sibling_id, path.clone(), cx);
+                        }
+                        sync_other_windows_path = Some(path);
                     } else {
                         workspace.status_message = None;
                         cx.notify();
                     }
                 }
-                Err(failure) => workspace.report_local_fs_failure(tab_id, failure, cx),
+                Err(failure) => {
+                    if workspace
+                        .state
+                        .find_tab(tab_id)
+                        .is_some_and(|tab| tab.accepts_local_epoch(read_epoch))
+                    {
+                        workspace.report_local_fs_failure(tab_id, failure, cx);
+                    }
+                }
             });
+            // Sync matching local tabs in all other open windows without
+            // re-entering this window's entity borrow.
+            if let Some(path) = sync_other_windows_path {
+                cx.update(|cx| {
+                    for window in crate::event_coordinator::workspace_windows(cx) {
+                        let is_other_window = window
+                            .read(cx)
+                            .is_ok_and(|ws| ws.window_session_id != origin_window_id);
+                        if !is_other_window {
+                            continue;
+                        }
+                        let path = path.clone();
+                        let _closed = window.update(cx, |other_workspace, _window, cx| {
+                            other_workspace.reload_local_tabs_showing(&path, cx);
+                        });
+                    }
+                });
+            }
         })
         .detach();
     }
@@ -433,16 +494,22 @@ impl crate::workspace::Workspace {
         failure: UserFacingError,
         cx: &mut Context<Self>,
     ) {
-        // Keep the listing visible; phase 1 reports via status bar only.
+        // Keep the listing visible; reports via status bar only.
         self.show_status(format!("{}: {}", failure.title, failure.message).into(), cx);
         cx.notify();
     }
 
     pub(crate) fn reveal_local_selection(&mut self, cx: &mut Context<Self>) {
-        let entries = self.selected_fs_entries(PaneSide::Local);
+        let slot = self.state.focused_slot;
+        let is_local = self
+            .active_tab(slot)
+            .is_some_and(|tab| tab.local().is_some());
+        let entries = if is_local {
+            self.selected_fs_entries(slot)
+        } else {
+            Vec::new()
+        };
         let Some(entry) = entries.first() else {
-            // Reachable from the palette with the server pane focused, so say
-            // what the command needs instead of doing nothing (§8).
             self.show_status("Select one file or folder to show in Finder.".into(), cx);
             cx.notify();
             return;

@@ -32,4 +32,7 @@ pub use residual_temp::ResidualTempStore;
 
 /// Restorable workspace windows and tabs (current architecture §11): `session.json`.
 pub mod session;
-pub use session::{SessionFile, SessionStore, SessionTabSnapshot, SessionWindowSnapshot};
+pub use session::{
+    SessionFile, SessionPaneGroupSnapshot, SessionStore, SessionTabKind, SessionTabSnapshot,
+    SessionWindowSnapshot,
+};

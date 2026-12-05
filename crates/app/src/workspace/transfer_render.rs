@@ -5,7 +5,7 @@ use gpui_kit::{
     MouseButton, MouseDownEvent, ParentElement, Pixels, Role, SharedString, Styled, Window, div,
     prelude::*, px,
 };
-use macsftp_core::{EditPhase, EntryPath, TransferId, TransferJob, TransferState};
+use macsftp_core::{EditPhase, PaneTarget, TransferId, TransferJob, TransferState};
 use macsftp_ui::{
     ActiveTheme, IconName, TextRoleExt, connection_status, format_size, icon, icon_button,
     section_header_static, text_tooltip, transfer_row, transfer_title,
@@ -13,7 +13,6 @@ use macsftp_ui::{
 
 use crate::palette_commands::labeled_shortcut;
 use crate::resources::{ActiveResources, ActiveTransfers};
-use crate::workspace::PaneSide;
 
 /// How long the progress bar takes to ease toward a newly reported fraction.
 /// Chunk updates arrive far faster than the eye can resolve, so the bar chases
@@ -658,29 +657,22 @@ impl crate::workspace::Workspace {
             }
         }
     }
-    /// Count of selected paths on the focused pane (local or remote).
+    /// Count of selected paths on the focused pane's active tab.
     pub(crate) fn focused_selection_count(&self) -> usize {
-        let Some(tab) = self.active_tab() else {
-            return 0;
-        };
-        tab.selection
-            .selected_paths
-            .iter()
-            .filter(|path| {
-                matches!(
-                    (self.focused_side, path),
-                    (PaneSide::Local, EntryPath::Local(_))
-                        | (PaneSide::Remote, EntryPath::Remote(_))
-                )
-            })
-            .count()
+        self.focused_tab()
+            .map(|tab| tab.selection.selected_paths.len())
+            .unwrap_or(0)
     }
 
     pub(crate) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
 
-        let (status_color, status_text) = match self.active_tab() {
-            Some(tab) => connection_status(&tab.connection, &theme),
+        let (status_color, status_text) = match self.focused_tab() {
+            Some(tab) => match &tab.target {
+                PaneTarget::Empty => (theme.colors.text_disabled, SharedString::from("New Tab")),
+                PaneTarget::Local(_) => (theme.colors.text_muted, SharedString::from("Local")),
+                PaneTarget::Remote(remote) => connection_status(&remote.connection, &theme),
+            },
             None => (
                 theme.colors.text_disabled,
                 SharedString::from("Not Connected"),

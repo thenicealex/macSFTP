@@ -2,15 +2,14 @@ use std::path::Path;
 use std::time::Instant;
 
 use gpui_kit::{
-    App, ClickEvent, ClipboardItem, Context, KeyDownEvent, ScrollStrategy, UniformListScrollHandle,
+    ClickEvent, ClipboardItem, Context, KeyDownEvent, ScrollStrategy, UniformListScrollHandle,
     Window, div,
 };
 use macsftp_core::{
-    AppCommand, ConnectionState, DisconnectReason, EntryPath, FileKind, FileSortField, LocalPath,
-    RemotePath, SortDirection, TabId,
+    AppCommand, ConnectionState, DisconnectReason, EntryPath, FileKind, FileSortField, FsSide,
+    HistoryOp, LocalPath, PaneSlot, PaneTarget, RemotePath, SortDirection, TabId,
 };
 use macsftp_platform::read_local_directory;
-
 use tracing::warn;
 
 use crate::resources::ActiveResources;
@@ -21,7 +20,6 @@ use crate::workspace::visible_entries::{
     visible_remote_indices,
 };
 use crate::workspace::*;
-use macsftp_core::HistoryOp;
 
 /// Visible-list page step for PageUp / PageDown (design §3).
 pub const PAGE_SIZE: usize = 10;
@@ -31,26 +29,15 @@ pub const PAGE_SIZE: usize = 10;
 const LOCAL_LOADING_STATUS: &str = "Loading files on your Mac…";
 
 impl crate::workspace::Workspace {
-    /// Flex weight of a pane in the shared content area.
-    ///
-    /// The weights are the split ratio and its complement, so the divider's
-    /// position is the ratio of the total: dragging to 30% gives the local
-    /// pane 0.3 and the remote pane 0.7.
-    pub(crate) fn pane_split_weight(&self, side: PaneSide, content_width: gpui_kit::Pixels) -> f32 {
+    /// Flex weight of a pane slot in the shared content area.
+    pub(crate) fn pane_split_weight(&self, slot: PaneSlot, content_width: gpui_kit::Pixels) -> f32 {
         let ratio = pane_split::clamp_split_ratio_for_width(self.pane_split_ratio, content_width);
-        match side {
-            PaneSide::Local => ratio,
-            PaneSide::Remote => 1.0 - ratio,
+        match slot {
+            PaneSlot::Left => ratio,
+            PaneSlot::Right => 1.0 - ratio,
         }
     }
 
-    /// Where the divider sits in the window, in window coordinates.
-    ///
-    /// The drag anchors on the divider's own position rather than on the
-    /// pointer, so grabbing it off-centre does not make it jump sideways.
-    /// The panes fill the content area, which starts at the window's left
-    /// edge, so the local pane's width is the distance from there to the
-    /// divider.
     pub(crate) fn divider_position(
         &self,
         window: &mut Window,
@@ -67,183 +54,158 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn focus_pane(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focused_side = side;
-        window.focus(self.pane_focus(side), cx);
+        self.state.focused_slot = slot;
+        window.focus(self.pane_focus(slot), cx);
         cx.notify();
     }
 
-    pub(crate) fn pane_filter(&self, side: PaneSide) -> &PaneFilter {
-        match side {
-            PaneSide::Local => &self.local.filter,
-            PaneSide::Remote => &self.remote.filter,
-        }
+    pub(crate) fn pane_filter(&self, slot: PaneSlot) -> &PaneFilter {
+        &self.pane_ui(slot).filter
     }
 
-    pub(crate) fn pane_filter_mut(&mut self, side: PaneSide) -> &mut PaneFilter {
-        match side {
-            PaneSide::Local => &mut self.local.filter,
-            PaneSide::Remote => &mut self.remote.filter,
-        }
+    pub(crate) fn pane_filter_mut(&mut self, slot: PaneSlot) -> &mut PaneFilter {
+        &mut self.pane_ui_mut(slot).filter
     }
 
-    pub(crate) fn pane_type_select(&self, side: PaneSide) -> &TypeSelect {
-        match side {
-            PaneSide::Local => &self.local.type_select,
-            PaneSide::Remote => &self.remote.type_select,
-        }
+    pub(crate) fn pane_type_select(&self, slot: PaneSlot) -> &TypeSelect {
+        &self.pane_ui(slot).type_select
     }
 
-    pub(crate) fn pane_type_select_mut(&mut self, side: PaneSide) -> &mut TypeSelect {
-        match side {
-            PaneSide::Local => &mut self.local.type_select,
-            PaneSide::Remote => &mut self.remote.type_select,
-        }
+    pub(crate) fn pane_type_select_mut(&mut self, slot: PaneSlot) -> &mut TypeSelect {
+        &mut self.pane_ui_mut(slot).type_select
     }
 
-    pub(crate) fn filter_query(&self, side: PaneSide) -> &str {
-        self.pane_filter(side).query.as_str()
+    pub(crate) fn filter_query(&self, slot: PaneSlot) -> &str {
+        self.pane_filter(slot).query.as_str()
     }
 
-    /// Whether `side` currently shows hidden entries.
-    pub(crate) fn show_hidden_files(&self, side: PaneSide, cx: &App) -> bool {
-        let config = cx.resources().config.config();
-        match side {
-            PaneSide::Local => config.show_local_hidden_files,
-            PaneSide::Remote => config.show_remote_hidden_files,
-        }
+    /// Whether the active tab in `slot` currently shows hidden entries.
+    pub(crate) fn show_hidden_files(&self, slot: PaneSlot) -> bool {
+        self.active_tab(slot).is_some_and(|tab| tab.show_hidden)
     }
 
-    /// Indices of stored entries that currently appear in the file list.
-    /// Index space used by selection, keyboard nav, and `uniform_list`.
-    pub(crate) fn visible_indices(&self, side: PaneSide, cx: &App) -> Vec<usize> {
-        let show_hidden = self.show_hidden_files(side, cx);
-        let query = self.filter_query(side);
-        match (self.active_tab(), side) {
-            (Some(tab), PaneSide::Local) => {
-                visible_local_indices(&tab.local.entries, show_hidden, query)
+    /// Indices of stored entries that currently appear in `slot`'s active file list.
+    pub(crate) fn visible_indices(&self, slot: PaneSlot) -> Vec<usize> {
+        let Some(tab) = self.active_tab(slot) else {
+            return Vec::new();
+        };
+        let show_hidden = tab.show_hidden;
+        let query = self.filter_query(slot);
+        match &tab.target {
+            PaneTarget::Empty => Vec::new(),
+            PaneTarget::Local(local) => visible_local_indices(&local.entries, show_hidden, query),
+            PaneTarget::Remote(remote) => {
+                visible_remote_indices(&remote.pane.entries, show_hidden, query)
             }
-            (Some(tab), PaneSide::Remote) => {
-                visible_remote_indices(&tab.remote.entries, show_hidden, query)
-            }
-            (None, _) => Vec::new(),
         }
     }
 
     /// Visible count after hidden-files filter only (ignores name query).
-    pub(crate) fn count_after_hidden(&self, side: PaneSide, cx: &App) -> usize {
-        let show_hidden = self.show_hidden_files(side, cx);
-        match (self.active_tab(), side) {
-            (Some(tab), PaneSide::Local) => {
+    pub(crate) fn count_after_hidden(&self, slot: PaneSlot) -> usize {
+        let Some(tab) = self.active_tab(slot) else {
+            return 0;
+        };
+        let show_hidden = tab.show_hidden;
+        match &tab.target {
+            PaneTarget::Empty => 0,
+            PaneTarget::Local(local) => {
                 if show_hidden {
-                    tab.local.entries.len()
+                    local.entries.len()
                 } else {
-                    tab.local
+                    local
                         .entries
                         .iter()
                         .filter(|entry| !is_local_hidden(entry))
                         .count()
                 }
             }
-            (Some(tab), PaneSide::Remote) => {
+            PaneTarget::Remote(remote) => {
                 if show_hidden {
-                    tab.remote.entries.len()
+                    remote.pane.entries.len()
                 } else {
-                    tab.remote
+                    remote
+                        .pane
                         .entries
                         .iter()
                         .filter(|entry| !is_dotfile(&entry.name))
                         .count()
                 }
             }
-            (None, _) => 0,
         }
     }
 
-    pub(crate) fn entry_count(&self, side: PaneSide, cx: &App) -> usize {
-        let show_hidden = self.show_hidden_files(side, cx);
-        let query = self.filter_query(side);
-        match (self.active_tab(), side) {
-            (Some(tab), PaneSide::Local) => {
-                count_visible_local(&tab.local.entries, show_hidden, query)
+    pub(crate) fn entry_count(&self, slot: PaneSlot) -> usize {
+        let Some(tab) = self.active_tab(slot) else {
+            return 0;
+        };
+        let show_hidden = tab.show_hidden;
+        let query = self.filter_query(slot);
+        match &tab.target {
+            PaneTarget::Empty => 0,
+            PaneTarget::Local(local) => count_visible_local(&local.entries, show_hidden, query),
+            PaneTarget::Remote(remote) => {
+                count_visible_remote(&remote.pane.entries, show_hidden, query)
             }
-            (Some(tab), PaneSide::Remote) => {
-                count_visible_remote(&tab.remote.entries, show_hidden, query)
-            }
-            (None, _) => 0,
         }
     }
 
-    pub(crate) fn real_index_at(
-        &self,
-        side: PaneSide,
-        visible_index: usize,
-        cx: &App,
-    ) -> Option<usize> {
-        let show_hidden = self.show_hidden_files(side, cx);
-        let query = self.filter_query(side);
-        match (self.active_tab(), side) {
-            (Some(tab), PaneSide::Local) => {
-                real_local_index_at(&tab.local.entries, visible_index, show_hidden, query)
+    pub(crate) fn real_index_at(&self, slot: PaneSlot, visible_index: usize) -> Option<usize> {
+        let tab = self.active_tab(slot)?;
+        let show_hidden = tab.show_hidden;
+        let query = self.filter_query(slot);
+        match &tab.target {
+            PaneTarget::Empty => None,
+            PaneTarget::Local(local) => {
+                real_local_index_at(&local.entries, visible_index, show_hidden, query)
             }
-            (Some(tab), PaneSide::Remote) => {
-                real_remote_index_at(&tab.remote.entries, visible_index, show_hidden, query)
+            PaneTarget::Remote(remote) => {
+                real_remote_index_at(&remote.pane.entries, visible_index, show_hidden, query)
             }
-            (None, _) => None,
         }
     }
 
-    pub(crate) fn entry_path_at(
-        &self,
-        side: PaneSide,
-        visible_index: usize,
-        cx: &App,
-    ) -> Option<EntryPath> {
-        let real_index = self.real_index_at(side, visible_index, cx)?;
-        self.entry_path_at_stored_index(side, real_index)
+    pub(crate) fn entry_path_at(&self, slot: PaneSlot, visible_index: usize) -> Option<EntryPath> {
+        let real_index = self.real_index_at(slot, visible_index)?;
+        self.entry_path_at_stored_index(slot, real_index)
     }
 
-    fn entry_path_at_stored_index(&self, side: PaneSide, real_index: usize) -> Option<EntryPath> {
-        let tab = self.active_tab()?;
-        match side {
-            PaneSide::Local => tab
-                .local
+    fn entry_path_at_stored_index(&self, slot: PaneSlot, real_index: usize) -> Option<EntryPath> {
+        let tab = self.active_tab(slot)?;
+        match &tab.target {
+            PaneTarget::Empty => None,
+            PaneTarget::Local(local) => local
                 .entries
                 .get(real_index)
                 .map(|entry| EntryPath::Local(entry.path.clone())),
-            PaneSide::Remote => tab
-                .remote
+            PaneTarget::Remote(remote) => remote
+                .pane
                 .entries
                 .get(real_index)
                 .map(|entry| EntryPath::Remote(entry.path.clone())),
         }
     }
 
-    /// Visible-list index of the first selected path on `side`, if any.
-    pub(crate) fn selected_index(&self, side: PaneSide, cx: &App) -> Option<usize> {
-        let tab = self.active_tab()?;
+    /// Visible-list index of the first selected path in `slot`, if any.
+    pub(crate) fn selected_index(&self, slot: PaneSlot) -> Option<usize> {
+        let tab = self.active_tab(slot)?;
         let selected = tab.selection.selected_paths.first()?;
-        self.visible_index_of_path(side, selected, cx)
+        self.visible_index_of_path(slot, selected)
     }
 
-    /// Visible-list index of `path` on `side`, if currently shown.
-    pub(crate) fn visible_index_of_path(
-        &self,
-        side: PaneSide,
-        path: &EntryPath,
-        cx: &App,
-    ) -> Option<usize> {
-        let tab = self.active_tab()?;
-        let show_hidden = self.show_hidden_files(side, cx);
-        let query = self.filter_query(side);
+    /// Visible-list index of `path` in `slot`, if currently shown.
+    pub(crate) fn visible_index_of_path(&self, slot: PaneSlot, path: &EntryPath) -> Option<usize> {
+        let tab = self.active_tab(slot)?;
+        let show_hidden = tab.show_hidden;
+        let query = self.filter_query(slot);
         let matcher = QueryMatcher::new(query);
-        match (side, path) {
-            (PaneSide::Local, EntryPath::Local(local_path)) => {
+        match (&tab.target, path) {
+            (PaneTarget::Local(local), EntryPath::Local(local_path)) => {
                 let mut visible_idx = 0;
-                for entry in &tab.local.entries {
+                for entry in &local.entries {
                     if !show_hidden && is_local_hidden(entry) {
                         continue;
                     }
@@ -257,9 +219,9 @@ impl crate::workspace::Workspace {
                 }
                 None
             }
-            (PaneSide::Remote, EntryPath::Remote(remote_path)) => {
+            (PaneTarget::Remote(remote), EntryPath::Remote(remote_path)) => {
                 let mut visible_idx = 0;
-                for entry in &tab.remote.entries {
+                for entry in &remote.pane.entries {
                     if !show_hidden && is_dotfile(&entry.name) {
                         continue;
                     }
@@ -277,23 +239,23 @@ impl crate::workspace::Workspace {
         }
     }
 
-    fn selection_visible_bounds(&self, side: PaneSide, cx: &App) -> Option<(usize, usize)> {
-        let tab = self.active_tab()?;
+    fn selection_visible_bounds(&self, slot: PaneSlot) -> Option<(usize, usize)> {
+        let tab = self.active_tab(slot)?;
         if tab.selection.selected_paths.is_empty() {
             return None;
         }
         if tab.selection.selected_paths.len() == 1 {
-            let single = &tab.selection.selected_paths[0];
-            let index = self.visible_index_of_path(side, single, cx)?;
+            let single = tab.selection.selected_paths.first()?;
+            let index = self.visible_index_of_path(slot, single)?;
             return Some((index, index));
         }
         let selected: std::collections::HashSet<_> = tab.selection.selected_paths.iter().collect();
-        let visible = self.visible_indices(side, cx);
+        let visible = self.visible_indices(slot);
         let mut selected_visible = visible
             .iter()
             .enumerate()
             .filter_map(|(index, &real_index)| {
-                let path = self.entry_path_at_stored_index(side, real_index)?;
+                let path = self.entry_path_at_stored_index(slot, real_index)?;
                 selected.contains(&path).then_some(index)
             });
         let lo = selected_visible.next()?;
@@ -301,14 +263,13 @@ impl crate::workspace::Workspace {
         Some((lo, hi))
     }
 
-    /// Active end of a multi-select range (the selected visible index away from the anchor).
-    fn selection_edge_visible_index(&self, side: PaneSide, cx: &App) -> Option<usize> {
-        let (lo, hi) = self.selection_visible_bounds(side, cx)?;
+    fn selection_edge_visible_index(&self, slot: PaneSlot) -> Option<usize> {
+        let (lo, hi) = self.selection_visible_bounds(slot)?;
         let anchor_index = self
+            .pane_ui(slot)
             .selection_anchor
             .as_ref()
-            .and_then(|path| self.visible_index_of_path(side, path, cx));
-        // Keep the end opposite the anchor so shift+arrow continues from there.
+            .and_then(|path| self.visible_index_of_path(slot, path));
         Some(match anchor_index {
             Some(anchor) if anchor == lo => hi,
             Some(anchor) if anchor == hi => lo,
@@ -318,104 +279,102 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn select_index(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         visible_index: usize,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.entry_path_at(side, visible_index, cx) else {
+        let Some(path) = self.entry_path_at(slot, visible_index) else {
             return;
         };
-        self.selection_anchor = Some(path.clone());
-        if let Some(tab) = self.active_tab_mut() {
+        self.pane_ui_mut(slot).selection_anchor = Some(path.clone());
+        if let Some(tab) = self.active_tab_mut(slot) {
             tab.selection.selected_paths = vec![path];
         }
-        self.scroll_handle(side)
+        self.scroll_handle(slot)
             .scroll_to_item(visible_index, ScrollStrategy::Top);
         cx.notify();
     }
 
-    pub(crate) fn move_selection(&mut self, side: PaneSide, offset: isize, cx: &mut Context<Self>) {
-        let entry_count = self.entry_count(side, cx);
+    pub(crate) fn move_selection(&mut self, slot: PaneSlot, offset: isize, cx: &mut Context<Self>) {
+        let entry_count = self.entry_count(slot);
         if entry_count == 0 {
             return;
         }
-        let next_index = match self.selected_index(side, cx) {
+        let next_index = match self.selected_index(slot) {
             Some(current) => {
                 (current as isize + offset).clamp(0, entry_count as isize - 1) as usize
             }
             None => 0,
         };
-        self.select_index(side, next_index, cx);
+        self.select_index(slot, next_index, cx);
     }
 
     pub(crate) fn extend_selection_to(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         visible_index: usize,
         cx: &mut Context<Self>,
     ) {
-        let visible = self.visible_indices(side, cx);
+        let visible = self.visible_indices(slot);
         if visible.is_empty() {
             return;
         }
         let end = visible_index.min(visible.len() - 1);
+        let anchor_is_none = self.pane_ui(slot).selection_anchor.is_none();
         let start = self
+            .pane_ui(slot)
             .selection_anchor
             .as_ref()
-            .and_then(|path| self.visible_index_of_path(side, path, cx))
-            .or_else(|| {
-                self.selection_visible_bounds(side, cx)
-                    .map(|(first, _)| first)
-            })
-            .unwrap_or(if self.selection_anchor.is_none() {
-                0
-            } else {
-                end
-            });
-        self.selection_anchor = self.entry_path_at_stored_index(side, visible[start]);
+            .and_then(|path| self.visible_index_of_path(slot, path))
+            .or_else(|| self.selection_visible_bounds(slot).map(|(first, _)| first))
+            .unwrap_or(if anchor_is_none { 0 } else { end });
+        let anchor = visible
+            .get(start)
+            .and_then(|&real_index| self.entry_path_at_stored_index(slot, real_index));
+        self.pane_ui_mut(slot).selection_anchor = anchor;
         let (lo, hi) = if start <= end {
             (start, end)
         } else {
             (end, start)
         };
-        let paths = visible[lo..=hi]
+        let paths = visible
+            .get(lo..=hi)
+            .unwrap_or(&[])
             .iter()
-            .filter_map(|&real_index| self.entry_path_at_stored_index(side, real_index))
+            .filter_map(|&real_index| self.entry_path_at_stored_index(slot, real_index))
             .collect();
-        if let Some(tab) = self.active_tab_mut() {
+        if let Some(tab) = self.active_tab_mut(slot) {
             tab.selection.selected_paths = paths;
         }
-        self.scroll_handle(side)
+        self.scroll_handle(slot)
             .scroll_to_item(end, ScrollStrategy::Top);
         cx.notify();
     }
 
     pub(crate) fn move_selection_extend(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         offset: isize,
         cx: &mut Context<Self>,
     ) {
-        let entry_count = self.entry_count(side, cx);
+        let entry_count = self.entry_count(slot);
         if entry_count == 0 {
             return;
         }
-        let current = self.selected_index(side, cx).unwrap_or(0);
-        let edge = self
-            .selection_edge_visible_index(side, cx)
-            .unwrap_or(current);
+        let current = self.selected_index(slot).unwrap_or(0);
+        let edge = self.selection_edge_visible_index(slot).unwrap_or(current);
         let next = (edge as isize + offset).clamp(0, entry_count as isize - 1) as usize;
-        self.extend_selection_to(side, next, cx);
+        self.extend_selection_to(slot, next, cx);
     }
 
-    pub(crate) fn select_all_visible(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    pub(crate) fn select_all_visible(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
         let paths: Vec<_> = self
-            .visible_indices(side, cx)
+            .visible_indices(slot)
             .into_iter()
-            .filter_map(|real_index| self.entry_path_at_stored_index(side, real_index))
+            .filter_map(|real_index| self.entry_path_at_stored_index(slot, real_index))
             .collect();
-        self.selection_anchor = paths.first().cloned();
-        if let Some(tab) = self.active_tab_mut() {
+        self.pane_ui_mut(slot).selection_anchor = paths.first().cloned();
+        if let Some(tab) = self.active_tab_mut(slot) {
             tab.selection.selected_paths = paths;
         }
         cx.notify();
@@ -423,106 +382,92 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn page_selection(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         direction: isize,
         cx: &mut Context<Self>,
     ) {
-        let entry_count = self.entry_count(side, cx);
+        let entry_count = self.entry_count(slot);
         if entry_count == 0 {
             return;
         }
-        let current = self.selected_index(side, cx).unwrap_or(0);
+        let current = self.selected_index(slot).unwrap_or(0);
         let next = (current as isize + direction * PAGE_SIZE as isize)
             .clamp(0, entry_count as isize - 1) as usize;
-        self.select_index(side, next, cx);
+        self.select_index(slot, next, cx);
     }
 
     pub(crate) fn open_entry_at(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         visible_index: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let real_index = match self.real_index_at(side, visible_index, cx) {
-            Some(index) => index,
-            None => return,
-        };
-        let Some(tab) = self.active_tab() else {
+        let Some(real_index) = self.real_index_at(slot, visible_index) else {
             return;
         };
-        match side {
-            PaneSide::Local => {
-                let Some(entry) = tab.local.entries.get(real_index) else {
+        let Some(tab) = self.active_tab(slot) else {
+            return;
+        };
+        let tab_id = tab.id;
+        match &tab.target {
+            PaneTarget::Empty => {}
+            PaneTarget::Local(local) => {
+                let Some(entry) = local.entries.get(real_index) else {
                     return;
                 };
                 match entry.kind {
                     FileKind::Directory => {
                         let path = entry.path.clone();
-                        self.navigate_pane_local(path, HistoryOp::Push, window, cx);
+                        self.navigate_tab_local(tab_id, path, HistoryOp::Push, window, cx);
                     }
                     FileKind::Symlink => {
                         let path = entry.path.clone();
-                        self.open_local_symlink(path, window, cx);
+                        self.open_local_symlink(tab_id, path, window, cx);
                     }
-                    // A local file is the user's own data on their own disk, so
-                    // the Finder convention applies: opening it hands it to its
-                    // default application. Remote files never take this path —
-                    // they are edited in a temp copy instead (see below), because
-                    // a download preserves the remote exec bit and opening it
-                    // would run attacker-controlled content.
                     FileKind::File => {
                         let path = entry.path.clone();
                         open_local_path(cx, Path::new(path.as_str()));
                     }
-                    // A socket, FIFO, device or an entry whose metadata could
-                    // not be read has no application to open it with, and
-                    // handing it to LaunchServices can block on a FIFO. Say so
-                    // instead of trying.
                     FileKind::Other | FileKind::Unknown => {
                         self.show_status("This item can’t be opened.".into(), cx);
                     }
                 }
             }
-            PaneSide::Remote => {
-                let Some(entry) = tab.remote.entries.get(real_index) else {
+            PaneTarget::Remote(remote) => {
+                let Some(entry) = remote.pane.entries.get(real_index) else {
                     return;
                 };
                 match entry.kind {
                     FileKind::Directory => {
                         let path = entry.path.clone();
-                        self.navigate_pane_remote(path, HistoryOp::Push, cx);
+                        self.navigate_tab_remote(tab_id, path, HistoryOp::Push, cx);
                     }
-                    // The listing never stats links, so the actor decides at
-                    // open time whether this navigates or edits the target.
                     FileKind::Symlink => {
                         let path = entry.path.clone();
-                        self.resolve_remote_entry(path, cx);
+                        self.resolve_remote_entry(tab_id, path, cx);
                     }
                     _ => {
                         let (path, size, modified_at) =
                             (entry.path.clone(), entry.size, entry.modified_at);
-                        self.begin_edit(path, size, modified_at, cx);
+                        self.begin_edit_for_tab(tab_id, path, size, modified_at, cx);
                     }
                 }
             }
         }
     }
 
-    /// Open a local symlink by following it. `read_dir`/`DirEntry::file_type`
-    /// deliberately do not follow links, so the target kind is resolved here on
-    /// the background executor; a dangling link or a non-directory target is
-    /// reported in the status bar without moving the pane.
-    ///
-    /// The stat can take seconds on a network volume, so the result is bound to
-    /// the tab and directory that requested it: a user who switched tabs or
-    /// navigated elsewhere in the meantime must not have another listing
-    /// replaced by this late answer.
-    fn open_local_symlink(&mut self, path: LocalPath, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+    fn open_local_symlink(
+        &mut self,
+        tab_id: TabId,
+        path: LocalPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
-        let tab_id = tab.id;
+        let read_epoch = tab.local_read_epoch;
         let parent = path.parent();
         let entry = EntryPath::Local(path.clone());
         self.begin_link_check(tab_id, entry.clone(), None, cx);
@@ -533,27 +478,20 @@ impl crate::workspace::Workspace {
         cx.spawn_in(window, async move |workspace, cx| {
             let result = stat_task.await;
             let _ = workspace.update_in(cx, |workspace, window, cx| {
-                let still_applicable = workspace.state.tabs.active_tab_id() == Some(tab_id)
-                    && workspace
-                        .state
-                        .tabs
-                        .find_tab(tab_id)
-                        .and_then(|tab| tab.local.path.clone())
-                        == parent;
-                // Clear the pending status even when the answer is dropped, so
-                // switching tabs or directories cannot leave "Checking the
-                // link…" behind. A newer message is left alone.
+                let still_applicable = workspace.state.is_visible_active_tab(tab_id)
+                    && workspace.state.find_tab(tab_id).is_some_and(|tab| {
+                        tab.accepts_local_epoch(read_epoch)
+                            && tab.local().and_then(|local| local.path.clone()) == parent
+                    });
                 workspace.finish_link_check(tab_id, &entry, None, cx);
                 if !still_applicable {
                     return;
                 }
                 match result {
                     Ok(metadata) if metadata.is_dir() => {
-                        workspace.navigate_pane_local(path, HistoryOp::Push, window, cx);
+                        workspace.navigate_tab_local(tab_id, path, HistoryOp::Push, window, cx);
                     }
                     Ok(_) => {
-                        // The link points at a file: open it like any other
-                        // local file instead of refusing it as a folder.
                         open_local_path(cx, Path::new(path.as_str()));
                     }
                     Err(error) => {
@@ -567,14 +505,15 @@ impl crate::workspace::Workspace {
         .detach();
     }
 
-    /// Ask the live actor what a remote listing entry resolves to. The answer
-    /// arrives as `RemoteEntryResolved`, scoped to the tab's session so a
-    /// reconnect supersedes it.
-    fn resolve_remote_entry(&mut self, path: RemotePath, cx: &mut Context<Self>) -> bool {
-        let Some(tab) = self.active_tab() else {
+    fn resolve_remote_entry(
+        &mut self,
+        tab_id: TabId,
+        path: RemotePath,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return false;
         };
-        let tab_id = tab.id;
         let Some((session_epoch, _)) = connected_transfer_session(tab) else {
             self.show_status("Connect to the server before opening this item.".into(), cx);
             cx.notify();
@@ -595,31 +534,25 @@ impl crate::workspace::Workspace {
     }
 
     pub(crate) fn open_selected_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let side = self.focused_side;
-        if let Some(index) = self.selected_index(side, cx) {
-            self.open_entry_at(side, index, window, cx);
+        let slot = self.state.focused_slot;
+        if let Some(index) = self.selected_index(slot) {
+            self.open_entry_at(slot, index, window, cx);
         }
     }
 
     pub(crate) fn toggle_hidden_files(&mut self, cx: &mut Context<Self>) {
-        self.toggle_hidden_files_for(self.focused_side, cx);
+        self.toggle_hidden_files_for(self.state.focused_slot, cx);
     }
 
-    pub(crate) fn toggle_hidden_files_for(&mut self, side: PaneSide, cx: &mut Context<Self>) {
-        let next = !self.show_hidden_files(side, cx);
-        let (result, field) = match side {
-            PaneSide::Local => (
-                cx.resources_mut().config.set_show_local_hidden_files(next),
-                "show_local_hidden_files",
-            ),
-            PaneSide::Remote => (
-                cx.resources_mut().config.set_show_remote_hidden_files(next),
-                "show_remote_hidden_files",
-            ),
-        };
-        self.finish_config_change(result, field, cx);
-        cx.notify();
+    /// Toggle hidden files for the active tab in `slot` only (per-tab state,
+    /// does not overwrite global `config.json`).
+    pub(crate) fn toggle_hidden_files_for(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut(slot) {
+            tab.show_hidden = !tab.show_hidden;
+            cx.notify();
+        }
     }
+
     pub(crate) fn set_tab_local_path(
         &mut self,
         tab_id: TabId,
@@ -627,30 +560,24 @@ impl crate::workspace::Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
-            tab.local.path = Some(path.clone());
-            tab.local.error = None;
+        let active_slot = self.state.slot_of_active_tab(tab_id);
+        let mut requested = false;
+        if let Some(tab) = self.state.find_tab_mut(tab_id)
+            && let Some(local) = tab.local_mut()
+        {
+            local.path = Some(path.clone());
+            local.error = None;
+            tab.title = super::local_tab_title(&path);
             tab.selection.selected_paths.clear();
+            requested = true;
+        }
+        if requested {
             self.request_local_directory(tab_id, path, cx);
         }
-        if self.state.tabs.active_tab_id() == Some(tab_id) {
-            self.local.scroll = UniformListScrollHandle::new();
+        if let Some(slot) = active_slot {
+            self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
         }
         cx.notify();
-    }
-
-    pub(crate) fn set_local_path(
-        &mut self,
-        path: LocalPath,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(tab_id) = self.state.tabs.active_tab_id() {
-            self.set_tab_local_path(tab_id, path, window, cx);
-        } else {
-            self.local.scroll = UniformListScrollHandle::new();
-            cx.notify();
-        }
     }
 
     pub(crate) fn request_local_directory(
@@ -663,12 +590,30 @@ impl crate::workspace::Workspace {
     }
 
     /// Re-read a local folder without disturbing what the user is looking at.
-    ///
-    /// Used after a transfer finishes: the listing must gain the new files but
-    /// the scroll position and selection belong to the user, and the pane must
-    /// not announce a navigation it did not make.
-    fn reload_local_directory(&mut self, tab_id: TabId, path: LocalPath, cx: &mut Context<Self>) {
+    pub(crate) fn reload_local_directory(
+        &mut self,
+        tab_id: TabId,
+        path: LocalPath,
+        cx: &mut Context<Self>,
+    ) {
         self.read_local_directory(tab_id, path, true, cx);
+    }
+
+    /// Reload every `Local` tab in this window currently showing `path` while
+    /// preserving each tab's selection and scroll position.
+    pub(crate) fn reload_local_tabs_showing(&mut self, path: &LocalPath, cx: &mut Context<Self>) {
+        let matching_tabs: Vec<TabId> = self
+            .state
+            .all_tabs()
+            .filter(|tab| {
+                tab.local()
+                    .is_some_and(|local| local.path.as_ref() == Some(path))
+            })
+            .map(|tab| tab.id)
+            .collect();
+        for tab_id in matching_tabs {
+            self.reload_local_directory(tab_id, path.clone(), cx);
+        }
     }
 
     fn read_local_directory(
@@ -678,13 +623,15 @@ impl crate::workspace::Workspace {
         preserve_view: bool,
         cx: &mut Context<Self>,
     ) {
-        // The read generation lives on the tab itself, so requesting for a
-        // missing tab cannot create phantom side-table state.
-        let Some(tab) = self.state.tabs.find_tab_mut(tab_id) else {
+        let is_visible_active = self.state.is_visible_active_tab(tab_id);
+        let Some(tab) = self.state.find_tab_mut(tab_id) else {
             return;
         };
-        let request_epoch = tab.local.begin_local_read();
-        if !preserve_view && self.state.tabs.active_tab_id() == Some(tab_id) {
+        if tab.local().is_none() {
+            return;
+        }
+        let request_epoch = tab.begin_local_read();
+        if !preserve_view && is_visible_active {
             self.show_status(LOCAL_LOADING_STATUS.into(), cx);
         }
         let read_path = path.clone();
@@ -694,23 +641,34 @@ impl crate::workspace::Workspace {
         cx.spawn(async move |workspace, cx| {
             let result = read_task.await;
             let _ = workspace.update(cx, |workspace, cx| {
-                let is_active = workspace.state.tabs.active_tab_id() == Some(tab_id);
-                let Some(tab) = workspace.state.tabs.find_tab_mut(tab_id) else {
+                let active_slot = workspace.state.slot_of_active_tab(tab_id);
+                let is_active = active_slot.is_some();
+                let Some(tab) = workspace.state.find_tab_mut(tab_id) else {
                     return;
                 };
-                if !tab.local.accepts_local_result(request_epoch, &path) {
+                if !tab.accepts_local_result(request_epoch, &path) {
                     return;
                 }
+                let sort = tab.sort.clone();
                 match result {
                     Ok(mut entries) => {
-                        macsftp_core::sort_entries(&mut entries, &tab.sort);
-                        tab.local.entries = entries;
-                        tab.local.error = None;
-                        // Retire only the loading line this read put up. A
-                        // message the user earned while the folder was loading
-                        // (a path copy, an error) must survive the listing
-                        // landing, and a background reload never announced
-                        // itself, so it must not take down a navigation's line.
+                        macsftp_core::sort_entries(&mut entries, &sort);
+                        let valid_paths: std::collections::HashSet<LocalPath> =
+                            entries.iter().map(|entry| entry.path.clone()).collect();
+                        if let Some(local) = tab.local_mut() {
+                            local.entries = entries;
+                            local.error = None;
+                        }
+                        if preserve_view {
+                            tab.selection
+                                .selected_paths
+                                .retain(|selected| match selected {
+                                    EntryPath::Local(local_path) => {
+                                        valid_paths.contains(local_path)
+                                    }
+                                    EntryPath::Remote(_) => false,
+                                });
+                        }
                         if is_active
                             && !preserve_view
                             && workspace
@@ -722,16 +680,18 @@ impl crate::workspace::Workspace {
                         }
                     }
                     Err(error) => {
-                        tab.local.entries.clear();
                         let failure = macsftp_platform::local_fs_error(
                             "The folder on your Mac couldn’t be loaded.",
                             &error,
                         );
+                        if let Some(local) = tab.local_mut() {
+                            local.entries.clear();
+                            local.error = Some(failure);
+                        }
                         if is_active {
                             workspace.status_message =
                                 Some(format!("Cannot open {}: {error}", path.as_str()).into());
                         }
-                        tab.local.error = Some(failure);
                         warn!(
                             error = %error,
                             "could not read local directory {}",
@@ -739,25 +699,25 @@ impl crate::workspace::Workspace {
                         );
                     }
                 }
-                if is_active && !preserve_view {
-                    workspace.local.scroll = UniformListScrollHandle::new();
+                if let Some(slot) = active_slot
+                    && !preserve_view
+                {
+                    workspace.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
                 }
                 cx.notify();
             });
         })
         .detach();
     }
-    /// Sort the active tab by `field` in `direction`: where the menu bar and
-    /// the command palette land. The active sort shows in the file-list header
-    /// (§12.3), because one app-wide menu bar cannot mark a per-tab state
-    /// (§12.2).
-    pub(crate) fn set_sort(
+
+    pub(crate) fn set_sort_for(
         &mut self,
+        slot: PaneSlot,
         field: FileSortField,
         direction: SortDirection,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(tab) = self.active_tab_mut(slot) else {
             return;
         };
         if tab.sort.field == field && tab.sort.direction == direction {
@@ -766,14 +726,32 @@ impl crate::workspace::Workspace {
         tab.sort.field = field;
         tab.sort.direction = direction;
         let sort = tab.sort.clone();
-        macsftp_core::sort_entries(&mut tab.local.entries, &sort);
-        macsftp_core::sort_entries(&mut tab.remote.entries, &sort);
+        match &mut tab.target {
+            PaneTarget::Empty => {}
+            PaneTarget::Local(local) => macsftp_core::sort_entries(&mut local.entries, &sort),
+            PaneTarget::Remote(remote) => {
+                macsftp_core::sort_entries(&mut remote.pane.entries, &sort)
+            }
+        }
         cx.notify();
     }
-    /// File-list header click: the same column toggles direction, a new
-    /// column starts ascending.
-    pub(crate) fn apply_sort_field(&mut self, field: FileSortField, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+
+    pub(crate) fn set_sort(
+        &mut self,
+        field: FileSortField,
+        direction: SortDirection,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_sort_for(self.state.focused_slot, field, direction, cx);
+    }
+
+    pub(crate) fn apply_sort_field_for(
+        &mut self,
+        slot: PaneSlot,
+        field: FileSortField,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab(slot) else {
             return;
         };
         let direction = if tab.sort.field == field {
@@ -784,10 +762,9 @@ impl crate::workspace::Workspace {
         } else {
             SortDirection::Ascending
         };
-        self.set_sort(field, direction, cx);
+        self.set_sort_for(slot, field, direction, cx);
     }
-    /// Request a remote listing. Returns `false` if the command could not be
-    /// enqueued (caller must not advance navigation history in that case).
+
     pub(crate) fn request_remote_directory(
         &mut self,
         tab_id: TabId,
@@ -797,9 +774,6 @@ impl crate::workspace::Workspace {
         self.read_remote_directory(tab_id, path, false, cx)
     }
 
-    /// Remote counterpart of [`Self::reload_local_directory`]: re-read the
-    /// folder a finished transfer wrote into while keeping the user's
-    /// selection, scroll position and status text.
     fn reload_remote_directory(&mut self, tab_id: TabId, path: RemotePath, cx: &mut Context<Self>) {
         self.read_remote_directory(tab_id, path, true, cx);
     }
@@ -820,13 +794,12 @@ impl crate::workspace::Workspace {
         ) {
             return false;
         }
-        if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
-            // Keep the last listing visible while the actor reads the new
-            // path. This supplies immediate feedback before the actor emits
-            // RemoteDirLoading and prevents a refresh flash.
-            tab.remote.path = Some(path);
-            tab.remote.is_refreshing = true;
-            tab.remote.error = None;
+        if let Some(tab) = self.state.find_tab_mut(tab_id) {
+            if let Some(remote) = tab.remote_mut() {
+                remote.pane.path = Some(path);
+                remote.pane.is_refreshing = true;
+                remote.pane.error = None;
+            }
             if !preserve_view {
                 tab.selection.selected_paths.clear();
             }
@@ -834,50 +807,52 @@ impl crate::workspace::Workspace {
         cx.notify();
         true
     }
+
     pub(crate) fn go_to_parent_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let side = self.focused_side;
-        let Some(tab) = self.active_tab() else {
+        let slot = self.state.focused_slot;
+        let Some(tab) = self.active_tab(slot) else {
             return;
         };
-        match side {
-            PaneSide::Local => {
-                if let Some(parent) = tab.local.path.as_ref().and_then(LocalPath::parent) {
-                    self.navigate_pane_local(parent, HistoryOp::Push, window, cx);
+        let tab_id = tab.id;
+        match &tab.target {
+            PaneTarget::Empty => {}
+            PaneTarget::Local(local) => {
+                if let Some(parent) = local.path.as_ref().and_then(LocalPath::parent) {
+                    self.navigate_tab_local(tab_id, parent, HistoryOp::Push, window, cx);
                 }
             }
-            PaneSide::Remote => {
-                if let Some(parent) = tab.remote.path.as_ref().and_then(RemotePath::parent) {
-                    self.navigate_pane_remote(parent, HistoryOp::Push, cx);
+            PaneTarget::Remote(remote) => {
+                if let Some(parent) = remote.pane.path.as_ref().and_then(RemotePath::parent) {
+                    self.navigate_tab_remote(tab_id, parent, HistoryOp::Push, cx);
                 }
             }
         }
     }
 
-    /// Refresh reloads the current path without pushing history.
+    /// Refresh reloads the focused pane's current directory without pushing history.
     pub(crate) fn refresh_focused_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let side = self.focused_side;
-        let Some(tab) = self.active_tab() else {
+        let slot = self.state.focused_slot;
+        let Some(tab) = self.active_tab(slot) else {
             return;
         };
-        match side {
-            PaneSide::Local => {
-                if let Some(path) = tab.local.path.clone() {
-                    self.set_local_path(path, window, cx);
+        let tab_id = tab.id;
+        match &tab.target {
+            PaneTarget::Empty => {}
+            PaneTarget::Local(local) => {
+                if let Some(path) = local.path.clone() {
+                    self.set_tab_local_path(tab_id, path, window, cx);
                 }
             }
-            PaneSide::Remote => {
-                if let Some(path) = tab.remote.path.clone() {
-                    self.request_remote_directory(tab.id, path, cx);
+            PaneTarget::Remote(remote) => {
+                if let Some(path) = remote.pane.path.clone() {
+                    self.request_remote_directory(tab_id, path, cx);
                 }
             }
         }
     }
 
-    /// Re-read the folders a finished transfer wrote into.
-    ///
-    /// Only panes that are already showing one of those folders are re-read, so
-    /// finishing an upload never yanks a pane back to where the files landed,
-    /// and a tab showing something else costs nothing but a path comparison.
+    /// Re-read the folders a finished transfer wrote into across both panes
+    /// (active and inactive tabs), scoping remote reloads by `remote_connection_key`.
     pub(crate) fn reload_visible_directories(
         &mut self,
         local_directories: &[LocalPath],
@@ -886,83 +861,77 @@ impl crate::workspace::Workspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Every tab, not just the active one: a tab in the background can be
-        // showing the folder that received the files, and returning to a stale
-        // listing after a transfer finished is exactly the confusion this
-        // reload exists to prevent. Remote reloads are scoped by the plan's
-        // `remote_connection_key` when present so an upload to Server A never
-        // refreshes a Server B tab that happens to display the same path.
-        let matches: Vec<(TabId, Option<LocalPath>, Option<RemotePath>, bool)> = self
+        let matches: Vec<(TabId, Option<LocalPath>, Option<RemotePath>)> = self
             .state
-            .tabs
-            .tabs()
-            .iter()
-            .map(|tab| {
-                let local = tab
-                    .local
+            .all_tabs()
+            .filter_map(|tab| match &tab.target {
+                PaneTarget::Empty => None,
+                PaneTarget::Local(local) => local
                     .path
                     .clone()
-                    .filter(|path| local_directories.contains(path));
-                let remote_connection_matches = match remote_connection_key {
-                    Some(plan_key) => tab.connection_key.as_deref() == Some(plan_key),
-                    None => true,
-                };
-                let remote = if remote_connection_matches {
-                    tab.remote
+                    .filter(|path| local_directories.contains(path))
+                    .map(|path| (tab.id, Some(path), None)),
+                PaneTarget::Remote(remote) => {
+                    let connected = matches!(remote.connection, ConnectionState::Connected { .. });
+                    if !connected {
+                        return None;
+                    }
+                    let key_matches = match remote_connection_key {
+                        Some(plan_key) => remote.connection_key.as_deref() == Some(plan_key),
+                        None => true,
+                    };
+                    if !key_matches {
+                        return None;
+                    }
+                    remote
+                        .pane
                         .path
                         .clone()
                         .filter(|path| remote_directories.contains(path))
-                } else {
-                    None
-                };
-                let connected = matches!(tab.connection, ConnectionState::Connected { .. });
-                (tab.id, local, remote, connected)
+                        .map(|path| (tab.id, None, Some(path)))
+                }
             })
             .collect();
-        for (tab_id, local, remote, connected) in matches {
+        for (tab_id, local, remote) in matches {
             if let Some(path) = local {
                 self.reload_local_directory(tab_id, path, cx);
             }
-            if let Some(path) = remote
-                && connected
-            {
+            if let Some(path) = remote {
                 self.reload_remote_directory(tab_id, path, cx);
             }
         }
     }
 
-    pub(crate) fn clear_filter(&mut self, side: PaneSide) {
-        self.pane_filter_mut(side).clear();
-        // Navigation, tab switches and Escape all funnel through here, so a
-        // type-select session never survives the list it matched against.
-        self.pane_type_select_mut(side).clear();
-        self.text_inputs.remove(&if side == PaneSide::Local {
-            TextInputTarget::LocalFilter
+    pub(crate) fn clear_filter(&mut self, slot: PaneSlot) {
+        self.pane_filter_mut(slot).clear();
+        self.pane_type_select_mut(slot).clear();
+        self.text_inputs.remove(&if slot == PaneSlot::Left {
+            TextInputTarget::LeftFilter
         } else {
-            TextInputTarget::RemoteFilter
+            TextInputTarget::RightFilter
         });
     }
 
     pub(crate) fn clear_filters(&mut self) {
-        self.clear_filter(PaneSide::Local);
-        self.clear_filter(PaneSide::Remote);
+        self.clear_filter(PaneSlot::Left);
+        self.clear_filter(PaneSlot::Right);
     }
 
-    /// `cmd-f`: show the filter bar and route keys into the filter input.
+    /// `cmd-f`: show the filter bar and route keys into the focused pane's filter input.
     pub(crate) fn open_filter_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.filter_input_blocked(cx) {
             return;
         }
-        let side = self.focused_side;
-        let filter = self.pane_filter_mut(side);
+        let slot = self.state.focused_slot;
+        let filter = self.pane_filter_mut(slot);
         filter.explicit_focus = true;
         filter.input.set_value(filter.query.clone());
-        self.focus_pane(side, window, cx);
+        self.focus_pane(slot, window, cx);
         self.focus_text_input(
-            if side == PaneSide::Local {
-                TextInputTarget::LocalFilter
+            if slot == PaneSlot::Left {
+                TextInputTarget::LeftFilter
             } else {
-                TextInputTarget::RemoteFilter
+                TextInputTarget::RightFilter
             },
             window,
             cx,
@@ -970,17 +939,14 @@ impl crate::workspace::Workspace {
         cx.notify();
     }
 
-    /// Surfaces that own keyboard input block type-to-filter / cmd-f.
     fn filter_input_blocked(&self, cx: &gpui_kit::App) -> bool {
         self.any_overlay_blocking(crate::workspace::modals::OverlayKind::blocks_pane_input, cx)
             || self.surface != WorkspaceSurface::Files
     }
 
-    /// FilePane key path for Finder-style type-select and explicit filter
-    /// editing.
     pub(crate) fn handle_type_select_key(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -991,39 +957,36 @@ impl crate::workspace::Workspace {
 
         let keystroke = &event.keystroke;
 
-        // Escape clears the explicit filter first; with no filter running it
-        // ends the type-select session.
         if keystroke.key == "escape" && !keystroke.modifiers.modified() {
-            if self.pane_filter(side).is_active() {
+            if self.pane_filter(slot).is_active() {
                 cx.stop_propagation();
-                self.clear_filter(side);
-                window.focus(self.pane_focus(side), cx);
+                self.clear_filter(slot);
+                window.focus(self.pane_focus(slot), cx);
                 cx.notify();
-            } else if !self.pane_type_select(side).prefix().is_empty() {
+            } else if !self.pane_type_select(slot).prefix().is_empty() {
                 cx.stop_propagation();
-                self.pane_type_select_mut(side).clear();
+                self.pane_type_select_mut(slot).clear();
                 cx.notify();
             }
             return;
         }
 
-        if self.pane_filter(side).explicit_focus {
+        if self.pane_filter(slot).explicit_focus {
             return;
         }
 
-        // Modifier chords belong to menu commands, not to type-select.
         let modifiers = keystroke.modifiers;
         if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
             return;
         }
 
         if keystroke.key == "backspace" {
-            if self.pane_type_select(side).prefix().is_empty() {
+            if self.pane_type_select(slot).prefix().is_empty() {
                 return;
             }
             cx.stop_propagation();
-            let prefix = self.pane_type_select_mut(side).pop().to_string();
-            self.jump_to_type_select_match(side, &prefix, cx);
+            let prefix = self.pane_type_select_mut(slot).pop().to_string();
+            self.jump_to_type_select_match(slot, &prefix, cx);
             return;
         }
 
@@ -1031,65 +994,57 @@ impl crate::workspace::Workspace {
             && !key_char.chars().any(char::is_control)
         {
             cx.stop_propagation();
-            self.extend_type_select(side, key_char, Instant::now(), cx);
+            self.extend_type_select(slot, key_char, Instant::now(), cx);
         }
     }
 
-    /// Extend the type-select prefix at `now` and move the selection to the
-    /// first visible name that matches it; the list itself never narrows.
     pub(crate) fn extend_type_select(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         typed: &str,
         now: Instant,
         cx: &mut Context<Self>,
     ) {
-        self.pane_type_select_mut(side).extend(typed, now);
-        let mut prefix = self.pane_type_select(side).prefix().to_string();
-        let mut target = self.first_type_select_match(side, &prefix, cx);
-        // A longer prefix that matches nothing falls back to the character
-        // that was just typed, so one stray key never strands the session.
+        self.pane_type_select_mut(slot).extend(typed, now);
+        let mut prefix = self.pane_type_select(slot).prefix().to_string();
+        let mut target = self.first_type_select_match(slot, &prefix);
         if target.is_none() && prefix.chars().count() > 1 {
-            self.pane_type_select_mut(side).restart(typed, now);
+            self.pane_type_select_mut(slot).restart(typed, now);
             prefix = typed.to_string();
-            target = self.first_type_select_match(side, &prefix, cx);
+            target = self.first_type_select_match(slot, &prefix);
         }
         match target {
-            Some(index) => self.select_index(side, index, cx),
+            Some(index) => self.select_index(slot, index, cx),
             None => cx.notify(),
         }
     }
 
-    /// Re-run an existing prefix (backspace) without changing it.
-    fn jump_to_type_select_match(&mut self, side: PaneSide, prefix: &str, cx: &mut Context<Self>) {
-        match self.first_type_select_match(side, prefix, cx) {
-            Some(index) => self.select_index(side, index, cx),
+    fn jump_to_type_select_match(&mut self, slot: PaneSlot, prefix: &str, cx: &mut Context<Self>) {
+        match self.first_type_select_match(slot, prefix) {
+            Some(index) => self.select_index(slot, index, cx),
             None => cx.notify(),
         }
     }
 
-    /// First visible index after the current selection (wrapping around)
-    /// whose name starts with `prefix`. Scanning from just past the selection
-    /// makes repeated letters cycle through matches, Finder-style.
-    fn first_type_select_match(&self, side: PaneSide, prefix: &str, cx: &App) -> Option<usize> {
-        let names = self.visible_names(side, cx);
+    fn first_type_select_match(&self, slot: PaneSlot, prefix: &str) -> Option<usize> {
+        let names = self.visible_names(slot);
         let from = self
-            .selected_index(side, cx)
+            .selected_index(slot)
             .map(|index| index + 1)
             .unwrap_or(0);
         first_prefix_match(&names, from, prefix)
     }
 
-    fn visible_names(&self, side: PaneSide, cx: &App) -> Vec<&str> {
-        let Some(tab) = self.active_tab() else {
+    fn visible_names(&self, slot: PaneSlot) -> Vec<&str> {
+        let Some(tab) = self.active_tab(slot) else {
             return Vec::new();
         };
-        let show_hidden = self.show_hidden_files(side, cx);
-        let query = self.filter_query(side);
+        let show_hidden = tab.show_hidden;
+        let query = self.filter_query(slot);
         let matcher = QueryMatcher::new(query);
-        match side {
-            PaneSide::Local => tab
-                .local
+        match &tab.target {
+            PaneTarget::Empty => Vec::new(),
+            PaneTarget::Local(local) => local
                 .entries
                 .iter()
                 .filter(|entry| {
@@ -1098,8 +1053,8 @@ impl crate::workspace::Workspace {
                 })
                 .map(|entry| entry.name.as_str())
                 .collect(),
-            PaneSide::Remote => tab
-                .remote
+            PaneTarget::Remote(remote) => remote
+                .pane
                 .entries
                 .iter()
                 .filter(|entry| {
@@ -1117,14 +1072,18 @@ impl crate::workspace::Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.focused_side {
-            PaneSide::Local => {
-                // Path is ignored for Back/Forward; required for Push/Replace.
-                self.navigate_pane_local(LocalPath::new(String::new()), op, window, cx);
+        let Some(tab) = self.focused_tab() else {
+            return;
+        };
+        let tab_id = tab.id;
+        match tab.fs_side() {
+            Some(FsSide::Local) => {
+                self.navigate_tab_local(tab_id, LocalPath::new(String::new()), op, window, cx);
             }
-            PaneSide::Remote => {
-                self.navigate_pane_remote(RemotePath::new(String::new()), op, cx);
+            Some(FsSide::Remote) => {
+                self.navigate_tab_remote(tab_id, RemotePath::new(String::new()), op, cx);
             }
+            None => {}
         }
     }
 
@@ -1136,18 +1095,20 @@ impl crate::workspace::Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
-        let current = tab.local.path.clone();
+        let Some(local) = tab.local() else {
+            return;
+        };
+        let current = local.path.clone();
 
         let target = match op {
             HistoryOp::Push => {
-                let Some(tab) = self.state.tabs.find_tab_mut(tab_id) else {
+                let Some(tab) = self.state.find_tab_mut(tab_id) else {
                     return;
                 };
                 tab.nav
-                    .local
                     .push_navigating_from(current.as_ref().map(|p| p.as_str()), path.as_str());
                 path
             }
@@ -1156,10 +1117,10 @@ impl crate::workspace::Workspace {
                 let Some(current_path) = current.as_ref() else {
                     return;
                 };
-                let Some(tab) = self.state.tabs.find_tab_mut(tab_id) else {
+                let Some(tab) = self.state.find_tab_mut(tab_id) else {
                     return;
                 };
-                let Some(target) = tab.nav.local.go_back(current_path.as_str()) else {
+                let Some(target) = tab.nav.go_back(current_path.as_str()) else {
                     return;
                 };
                 LocalPath::new(target)
@@ -1168,10 +1129,10 @@ impl crate::workspace::Workspace {
                 let Some(current_path) = current.as_ref() else {
                     return;
                 };
-                let Some(tab) = self.state.tabs.find_tab_mut(tab_id) else {
+                let Some(tab) = self.state.find_tab_mut(tab_id) else {
                     return;
                 };
-                let Some(target) = tab.nav.local.go_forward(current_path.as_str()) else {
+                let Some(target) = tab.nav.go_forward(current_path.as_str()) else {
                     return;
                 };
                 LocalPath::new(target)
@@ -1179,23 +1140,10 @@ impl crate::workspace::Workspace {
         };
 
         self.set_tab_local_path(tab_id, target, window, cx);
-        if self.state.tabs.active_tab_id() == Some(tab_id) {
-            self.clear_filter(PaneSide::Local);
-            self.selection_anchor = None;
+        if let Some(slot) = self.state.slot_of_active_tab(tab_id) {
+            self.clear_filter(slot);
+            self.pane_ui_mut(slot).selection_anchor = None;
         }
-    }
-
-    pub(crate) fn navigate_pane_local(
-        &mut self,
-        path: LocalPath,
-        op: HistoryOp,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab_id) = self.state.tabs.active_tab_id() else {
-            return;
-        };
-        self.navigate_tab_local(tab_id, path, op, window, cx);
     }
 
     pub(crate) fn navigate_tab_remote(
@@ -1205,29 +1153,24 @@ impl crate::workspace::Workspace {
         op: HistoryOp,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.state.tabs.find_tab(tab_id) else {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
-        let current = tab.remote.path.clone();
+        let Some(remote) = tab.remote() else {
+            return;
+        };
+        let current = remote.pane.path.clone();
 
-        // Peek history targets for Back/Forward without mutating stacks until
-        // the ReadRemoteDir command is successfully enqueued (review fix).
         let target = match op {
             HistoryOp::Push | HistoryOp::Replace => path,
             HistoryOp::Back => {
-                let Some(tab) = self.state.tabs.find_tab(tab_id) else {
-                    return;
-                };
-                let Some(target) = tab.nav.remote.back.last() else {
+                let Some(target) = tab.nav.back.last() else {
                     return;
                 };
                 RemotePath::new(target.clone())
             }
             HistoryOp::Forward => {
-                let Some(tab) = self.state.tabs.find_tab(tab_id) else {
-                    return;
-                };
-                let Some(target) = tab.nav.remote.forward.last() else {
+                let Some(target) = tab.nav.forward.last() else {
                     return;
                 };
                 RemotePath::new(target.clone())
@@ -1240,99 +1183,67 @@ impl crate::workspace::Workspace {
 
         match op {
             HistoryOp::Push => {
-                let Some(tab) = self.state.tabs.find_tab_mut(tab_id) else {
-                    return;
-                };
-                tab.nav.remote.push_navigating_from(
-                    current.as_ref().map(|path| path.as_str()),
-                    target.as_str(),
-                );
+                if let Some(tab) = self.state.find_tab_mut(tab_id) {
+                    tab.nav.push_navigating_from(
+                        current.as_ref().map(|path| path.as_str()),
+                        target.as_str(),
+                    );
+                }
             }
             HistoryOp::Replace => {}
             HistoryOp::Back => {
-                let Some(current_path) = current.as_ref() else {
-                    return;
-                };
-                let Some(tab) = self.state.tabs.find_tab_mut(tab_id) else {
-                    return;
-                };
-                debug_assert_eq!(
-                    tab.nav.remote.go_back(current_path.as_str()).as_deref(),
-                    Some(target.as_str()),
-                    "peeked remote back target must still be current",
-                );
+                if let Some(current_path) = current.as_ref()
+                    && let Some(tab) = self.state.find_tab_mut(tab_id)
+                {
+                    debug_assert_eq!(
+                        tab.nav.go_back(current_path.as_str()).as_deref(),
+                        Some(target.as_str()),
+                        "peeked remote back target must still be current",
+                    );
+                }
             }
             HistoryOp::Forward => {
-                let Some(current_path) = current.as_ref() else {
-                    return;
-                };
-                let Some(tab) = self.state.tabs.find_tab_mut(tab_id) else {
-                    return;
-                };
-                debug_assert_eq!(
-                    tab.nav.remote.go_forward(current_path.as_str()).as_deref(),
-                    Some(target.as_str()),
-                    "peeked remote forward target must still be current",
-                );
+                if let Some(current_path) = current.as_ref()
+                    && let Some(tab) = self.state.find_tab_mut(tab_id)
+                {
+                    debug_assert_eq!(
+                        tab.nav.go_forward(current_path.as_str()).as_deref(),
+                        Some(target.as_str()),
+                        "peeked remote forward target must still be current",
+                    );
+                }
             }
         }
 
-        if self.state.tabs.active_tab_id() == Some(tab_id) {
-            self.clear_filter(PaneSide::Remote);
-            self.selection_anchor = None;
+        if let Some(slot) = self.state.slot_of_active_tab(tab_id) {
+            self.clear_filter(slot);
+            self.pane_ui_mut(slot).selection_anchor = None;
         }
     }
 
-    pub(crate) fn navigate_pane_remote(
-        &mut self,
-        path: RemotePath,
-        op: HistoryOp,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab_id) = self.state.tabs.active_tab_id() else {
-            return;
-        };
-        self.navigate_tab_remote(tab_id, path, op, cx);
+    pub(crate) fn pane_can_navigate_back(&self, slot: PaneSlot) -> bool {
+        self.active_tab(slot).is_some_and(|tab| tab.nav.can_back())
     }
 
-    pub(crate) fn pane_can_navigate_back(&self, side: PaneSide) -> bool {
-        let Some(tab) = self.active_tab() else {
-            return false;
-        };
-        match side {
-            PaneSide::Local => tab.nav.local.can_back(),
-            PaneSide::Remote => tab.nav.remote.can_back(),
-        }
+    pub(crate) fn pane_can_navigate_forward(&self, slot: PaneSlot) -> bool {
+        self.active_tab(slot)
+            .is_some_and(|tab| tab.nav.can_forward())
     }
 
-    pub(crate) fn pane_can_navigate_forward(&self, side: PaneSide) -> bool {
-        let Some(tab) = self.active_tab() else {
-            return false;
-        };
-        match side {
-            PaneSide::Local => tab.nav.local.can_forward(),
-            PaneSide::Remote => tab.nav.remote.can_forward(),
-        }
-    }
-    /// Copy Path copies the selected entries, matching Finder: the context
-    /// menu selects the row under the pointer before it is presented, so the
-    /// item's own path is what lands on the clipboard. Only an empty selection
-    /// (toolbar button or shortcut with no rows picked) falls back to the pane's
-    /// current folder. Several selected rows are copied one path per line.
     pub(crate) fn copy_focused_path(&mut self, cx: &mut Context<Self>) {
-        let side = self.focused_side;
+        let slot = self.state.focused_slot;
         let mut paths: Vec<String> = self
-            .selected_fs_entries(side)
+            .selected_fs_entries(slot)
             .iter()
             .map(|entry| entry.path.as_str().to_string())
             .collect();
         if paths.is_empty() {
-            let folder = self.active_tab().and_then(|tab| {
-                let path = match side {
-                    PaneSide::Local => tab.local.path.as_ref().map(|path| path.as_str()),
-                    PaneSide::Remote => tab.remote.path.as_ref().map(|path| path.as_str()),
-                };
-                path.map(str::to_string)
+            let folder = self.active_tab(slot).and_then(|tab| match &tab.target {
+                PaneTarget::Empty => None,
+                PaneTarget::Local(local) => local.path.as_ref().map(|p| p.as_str().to_string()),
+                PaneTarget::Remote(remote) => {
+                    remote.pane.path.as_ref().map(|p| p.as_str().to_string())
+                }
             });
             paths.extend(folder);
         }
@@ -1348,16 +1259,14 @@ impl crate::workspace::Workspace {
         self.show_status(message.into(), cx);
         cx.notify();
     }
-    /// Copy the focused pane's selection into the file clipboard.
-    ///
-    /// Finder's Cmd-C for files: the selection is remembered, and pasting it in
-    /// the other pane becomes the transfer that moves it there. The paths also
-    /// go on the system clipboard as text, so the same keystroke still gives a
-    /// terminal paste something useful.
+
     pub(crate) fn copy_files(&mut self, cx: &mut Context<Self>) {
-        let side = self.focused_side;
+        let slot = self.state.focused_slot;
+        let Some(source_tab_id) = self.state.pane(slot).active_tab_id() else {
+            return;
+        };
         let paths = self
-            .selected_fs_entries(side)
+            .selected_fs_entries(slot)
             .into_iter()
             .map(|entry| match entry.path {
                 macsftp_core::FsPath::Local(path) => EntryPath::Local(path),
@@ -1378,7 +1287,7 @@ impl crate::workspace::Workspace {
             .join("\n");
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         let count = paths.len();
-        self.file_clipboard.set(paths);
+        self.file_clipboard.set(source_tab_id, slot, paths);
         self.show_status(
             if count == 1 {
                 "Copied 1 item.".into()
@@ -1389,21 +1298,74 @@ impl crate::workspace::Workspace {
         );
     }
 
-    /// Paste the file clipboard into the focused pane.
-    ///
-    /// The two panes are the two locations, so a paste that crosses them is the
-    /// upload or download that moves the files. A paste into the pane the files
-    /// already live in is reported instead of silently doing nothing: copying
-    /// within one folder needs a server-side copy this client does not have.
+    pub(crate) fn can_paste_into_slot(&self, target_slot: PaneSlot) -> bool {
+        if self.file_clipboard.is_empty() {
+            return false;
+        }
+        let Some(source_tab_id) = self.file_clipboard.source_tab_id() else {
+            return false;
+        };
+        let Some(source_tab) = self.state.find_tab(source_tab_id) else {
+            return false;
+        };
+        let Some(target_tab) = self.active_tab(target_slot) else {
+            return false;
+        };
+        if source_tab.id == target_tab.id {
+            return false;
+        }
+        match (source_tab.fs_side(), target_tab.fs_side()) {
+            (Some(FsSide::Local), Some(FsSide::Remote)) => {
+                connected_transfer_session(target_tab).is_some()
+            }
+            (Some(FsSide::Remote), Some(FsSide::Local)) => {
+                connected_transfer_session(source_tab).is_some()
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn paste_files(&mut self, cx: &mut Context<Self>) {
-        let side = self.focused_side;
+        let target_slot = self.state.focused_slot;
         if self.file_clipboard.is_empty() {
             self.show_status("Nothing to paste.".into(), cx);
             return;
         }
+        let Some(source_tab_id) = self.file_clipboard.source_tab_id() else {
+            self.show_status("Nothing to paste.".into(), cx);
+            return;
+        };
+        let Some(source_side) = self
+            .state
+            .find_tab(source_tab_id)
+            .and_then(|tab| tab.fs_side())
+        else {
+            self.show_status("The source tab is no longer open.".into(), cx);
+            return;
+        };
+        let Some(target_tab) = self.active_tab(target_slot) else {
+            return;
+        };
+        let target_tab_id = target_tab.id;
+        let Some(target_side) = target_tab.fs_side() else {
+            self.show_status(
+                "Open a folder or connect to a server before pasting.".into(),
+                cx,
+            );
+            return;
+        };
+        if source_tab_id == target_tab_id {
+            let message = if self.file_clipboard.source_slot() == Some(target_slot) {
+                "Those items are already in this folder. Copying within one folder is not supported yet."
+            } else {
+                "Those items are already in this tab. Copying within one folder is not supported yet."
+            };
+            self.show_status(message.into(), cx);
+            return;
+        }
         let copied = self.file_clipboard.paths().to_vec();
-        match side {
-            PaneSide::Remote => {
+        match (source_side, target_side) {
+            (FsSide::Local, FsSide::Remote) => {
                 let sources: Vec<LocalPath> = copied
                     .iter()
                     .filter_map(|path| match path {
@@ -1412,16 +1374,12 @@ impl crate::workspace::Workspace {
                     })
                     .collect();
                 if sources.is_empty() {
-                    self.show_status(
-                        "Those items are already in this folder. Copying within one folder is not supported yet."
-                            .into(),
-                        cx,
-                    );
+                    self.show_status("Nothing to paste.".into(), cx);
                     return;
                 }
-                self.begin_upload(sources, cx);
+                self.begin_upload_between(source_tab_id, target_tab_id, sources, cx);
             }
-            PaneSide::Local => {
+            (FsSide::Remote, FsSide::Local) => {
                 let sources: Vec<RemotePath> = copied
                     .iter()
                     .filter_map(|path| match path {
@@ -1430,29 +1388,39 @@ impl crate::workspace::Workspace {
                     })
                     .collect();
                 if sources.is_empty() {
-                    self.show_status(
-                        "Those items are already on your Mac. Copying within one folder is not supported yet."
-                            .into(),
-                        cx,
-                    );
+                    self.show_status("Nothing to paste.".into(), cx);
                     return;
                 }
-                self.begin_download(sources, cx);
+                self.begin_download_between(source_tab_id, target_tab_id, sources, cx);
+            }
+            (FsSide::Local, FsSide::Local) => {
+                self.show_status(
+                    "Local-to-local transfers aren’t supported yet. Paste into a connected server pane."
+                        .into(),
+                    cx,
+                );
+            }
+            (FsSide::Remote, FsSide::Remote) => {
+                self.show_status(
+                    "Server-to-server transfers aren’t supported yet. Paste into a local folder pane."
+                        .into(),
+                    cx,
+                );
             }
         }
     }
 
     pub(crate) fn toggle_selection_at(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         visible_index: usize,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.entry_path_at(side, visible_index, cx) else {
+        let Some(path) = self.entry_path_at(slot, visible_index) else {
             return;
         };
-        self.selection_anchor = Some(path.clone());
-        if let Some(tab) = self.active_tab_mut() {
+        self.pane_ui_mut(slot).selection_anchor = Some(path.clone());
+        if let Some(tab) = self.active_tab_mut(slot) {
             if let Some(position) = tab.selection.selected_paths.iter().position(|p| p == &path) {
                 tab.selection.selected_paths.remove(position);
             } else {
@@ -1464,37 +1432,38 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn on_row_clicked(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         index: usize,
         event: &ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Right clicks arrive as mouse-up events and open the native context
-        // menu (see `show_file_context_menu`); clicks here are left clicks.
-        self.focus_pane(side, window, cx);
+        self.focus_pane(slot, window, cx);
         if event.click_count() >= 2 {
-            self.open_entry_at(side, index, window, cx);
+            self.open_entry_at(slot, index, window, cx);
         } else {
             let modifiers = event.modifiers();
             if modifiers.shift {
-                self.extend_selection_to(side, index, cx);
+                self.extend_selection_to(slot, index, cx);
             } else if modifiers.platform || modifiers.secondary() {
-                self.toggle_selection_at(side, index, cx);
+                self.toggle_selection_at(slot, index, cx);
             } else {
-                self.select_index(side, index, cx);
+                self.select_index(slot, index, cx);
             }
         }
     }
 
-    /// Cancel an in-flight connect/reconnect (or host-key wait) from the
-    /// remote empty-state Cancel button.
-    pub(crate) fn cancel_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+    /// Cancel an in-flight connect/reconnect (or host-key wait) for `tab_id`.
+    pub(crate) fn cancel_connect_for_tab(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self.state.find_tab(tab_id).and_then(|tab| tab.remote()) else {
             return;
         };
-        let tab_id = tab.id;
-        match &tab.connection {
+        match &remote.connection {
             ConnectionState::AwaitingHostKey { request_id, .. } => {
                 let request_id = *request_id;
                 self.reject_host_key(request_id, window, cx);
@@ -1506,22 +1475,22 @@ impl crate::workspace::Workspace {
         if !self.send_command(AppCommand::DisconnectTab { tab_id }, cx) {
             return;
         }
-        if let Some(tab) = self.state.tabs.find_tab_mut(tab_id) {
+        if let Some(tab) = self.state.find_tab_mut(tab_id) {
             tab.disconnect(DisconnectReason::UserRequested);
-            tab.remote.entries.clear();
-            tab.remote.path = None;
-            tab.remote.is_refreshing = false;
-            tab.remote.error = None;
+            if let Some(remote) = tab.remote_mut() {
+                remote.pane.entries.clear();
+                remote.pane.path = None;
+                remote.pane.is_refreshing = false;
+                remote.pane.error = None;
+            }
         }
         self.drain_expired_modals();
-        self.focus_pane(self.focused_side, window, cx);
+        self.focus_pane(self.state.focused_slot, window, cx);
         cx.notify();
     }
 }
 
 impl crate::workspace::Workspace {
-    /// Copy a recent connection's `user@host:port` — the string a terminal or
-    /// another client needs — without opening the connection.
     pub(crate) fn copy_recent_endpoint(&mut self, recent_id: u64, cx: &mut Context<Self>) {
         let Some(endpoint) = cx
             .resources()
@@ -1537,14 +1506,10 @@ impl crate::workspace::Workspace {
         self.show_status(format!("Endpoint copied: {endpoint}").into(), cx);
     }
 
-    /// Remove one recent connection. The row disappears immediately; a stale
-    /// host the user mis-typed once does not follow them around.
     pub(crate) fn forget_recent_connection(&mut self, recent_id: u64, cx: &mut Context<Self>) {
         match cx.resources_mut().recents.forget(recent_id) {
             Ok(true) => {
                 self.show_status("Removed from Recent Connections.".into(), cx);
-                // The recents store is process-wide, so every window's Recent
-                // Connections list is stale now, not just this one.
                 cx.refresh_windows();
             }
             Ok(false) => {}
@@ -1559,12 +1524,7 @@ impl crate::workspace::Workspace {
     }
 }
 
-/// The divider between the local and remote panes.
-///
-/// The box is a few points wide — a wider gutter would cost a narrow window
-/// real space — and the drawn rule sits in the middle of it. The rest of the
-/// box is transparent but still grabbable, which is what makes a one-pixel
-/// line practical to hit.
+/// The divider between the left and right panes.
 pub(crate) fn render_pane_divider(theme: &macsftp_ui::Theme) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id("pane-divider")
@@ -1574,8 +1534,6 @@ pub(crate) fn render_pane_divider(theme: &macsftp_ui::Theme) -> gpui_kit::Statef
         .h_full()
         .relative()
         .cursor_col_resize()
-        // The rule sits in the middle of the divider's box; the rest of the
-        // box is transparent but still grabbable.
         .child(
             div()
                 .absolute()

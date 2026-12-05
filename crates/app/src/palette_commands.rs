@@ -6,12 +6,12 @@ use gpui_kit::Action;
 
 use crate::app_actions::{
     CancelAllTransfers, CloseTab, CopyPath, DeleteSelection, DownloadSelection, FilterPane,
-    FocusLocalPane, FocusRemotePane, GoToPath, NavigateBack, NavigateForward, NewFolder, NewTab,
-    OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings,
-    ParentDirectory, ReconnectTab, RefreshPane, RenameEntry, ShowAbout, ShowInFinder,
+    FocusLeftPane, FocusRightPane, GoToPath, MoveTabToOppositePane, NavigateBack, NavigateForward,
+    NewFolder, NewTab, OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry,
+    OpenSettings, ParentDirectory, ReconnectTab, RefreshPane, RenameEntry, ShowAbout, ShowInFinder,
     ShowTransferDrawer, SortByDateModifiedAscending, SortByDateModifiedDescending,
     SortByNameAscending, SortByNameDescending, SortBySizeAscending, SortBySizeDescending,
-    ToggleHiddenFiles, UploadEditedFile, UploadSelection,
+    SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection,
 };
 
 /// Coarse availability predicate for a palette entry.
@@ -20,7 +20,8 @@ pub enum PaletteWhen {
     Always,
     HasTabs,
     HasActiveTab,
-    ConnectedRemote,
+    FocusedRemoteConnected,
+    CanTransferBetweenPanes,
 }
 
 /// One command exposed in the command palette.
@@ -40,14 +41,15 @@ pub struct PaletteCommand {
 pub struct PaletteContext {
     pub has_tabs: bool,
     pub has_active_tab: bool,
-    pub remote_connected: bool,
+    pub focused_remote_connected: bool,
+    pub can_transfer_between_panes: bool,
 }
 
 static PALETTE_COMMANDS: &[PaletteCommand] = &[
     PaletteCommand {
         id: "NewTab",
-        title: "New Connection",
-        keywords: &["connection", "open", "connect", "tab", "new tab"],
+        title: "New Tab",
+        keywords: &["connection", "open", "connect", "tab", "new tab", "local"],
         keybinding: Some("⌘T"),
         when: PaletteWhen::Always,
         action: || Box::new(NewTab),
@@ -61,6 +63,22 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: || Box::new(CloseTab),
     },
     PaletteCommand {
+        id: "MoveTabToOppositePane",
+        title: "Move Tab to Opposite Pane",
+        keywords: &["move", "tab", "pane", "left", "right", "opposite"],
+        keybinding: None,
+        when: PaletteWhen::HasActiveTab,
+        action: || Box::new(MoveTabToOppositePane),
+    },
+    PaletteCommand {
+        id: "SwapActiveTabs",
+        title: "Swap Active Tabs",
+        keywords: &["swap", "panes", "tabs", "flip", "left", "right"],
+        keybinding: None,
+        when: PaletteWhen::HasActiveTab,
+        action: || Box::new(SwapActiveTabs),
+    },
+    PaletteCommand {
         id: "RefreshPane",
         title: "Refresh",
         keywords: &["reload", "update", "list"],
@@ -69,20 +87,27 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: || Box::new(RefreshPane),
     },
     PaletteCommand {
-        id: "FocusLocalPane",
-        title: "Select Local Files",
-        keywords: &["left", "local", "side", "focus local pane"],
+        id: "FocusLeftPane",
+        title: "Focus Left Pane",
+        keywords: &["left", "pane", "local", "side", "focus left pane"],
         keybinding: Some("⌘1"),
         when: PaletteWhen::HasActiveTab,
-        action: || Box::new(FocusLocalPane),
+        action: || Box::new(FocusLeftPane),
     },
     PaletteCommand {
-        id: "FocusRemotePane",
-        title: "Select Server Files",
-        keywords: &["right", "remote", "side", "server", "focus remote pane"],
+        id: "FocusRightPane",
+        title: "Focus Right Pane",
+        keywords: &[
+            "right",
+            "pane",
+            "remote",
+            "side",
+            "server",
+            "focus right pane",
+        ],
         keybinding: Some("⌘2"),
         when: PaletteWhen::HasActiveTab,
-        action: || Box::new(FocusRemotePane),
+        action: || Box::new(FocusRightPane),
     },
     PaletteCommand {
         id: "OpenSelectedEntry",
@@ -93,11 +118,19 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         action: || Box::new(OpenSelectedEntry),
     },
     PaletteCommand {
+        id: "TransferSelection",
+        title: "Transfer to Opposite Pane",
+        keywords: &["transfer", "upload", "download", "send", "copy", "opposite"],
+        keybinding: None,
+        when: PaletteWhen::CanTransferBetweenPanes,
+        action: || Box::new(TransferSelection),
+    },
+    PaletteCommand {
         id: "UploadSelection",
         title: "Upload",
         keywords: &["put", "send", "transfer", "upload selection"],
         keybinding: Some("⌘U"),
-        when: PaletteWhen::HasActiveTab,
+        when: PaletteWhen::CanTransferBetweenPanes,
         action: || Box::new(UploadSelection),
     },
     PaletteCommand {
@@ -105,7 +138,7 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Upload Edited File",
         keywords: &["upload", "edit", "save", "remote edit", "changes"],
         keybinding: Some("⌘⇧U"),
-        when: PaletteWhen::ConnectedRemote,
+        when: PaletteWhen::FocusedRemoteConnected,
         action: || Box::new(UploadEditedFile),
     },
     PaletteCommand {
@@ -113,7 +146,7 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Download",
         keywords: &["get", "receive", "transfer", "download selection"],
         keybinding: Some("⌘D"),
-        when: PaletteWhen::ConnectedRemote,
+        when: PaletteWhen::CanTransferBetweenPanes,
         action: || Box::new(DownloadSelection),
     },
     PaletteCommand {
@@ -375,7 +408,8 @@ fn when_matches(when: PaletteWhen, ctx: &PaletteContext) -> bool {
         PaletteWhen::Always => true,
         PaletteWhen::HasTabs => ctx.has_tabs,
         PaletteWhen::HasActiveTab => ctx.has_active_tab,
-        PaletteWhen::ConnectedRemote => ctx.remote_connected,
+        PaletteWhen::FocusedRemoteConnected => ctx.focused_remote_connected,
+        PaletteWhen::CanTransferBetweenPanes => ctx.can_transfer_between_panes,
     }
 }
 
@@ -398,9 +432,10 @@ mod tests {
         let ctx = PaletteContext {
             has_tabs: true,
             has_active_tab: true,
-            remote_connected: false,
+            focused_remote_connected: false,
+            can_transfer_between_panes: false,
         };
-        let hits = filter_palette_commands("new con", &ctx);
+        let hits = filter_palette_commands("new ta", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewTab"));
     }
 
@@ -409,10 +444,13 @@ mod tests {
         let ctx = PaletteContext {
             has_tabs: false,
             has_active_tab: false,
-            remote_connected: false,
+            focused_remote_connected: false,
+            can_transfer_between_panes: false,
         };
         let hits = filter_palette_commands("download", &ctx);
         assert!(!hits.iter().any(|c| c.id == "DownloadSelection"));
+        let edited_hits = filter_palette_commands("edited", &ctx);
+        assert!(!edited_hits.iter().any(|c| c.id == "UploadEditedFile"));
     }
 
     #[test]
@@ -420,13 +458,15 @@ mod tests {
         let ctx = PaletteContext {
             has_tabs: true,
             has_active_tab: false,
-            remote_connected: false,
+            focused_remote_connected: false,
+            can_transfer_between_panes: false,
         };
         let hits = filter_palette_commands("", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewTab"));
         assert!(hits.iter().any(|c| c.id == "CloseTab"));
         assert!(!hits.iter().any(|c| c.id == "RefreshPane"));
         assert!(!hits.iter().any(|c| c.id == "DownloadSelection"));
+        assert!(!hits.iter().any(|c| c.id == "TransferSelection"));
     }
 
     #[test]
@@ -434,7 +474,8 @@ mod tests {
         let ctx = PaletteContext {
             has_tabs: true,
             has_active_tab: true,
-            remote_connected: true,
+            focused_remote_connected: true,
+            can_transfer_between_panes: true,
         };
         let hits = filter_palette_commands("mkdir", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewFolder"));
@@ -451,10 +492,13 @@ mod tests {
         let required = [
             ("NewTab", Some("⌘T")),
             ("CloseTab", Some("⌘W")),
+            ("MoveTabToOppositePane", None),
+            ("SwapActiveTabs", None),
             ("RefreshPane", Some("⌘R")),
-            ("FocusLocalPane", Some("⌘1")),
-            ("FocusRemotePane", Some("⌘2")),
+            ("FocusLeftPane", Some("⌘1")),
+            ("FocusRightPane", Some("⌘2")),
             ("OpenSelectedEntry", Some("↩")),
+            ("TransferSelection", None),
             ("UploadSelection", Some("⌘U")),
             ("UploadEditedFile", Some("⌘⇧U")),
             ("DownloadSelection", Some("⌘D")),
@@ -506,7 +550,7 @@ mod tests {
         // Path-bar / status-bar tooltips (Task 5 discoverability) must show the
         // same chords as palette rows. Keep this table in sync with render.rs.
         let cases = [
-            ("New Connection", "NewTab", "New Connection (⌘T)"),
+            ("New Tab", "NewTab", "New Tab (⌘T)"),
             ("Refresh", "RefreshPane", "Refresh (⌘R)"),
             ("Up One Level", "ParentDirectory", "Up One Level (⌘↑)"),
             ("Back", "NavigateBack", "Back (⌘[)"),

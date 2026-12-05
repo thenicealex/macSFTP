@@ -161,6 +161,9 @@ fn dispatch_process_event(event: ProcessEvent, cx: &mut App) -> bool {
             false
         }
         ProcessEvent::ResidualTempCleared { transfer_id, path } => {
+            cx.resources_mut()
+                .in_flight_residual_cleanups
+                .remove(&(transfer_id, path.clone()));
             if let Err(error) = cx
                 .resources_mut()
                 .residual_temps
@@ -205,7 +208,7 @@ fn dispatch_transfer_event(event: &TransferEvent, cx: &mut App) {
 /// Feed one event through the same routing path as production. Tests use this
 /// to drive process- and window-owned events without a live runtime.
 #[cfg(test)]
-fn dispatch_event(event: AppEvent, cx: &mut App) {
+pub(crate) fn dispatch_event(event: AppEvent, cx: &mut App) {
     dispatch_events_batch(std::iter::once(event), cx);
 }
 
@@ -1016,8 +1019,11 @@ mod tests {
             .add_window(|window, cx| Workspace::new(client, WindowSessionId(1), None, window, cx));
         window
             .update(cx, |workspace, _window, _cx| {
-                let tab = workspace.active_tab_mut().expect("window opens with a tab");
-                tab.remote.entries = vec![RemoteEntry {
+                let tab = workspace
+                    .left_tab_mut()
+                    .expect("window opens with TabId(1) on left");
+                tab.switch_to_remote("srv".to_string(), false);
+                tab.remote_mut().expect("remote tab").pane.entries = vec![RemoteEntry {
                     name: "a.txt".to_string(),
                     path: RemotePath::new("/srv/a.txt"),
                     kind: FileKind::File,
@@ -1545,9 +1551,12 @@ mod tests {
             .add_window(|window, cx| Workspace::new(client, WindowSessionId(1), None, window, cx));
         window
             .update(cx, |workspace, _window, _cx| {
-                let tab = workspace.active_tab_mut().expect("window opens with a tab");
+                let tab = workspace
+                    .left_tab_mut()
+                    .expect("window opens with TabId(1) on left");
+                tab.switch_to_remote("srv".to_string(), false);
                 tab.session_epoch = epoch;
-                tab.connection = ConnectionState::Connected {
+                tab.remote_mut().expect("remote tab").connection = ConnectionState::Connected {
                     session_id: SessionId(1),
                     session_epoch: epoch,
                     connected_at: Timestamp::from_secs_since_epoch(1),
@@ -1897,9 +1906,10 @@ mod tests {
         });
         other
             .update(cx, |workspace, _window, _cx| {
-                let tab = workspace.active_tab_mut().expect("window opens with a tab");
+                let tab = workspace.left_tab_mut().expect("window opens with a tab");
+                tab.switch_to_remote("srv".to_string(), false);
                 tab.session_epoch = 1;
-                tab.connection = ConnectionState::Connected {
+                tab.remote_mut().expect("remote tab").connection = ConnectionState::Connected {
                     session_id: SessionId(1),
                     session_epoch: 1,
                     connected_at: Timestamp::from_secs_since_epoch(1),
@@ -2444,15 +2454,23 @@ mod reload_tests {
             .add_window(|window, cx| Workspace::new(client, WindowSessionId(1), None, window, cx));
         window
             .update(cx, |workspace, _window, _cx| {
-                let tab = workspace.active_tab_mut().expect("window opens with a tab");
-                tab.session_epoch = 1;
-                tab.connection = ConnectionState::Connected {
+                let left = workspace
+                    .left_tab_mut()
+                    .expect("window opens with a left tab");
+                left.local_mut().expect("left tab is local").path =
+                    Some(LocalPath::new("/tmp/dest"));
+                let right = workspace
+                    .right_tab_mut()
+                    .expect("window opens with a right tab");
+                right.switch_to_remote("srv".to_string(), false);
+                right.session_epoch = 1;
+                let remote = right.remote_mut().expect("right tab is remote");
+                remote.connection = ConnectionState::Connected {
                     session_id: SessionId(1),
                     session_epoch: 1,
                     connected_at: Timestamp::from_secs_since_epoch(1),
                 };
-                tab.remote.path = Some(RemotePath::new("/srv"));
-                tab.local.path = Some(LocalPath::new("/tmp/dest"));
+                remote.pane.path = Some(RemotePath::new("/srv"));
             })
             .expect("seed pane paths");
         (window, channels)
@@ -2549,7 +2567,12 @@ mod reload_tests {
         let (window, channels) = connected_window(cx);
         window
             .update(cx, |workspace, _window, _cx| {
-                workspace.active_tab_mut().expect("tab").local.path = Some(destination.clone());
+                workspace
+                    .left_tab_mut()
+                    .expect("left tab")
+                    .local_mut()
+                    .expect("local tab")
+                    .path = Some(destination.clone());
             })
             .expect("point the local pane at the fixture");
         start_plan(
@@ -2576,9 +2599,10 @@ mod reload_tests {
         window
             .read_with(cx, |workspace, _cx| {
                 let names: Vec<&str> = workspace
-                    .active_tab()
-                    .expect("tab")
-                    .local
+                    .left_tab()
+                    .expect("left tab")
+                    .local()
+                    .expect("local tab")
                     .entries
                     .iter()
                     .map(|entry| entry.name.as_str())
@@ -2775,9 +2799,13 @@ mod reload_tests {
         let background_tab = window
             .update(cx, |workspace, _window, cx| {
                 let tab_id = cx.resources().next_tab_id();
-                let mut tab = macsftp_core::TabState::new(tab_id, "background");
-                tab.local.path = Some(destination_dir.clone());
-                workspace.open_tab_for_test(tab);
+                let tab = macsftp_core::PaneTabState::new_local(
+                    tab_id,
+                    "background",
+                    Some(destination_dir.clone()),
+                    false,
+                );
+                workspace.open_tab_in_for_test(macsftp_core::PaneSlot::Left, tab);
                 tab_id
             })
             .expect("add the background tab");
@@ -2815,7 +2843,8 @@ mod reload_tests {
                     .tab_for_test(background_tab)
                     .expect("background tab");
                 assert!(
-                    tab.local
+                    tab.local()
+                        .expect("background local tab")
                         .entries
                         .iter()
                         .any(|entry| entry.name == "landed.txt"),
@@ -3099,22 +3128,26 @@ mod reload_tests {
         let (tab_a, tab_b) = window
             .update(cx, |workspace, _window, cx| {
                 let tab_a_id = {
-                    let tab = workspace.active_tab_mut().expect("window opens with a tab");
-                    tab.remote.path = Some(RemotePath::new("/tmp"));
-                    tab.connection_key = Some(Box::new(key_a.clone()));
+                    let tab = workspace
+                        .right_tab_mut()
+                        .expect("window opens with a remote right tab");
+                    let remote = tab.remote_mut().expect("right tab is remote");
+                    remote.pane.path = Some(RemotePath::new("/tmp"));
+                    remote.connection_key = Some(Box::new(key_a.clone()));
                     tab.id
                 };
                 let tab_b_id = cx.resources().next_tab_id();
-                let mut tab_b = macsftp_core::TabState::new(tab_b_id, "server-b");
+                let mut tab_b = macsftp_core::PaneTabState::new_remote(tab_b_id, "server-b", false);
                 tab_b.session_epoch = 1;
-                tab_b.connection = ConnectionState::Connected {
+                let remote_b = tab_b.remote_mut().expect("server-b is remote");
+                remote_b.connection = ConnectionState::Connected {
                     session_id: SessionId(2),
                     session_epoch: 1,
                     connected_at: Timestamp::from_secs_since_epoch(1),
                 };
-                tab_b.connection_key = Some(Box::new(key_b.clone()));
-                tab_b.remote.path = Some(RemotePath::new("/tmp"));
-                workspace.open_tab_for_test(tab_b);
+                remote_b.connection_key = Some(Box::new(key_b.clone()));
+                remote_b.pane.path = Some(RemotePath::new("/tmp"));
+                workspace.open_tab_in_for_test(macsftp_core::PaneSlot::Right, tab_b);
                 (tab_a_id, tab_b_id)
             })
             .expect("seed two server tabs");

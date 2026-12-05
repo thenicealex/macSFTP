@@ -2,11 +2,11 @@ use std::collections::HashSet;
 
 use gpui_kit::base::input::InputEvent;
 use gpui_kit::{Context, ElementId, IntoElement, Window};
-use macsftp_core::ConflictRequestId;
+use macsftp_core::{ConflictRequestId, PaneSlot};
 use macsftp_ui::{PlainInput, plain_text_field};
 
 use super::profiles::SettingsSection;
-use super::{PaneSide, Workspace, WorkspaceSurface};
+use super::{Workspace, WorkspaceSurface};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TextInputTarget {
@@ -15,8 +15,8 @@ pub(crate) enum TextInputTarget {
     ConflictRename(ConflictRequestId),
     InlineEdit,
     CommandPalette,
-    LocalFilter,
-    RemoteFilter,
+    LeftFilter,
+    RightFilter,
 }
 
 impl Workspace {
@@ -59,14 +59,14 @@ impl Workspace {
                 "Find an action…",
             ));
         }
-        for (side, target) in [
-            (PaneSide::Local, TextInputTarget::LocalFilter),
-            (PaneSide::Remote, TextInputTarget::RemoteFilter),
+        for (slot, target) in [
+            (PaneSlot::Left, TextInputTarget::LeftFilter),
+            (PaneSlot::Right, TextInputTarget::RightFilter),
         ] {
-            if self.pane_filter(side).explicit_focus {
+            if self.pane_filter(slot).explicit_focus {
                 drafts.push((
                     target,
-                    self.pane_filter(side).input.value().to_string(),
+                    self.pane_filter(slot).input.value().to_string(),
                     "Filter by name…",
                 ));
             }
@@ -123,14 +123,13 @@ impl Workspace {
                                         workspace.palette.input.set_value(value);
                                         workspace.palette.selected = 0;
                                     }
-                                    TextInputTarget::LocalFilter
-                                    | TextInputTarget::RemoteFilter => {
-                                        let side = if target == TextInputTarget::LocalFilter {
-                                            PaneSide::Local
+                                    TextInputTarget::LeftFilter | TextInputTarget::RightFilter => {
+                                        let slot = if target == TextInputTarget::LeftFilter {
+                                            PaneSlot::Left
                                         } else {
-                                            PaneSide::Remote
+                                            PaneSlot::Right
                                         };
-                                        let filter = workspace.pane_filter_mut(side);
+                                        let filter = workspace.pane_filter_mut(slot);
                                         if filter.explicit_focus {
                                             filter.input.set_value(value.clone());
                                             filter.query = value;
