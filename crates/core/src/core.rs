@@ -1026,17 +1026,20 @@ impl<'a> IdMatcher<'a> {
 }
 
 fn plan_has_child(plan: &TransferPlan, transfer_id: TransferId) -> bool {
-    if plan.child_jobs.is_empty() {
+    let Some(&first) = plan.child_jobs.first() else {
         return false;
-    }
-    let first = plan.child_jobs[0];
-    let last = plan.child_jobs[plan.child_jobs.len() - 1];
-    if first <= last
-        && transfer_id >= first
-        && transfer_id <= last
-        && plan.child_jobs.binary_search(&transfer_id).is_ok()
-    {
-        return true;
+    };
+    let Some(&last) = plan.child_jobs.last() else {
+        return false;
+    };
+    // Plans built through `TransferStore::apply_event` keep `child_jobs`
+    // strictly sorted, so both hits and misses resolve in O(log K) without
+    // falling back to an O(K) linear scan when multiple plans interleave.
+    if first <= last {
+        if transfer_id < first || transfer_id > last {
+            return false;
+        }
+        return plan.child_jobs.binary_search(&transfer_id).is_ok();
     }
     plan.child_jobs.contains(&transfer_id)
 }
@@ -1162,6 +1165,7 @@ impl TransferStore {
                     };
                     if !to_add.is_empty() {
                         plan.child_jobs.extend(to_add);
+                        plan.child_jobs.sort_unstable();
                         changed = true;
                     }
                 }
@@ -1660,12 +1664,27 @@ impl TransferStore {
         if !used_fast_path {
             any_failed = false;
             finished = 0;
-            let matcher = IdMatcher::new(&self.plans[plan_index].child_jobs);
-            for job in self.jobs.iter().rev() {
-                if !matcher.contains(job.id) {
-                    continue;
+            // Probe the first child before scanning in reverse so both forward
+            // (1..=N) and reverse (N..=1) completion orders reject in O(log N)
+            // without constructing an O(K) IdMatcher on every completion.
+            if let Some(&first_id) = self.plans[plan_index].child_jobs.first() {
+                let Some(first_idx) = self.find_job_index(first_id) else {
+                    return false;
+                };
+                if !matches!(
+                    self.jobs[first_idx].state,
+                    TransferState::Completed
+                        | TransferState::Skipped
+                        | TransferState::Failed { .. }
+                ) {
+                    return false;
                 }
-                match job.state {
+            }
+            for &child_id in self.plans[plan_index].child_jobs.iter().rev() {
+                let Some(job_index) = self.find_job_index(child_id) else {
+                    return false;
+                };
+                match self.jobs[job_index].state {
                     TransferState::Completed | TransferState::Skipped => finished += 1,
                     TransferState::Failed { .. } => {
                         any_failed = true;
@@ -1702,8 +1721,8 @@ impl TransferStore {
             (TransferPlanState::Completed, TransferState::Completed)
         };
         self.plans[plan_index].state = plan_state;
-        if let Some(root_job) = self.jobs.iter_mut().find(|job| job.id == root_job_id) {
-            root_job.state = root_state;
+        if let Some(root_index) = self.find_job_index(root_job_id) {
+            self.jobs[root_index].state = root_state;
         }
         self.just_finished_plan = Some(plan_id);
         true
@@ -2231,10 +2250,56 @@ impl FileEntryFields for RemoteEntry {
 /// (when enabled), then the selected field in the selected direction,
 /// with the full path as a stable tie-break.
 pub fn sort_entries<E: FileEntryFields>(entries: &mut [E], sort: &FileSort) {
-    entries.sort_by(|a, b| compare_entries(a, b, sort));
+    if entries.len() <= 1 {
+        return;
+    }
+    if entries.iter().all(|entry| entry.entry_name().is_ascii()) {
+        entries.sort_by(|a, b| compare_entries_ascii(a, b, sort));
+        return;
+    }
+    // Precompute lowercase keys once into a single flat buffer so non-ASCII
+    // directories do not re-run `chars().flat_map(char::to_lowercase)` O(N log N)
+    // times inside the comparator. UTF-8 byte order is identical to Unicode
+    // scalar (`char`) order, preserving exact equivalence with `compare_names`.
+    let total_bytes: usize = entries.iter().map(|entry| entry.entry_name().len()).sum();
+    let mut lower_buf = String::with_capacity(total_bytes);
+    let mut ranges = Vec::with_capacity(entries.len());
+    for entry in entries.iter() {
+        let start = lower_buf.len();
+        let name = entry.entry_name();
+        if name.is_ascii() {
+            lower_buf.push_str(name);
+            lower_buf[start..].make_ascii_lowercase();
+        } else {
+            for ch in name.chars() {
+                for lower in ch.to_lowercase() {
+                    lower_buf.push(lower);
+                }
+            }
+        }
+        ranges.push((start, lower_buf.len()));
+    }
+
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&ai, &bi| {
+        let (a_start, a_end) = ranges[ai];
+        let (b_start, b_end) = ranges[bi];
+        compare_entries_with_lower(
+            &entries[ai],
+            &lower_buf[a_start..a_end],
+            &entries[bi],
+            &lower_buf[b_start..b_end],
+            sort,
+        )
+    });
+    apply_permutation(entries, order);
 }
 
-fn compare_entries<E: FileEntryFields>(a: &E, b: &E, sort: &FileSort) -> std::cmp::Ordering {
+fn compare_entries_ascii<E: FileEntryFields>(
+    a: &E,
+    b: &E,
+    sort: &FileSort,
+) -> std::cmp::Ordering {
     use std::cmp::Ordering;
 
     if sort.directories_first {
@@ -2248,19 +2313,19 @@ fn compare_entries<E: FileEntryFields>(a: &E, b: &E, sort: &FileSort) -> std::cm
     }
 
     let field_ordering = match sort.field {
-        FileSortField::Name => compare_names(a.entry_name(), b.entry_name()),
+        FileSortField::Name => compare_names_ascii(a.entry_name(), b.entry_name()),
         FileSortField::Kind => kind_rank(a.entry_kind())
             .cmp(&kind_rank(b.entry_kind()))
-            .then_with(|| compare_names(a.entry_name(), b.entry_name())),
+            .then_with(|| compare_names_ascii(a.entry_name(), b.entry_name())),
         FileSortField::Size => a
             .entry_size()
             .cmp(&b.entry_size())
-            .then_with(|| compare_names(a.entry_name(), b.entry_name())),
+            .then_with(|| compare_names_ascii(a.entry_name(), b.entry_name())),
         FileSortField::ModifiedAt => a
             .entry_modified_at()
             .map(|timestamp| timestamp.0)
             .cmp(&b.entry_modified_at().map(|timestamp| timestamp.0))
-            .then_with(|| compare_names(a.entry_name(), b.entry_name())),
+            .then_with(|| compare_names_ascii(a.entry_name(), b.entry_name())),
     };
 
     let directed = match sort.direction {
@@ -2271,21 +2336,76 @@ fn compare_entries<E: FileEntryFields>(a: &E, b: &E, sort: &FileSort) -> std::cm
     directed.then_with(|| a.entry_path_str().cmp(b.entry_path_str()))
 }
 
-/// Case-insensitive name comparison with a case-sensitive fallback so
-/// `README` and `readme` still order deterministically.
-///
-/// Has an ASCII fast path to avoid heap allocations on the common case
-/// where filenames are pure ASCII.
-fn compare_names(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        let a_iter = a.bytes().map(|b| b.to_ascii_lowercase());
-        let b_iter = b.bytes().map(|b| b.to_ascii_lowercase());
-        a_iter.cmp(b_iter).then_with(|| a.cmp(b))
-    } else {
-        let a_iter = a.chars().flat_map(char::to_lowercase);
-        let b_iter = b.chars().flat_map(char::to_lowercase);
-        a_iter.cmp(b_iter).then_with(|| a.cmp(b))
+fn compare_entries_with_lower<E: FileEntryFields>(
+    a: &E,
+    a_lower: &str,
+    b: &E,
+    b_lower: &str,
+    sort: &FileSort,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+
+    if sort.directories_first {
+        let a_is_dir = a.entry_kind() == FileKind::Directory;
+        let b_is_dir = b.entry_kind() == FileKind::Directory;
+        match (a_is_dir, b_is_dir) {
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            _ => {}
+        }
     }
+
+    let cmp_name = || {
+        a_lower
+            .cmp(b_lower)
+            .then_with(|| a.entry_name().cmp(b.entry_name()))
+    };
+    let field_ordering = match sort.field {
+        FileSortField::Name => cmp_name(),
+        FileSortField::Kind => kind_rank(a.entry_kind())
+            .cmp(&kind_rank(b.entry_kind()))
+            .then_with(cmp_name),
+        FileSortField::Size => a.entry_size().cmp(&b.entry_size()).then_with(cmp_name),
+        FileSortField::ModifiedAt => a
+            .entry_modified_at()
+            .map(|timestamp| timestamp.0)
+            .cmp(&b.entry_modified_at().map(|timestamp| timestamp.0))
+            .then_with(cmp_name),
+    };
+
+    let directed = match sort.direction {
+        SortDirection::Ascending => field_ordering,
+        SortDirection::Descending => field_ordering.reverse(),
+    };
+
+    directed.then_with(|| a.entry_path_str().cmp(b.entry_path_str()))
+}
+
+fn apply_permutation<T>(slice: &mut [T], mut perm: Vec<usize>) {
+    for i in 0..perm.len() {
+        if perm[i] == i {
+            continue;
+        }
+        let mut current = i;
+        loop {
+            let next = perm[current];
+            perm[current] = current;
+            if next == i {
+                break;
+            }
+            slice.swap(current, next);
+            current = next;
+        }
+    }
+}
+
+/// Case-insensitive ASCII name comparison with a case-sensitive fallback so
+/// `README` and `readme` still order deterministically without heap allocation.
+#[inline]
+fn compare_names_ascii(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_iter = a.bytes().map(|byte| byte.to_ascii_lowercase());
+    let b_iter = b.bytes().map(|byte| byte.to_ascii_lowercase());
+    a_iter.cmp(b_iter).then_with(|| a.cmp(b))
 }
 
 fn kind_rank(kind: FileKind) -> u8 {

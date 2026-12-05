@@ -352,6 +352,54 @@ proptest! {
                 }
             }
         }
+
+        // Exact equivalence against unoptimized Unicode char-iterator reference comparator
+        let mut reference = after_first.clone();
+        reference.reverse();
+        reference.sort_by(|a, b| {
+            use std::cmp::Ordering;
+            if sort.directories_first {
+                match (a.kind == FileKind::Directory, b.kind == FileKind::Directory) {
+                    (true, false) => return Ordering::Less,
+                    (false, true) => return Ordering::Greater,
+                    _ => {}
+                }
+            }
+            let cmp_name = |x: &str, y: &str| {
+                x.chars()
+                    .flat_map(char::to_lowercase)
+                    .cmp(y.chars().flat_map(char::to_lowercase))
+                    .then_with(|| x.cmp(y))
+            };
+            let kind_rank = |k: FileKind| match k {
+                FileKind::Directory => 0u8,
+                FileKind::File => 1,
+                FileKind::Symlink => 2,
+                FileKind::Other => 3,
+                FileKind::Unknown => 4,
+            };
+            let field_ord = match sort.field {
+                FileSortField::Name => cmp_name(&a.name, &b.name),
+                FileSortField::Kind => kind_rank(a.kind)
+                    .cmp(&kind_rank(b.kind))
+                    .then_with(|| cmp_name(&a.name, &b.name)),
+                FileSortField::Size => a
+                    .size
+                    .cmp(&b.size)
+                    .then_with(|| cmp_name(&a.name, &b.name)),
+                FileSortField::ModifiedAt => a
+                    .modified_at
+                    .map(|t| t.0)
+                    .cmp(&b.modified_at.map(|t| t.0))
+                    .then_with(|| cmp_name(&a.name, &b.name)),
+            };
+            let directed = match sort.direction {
+                SortDirection::Ascending => field_ord,
+                SortDirection::Descending => field_ord.reverse(),
+            };
+            directed.then_with(|| a.path.as_str().cmp(b.path.as_str()))
+        });
+        prop_assert_eq!(&after_first, &reference);
     }
 }
 
