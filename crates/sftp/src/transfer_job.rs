@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use macsftp_core::{
-    AppEvent, ConflictDecision, ConflictPolicy, ConflictRequestId, ErrorCode, LocalPath,
-    RemotePath, RenameStrategy, ResidualTempRecord, StartTransferCommand, Timestamp,
+    AppEvent, ConflictDecision, ConflictPolicy, ConflictRequestId, ConnectionKey, ErrorCode,
+    LocalPath, RemotePath, RenameStrategy, ResidualTempRecord, StartTransferCommand, Timestamp,
     TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferId, TransferJob,
     TransferPlanId, TransferPlanProgress, TransferProgress, TransferSnapshot, TransferState,
     TransferWarning, UserFacingError, is_bidi_or_control,
@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use tracing::warn;
 
-use crate::transfer_planner::PLAN_PROGRESS_BATCH_SIZE;
+use crate::transfer_planner::{PLAN_PROGRESS_BATCH_SIZE, is_same_or_descendant_path};
 
 use crate::session_actor::sftp_status_guidance;
 
@@ -158,6 +158,20 @@ impl PlanTransferFacts {
             *guard = Some(root);
         }
     }
+
+    pub(crate) fn directory_verified(&self, path: &str) -> bool {
+        self.verified_directories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(path)
+    }
+
+    pub(crate) fn mark_directory_verified(&self, path: String) {
+        self.verified_directories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path);
+    }
 }
 
 pub(crate) struct TransferSessionSlot {
@@ -290,9 +304,11 @@ pub(crate) async fn open_transfer_session(
     ))
 }
 
-/// Stream a remote download plan from a dedicated SFTP channel. Planning
-/// needs remote metadata, but it must not monopolize the browsing channel:
-/// each discovered entry becomes a child job before recursion continues.
+/// Stream a remote download or remote-to-remote transfer plan from a dedicated
+/// SFTP channel on the source server. Planning needs remote metadata, but it
+/// must not monopolize the browsing channel: each discovered entry becomes a
+/// child job before recursion continues.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn plan_remote_download(
     sftp: SftpSession,
     command: StartTransferCommand,
@@ -301,6 +317,7 @@ pub(crate) async fn plan_remote_download(
     next_transfer_id: Arc<AtomicU64>,
     event_tx: flume::Sender<AppEvent>,
     cancel: CancellationToken,
+    source_connection_key: Option<ConnectionKey>,
 ) -> Option<Vec<TransferJob>> {
     let sftp = Arc::new(sftp);
     let mut planner = RemoteDownloadPlanner {
@@ -310,6 +327,7 @@ pub(crate) async fn plan_remote_download(
         next_transfer_id,
         event_tx,
         cancel,
+        source_connection_key,
         planned_count: 0,
         total_bytes: Some(0),
         child_jobs: Vec::new(),
@@ -335,6 +353,7 @@ struct RemoteDownloadPlanner {
     next_transfer_id: Arc<AtomicU64>,
     event_tx: flume::Sender<AppEvent>,
     cancel: CancellationToken,
+    source_connection_key: Option<ConnectionKey>,
     planned_count: usize,
     total_bytes: Option<u64>,
     child_jobs: Vec<TransferJob>,
@@ -344,36 +363,69 @@ struct RemoteDownloadPlanner {
 impl RemoteDownloadPlanner {
     async fn plan(&mut self, sftp: &Arc<SftpSession>) -> Result<(), UserFacingError> {
         self.ensure_not_cancelled()?;
-        if self.command.direction != TransferDirection::Download {
+        if !matches!(
+            self.command.direction,
+            TransferDirection::Download | TransferDirection::RemoteTransfer
+        ) {
             return Err(UserFacingError::new(
                 ErrorCode::Unknown,
-                "Invalid download plan",
-                "The requested transfer is not a download.",
+                "Invalid remote transfer plan",
+                "The requested transfer does not start from a remote server.",
             ));
         }
         if self.command.sources.len() != 1 {
             return Err(UserFacingError::new(
                 ErrorCode::Unknown,
-                "Choose one download source",
+                "Choose one remote source",
                 "Select one remote file or directory and try again.",
             ));
         }
         let Some(TransferEndpoint::Remote(source)) = self.command.sources.first().cloned() else {
             return Err(UserFacingError::new(
                 ErrorCode::Unknown,
-                "Invalid download source",
-                "Downloads require a remote file or directory.",
+                "Invalid remote source",
+                "This transfer requires a remote file or directory.",
             ));
         };
-        let TransferEndpoint::Local(destination) = self.command.destination.clone() else {
-            return Err(UserFacingError::new(
-                ErrorCode::Unknown,
-                "Invalid download destination",
-                "Downloads require a local destination.",
-            ));
-        };
+        let destination = self.command.destination.clone();
+        match (self.command.direction, &destination) {
+            (TransferDirection::Download, TransferEndpoint::Local(_))
+            | (TransferDirection::RemoteTransfer, TransferEndpoint::Remote(_)) => {}
+            (TransferDirection::Download, _) => {
+                return Err(UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Invalid download destination",
+                    "Downloads require a local destination.",
+                ));
+            }
+            _ => {
+                return Err(UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Invalid remote destination",
+                    "Server-to-server transfers require a remote destination.",
+                ));
+            }
+        }
         let metadata = self.metadata(sftp, &source).await?;
         if metadata.file_type() == SftpFileType::Dir {
+            if self.command.direction == TransferDirection::RemoteTransfer
+                && let TransferEndpoint::Remote(dest_remote) = &destination
+            {
+                let same_server = self.source_connection_key.as_ref().is_some_and(|src_key| {
+                    self.command
+                        .destination_remote
+                        .as_ref()
+                        .and_then(|target| target.connection_key.as_ref())
+                        .is_some_and(|dst_key| dst_key == src_key)
+                });
+                if same_server && is_same_or_descendant_remote_path(&source, dest_remote) {
+                    return Err(UserFacingError::new(
+                        ErrorCode::Unknown,
+                        "Cannot Copy Folder Into Itself",
+                        "The destination folder is the same as or inside the folder you are copying. Choose a different destination folder.",
+                    ));
+                }
+            }
             self.emit_child(source.clone(), destination.clone(), Some(0))
                 .await?;
             self.plan_directory(sftp, &source, &destination).await
@@ -386,7 +438,7 @@ impl RemoteDownloadPlanner {
         &mut self,
         sftp: &Arc<SftpSession>,
         root: &RemotePath,
-        destination_root: &LocalPath,
+        destination_root: &TransferEndpoint,
     ) -> Result<(), UserFacingError> {
         let mut pending_directories = vec![root.clone()];
         let mut in_flight = tokio::task::JoinSet::new();
@@ -426,7 +478,7 @@ impl RemoteDownloadPlanner {
                             }
                             return Err(UserFacingError::new(
                                 ErrorCode::Unknown,
-                                "Download Preparation Failed",
+                                "Transfer Preparation Failed",
                                 "The directory listing task failed.",
                             ));
                         }
@@ -452,11 +504,21 @@ impl RemoteDownloadPlanner {
                                 in_flight.abort_all();
                                 UserFacingError::new(
                                     ErrorCode::Unknown,
-                                    "Download Preparation Failed",
+                                    "Transfer Preparation Failed",
                                     "The remote directory changed while it was being scanned. Try again.",
                                 )
                             })?;
-                        let destination = match local_download_destination(destination_root, relative) {
+                        let destination = match destination_root {
+                            TransferEndpoint::Local(local_root) => {
+                                local_download_destination(local_root, relative)
+                                    .map(TransferEndpoint::Local)
+                            }
+                            TransferEndpoint::Remote(remote_root) => {
+                                remote_relay_destination(remote_root, relative)
+                                    .map(TransferEndpoint::Remote)
+                            }
+                        };
+                        let destination = match destination {
                             Ok(dest) => dest,
                             Err(error) => {
                                 in_flight.abort_all();
@@ -502,7 +564,7 @@ impl RemoteDownloadPlanner {
     async fn emit_child(
         &mut self,
         source: RemotePath,
-        destination: LocalPath,
+        destination: TransferEndpoint,
         size: Option<u64>,
     ) -> Result<(), UserFacingError> {
         self.ensure_not_cancelled()?;
@@ -513,9 +575,9 @@ impl RemoteDownloadPlanner {
         };
         let child_job = TransferJob {
             id: TransferId(self.next_transfer_id.fetch_add(1, Ordering::Relaxed)),
-            direction: TransferDirection::Download,
+            direction: self.command.direction,
             source: TransferEndpoint::Remote(source),
-            destination: TransferEndpoint::Local(destination),
+            destination,
             state: TransferState::Queued,
             metadata_policy: self.command.metadata_policy.clone(),
             conflict_policy: self.command.conflict_policy.clone(),
@@ -655,6 +717,90 @@ fn local_download_destination(
     ))
 }
 
+fn remote_relay_destination(
+    destination_root: &RemotePath,
+    relative: &str,
+) -> Result<RemotePath, UserFacingError> {
+    if relative.is_empty()
+        || relative.contains('\0')
+        || relative.contains('\\')
+        || relative.chars().any(is_bidi_or_control)
+    {
+        return Err(UserFacingError::new(
+            ErrorCode::Unknown,
+            "Transfer Preparation Failed",
+            "The remote directory contains an unsafe path. Refresh and try again.",
+        ));
+    }
+    let mut path = destination_root.clone();
+    let mut any_segment = false;
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(UserFacingError::new(
+                ErrorCode::Unknown,
+                "Transfer Preparation Failed",
+                "The remote directory contains an unsafe path. Refresh and try again.",
+            ));
+        }
+        any_segment = true;
+        path = path.join(segment);
+    }
+    if !any_segment {
+        return Err(UserFacingError::new(
+            ErrorCode::Unknown,
+            "Transfer Preparation Failed",
+            "The remote directory contains an unsafe path. Refresh and try again.",
+        ));
+    }
+    Ok(path)
+}
+
+/// Lexically normalize a POSIX remote path for same-server containment checks.
+pub(crate) fn normalize_remote_path(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            normal => parts.push(normal),
+        }
+    }
+    if absolute {
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else {
+        parts.join("/")
+    }
+}
+
+/// Returns `true` when `destination` equals `source` or lies inside `source`
+/// on the same server.
+pub(crate) fn is_same_or_descendant_remote_path(
+    source: &RemotePath,
+    destination: &RemotePath,
+) -> bool {
+    let norm_src = normalize_remote_path(source.as_str());
+    let norm_dst = normalize_remote_path(destination.as_str());
+    if norm_src.is_empty() || norm_dst.is_empty() {
+        return false;
+    }
+    if norm_src == norm_dst {
+        return true;
+    }
+    if norm_src == "/" {
+        return norm_dst.starts_with('/');
+    }
+    norm_dst
+        .strip_prefix(&norm_src)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 pub(crate) enum TransferJobOutcome {
     Completed,
     Skipped { reusable_session: bool },
@@ -683,8 +829,26 @@ pub(crate) async fn run_transfer_job(
     // Conflict prompt details for downloads perform a best-effort remote stat;
     // its errors are not propagated, so only upload sessions are known clean.
     let mut skipped_during_conflict = false;
+    let conflict_sessions = match job.direction {
+        TransferDirection::Upload => ConflictSessions {
+            source: None,
+            destination: Some(transfer_session.session()),
+        },
+        TransferDirection::Download => ConflictSessions {
+            source: Some(transfer_session.session()),
+            destination: None,
+        },
+        TransferDirection::LocalCopy => ConflictSessions {
+            source: None,
+            destination: None,
+        },
+        TransferDirection::RemoteTransfer => ConflictSessions {
+            source: Some(transfer_session.session()),
+            destination: Some(transfer_session.session()),
+        },
+    };
     let result = match resolve_transfer_conflict(
-        transfer_session.session(),
+        conflict_sessions,
         &mut job,
         plan_id,
         &event_tx,
@@ -754,6 +918,21 @@ pub(crate) async fn run_transfer_job(
                 )
                 .await
             }
+            (macsftp_core::TransferDirection::LocalCopy, _) => {
+                local_copy_transfer(
+                    &transfer_session.facts,
+                    &job,
+                    &event_tx,
+                    &cancel,
+                    may_clear_destination,
+                )
+                .await
+            }
+            (macsftp_core::TransferDirection::RemoteTransfer, _) => Err(UserFacingError::new(
+                ErrorCode::Unknown,
+                "Invalid Relay Execution Path",
+                "Remote-to-remote transfers require dedicated source and destination sessions.",
+            )),
         },
         Err(error) => {
             skipped_during_conflict =
@@ -797,8 +976,156 @@ pub(crate) async fn run_transfer_job(
     outcome
 }
 
+/// Run a local-to-local copy job without opening or holding any SSH session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_local_copy_job(
+    mut job: TransferJob,
+    plan_id: TransferPlanId,
+    event_tx: flume::Sender<AppEvent>,
+    cancel: CancellationToken,
+    conflict_context: TransferConflictContext,
+    facts: PlanTransferFacts,
+    may_clear_destination: bool,
+) -> TransferJobOutcome {
+    let result = match resolve_transfer_conflict(
+        ConflictSessions {
+            source: None,
+            destination: None,
+        },
+        &mut job,
+        plan_id,
+        &event_tx,
+        &cancel,
+        conflict_context,
+    )
+    .await
+    {
+        Ok(()) => {
+            local_copy_transfer(&facts, &job, &event_tx, &cancel, may_clear_destination).await
+        }
+        Err(error) => Err(error),
+    };
+
+    let (terminal_event, outcome) = match result {
+        Ok(()) => (
+            Some(AppEvent::TransferCompleted {
+                transfer_id: job.id,
+            }),
+            TransferJobOutcome::Completed,
+        ),
+        Err(error) if error.code == ErrorCode::UnsupportedFileType => (
+            Some(AppEvent::TransferSkipped {
+                transfer_id: job.id,
+            }),
+            TransferJobOutcome::Skipped {
+                reusable_session: false,
+            },
+        ),
+        Err(error) if error.code == ErrorCode::Cancelled => (
+            Some(AppEvent::TransferSkipped {
+                transfer_id: job.id,
+            }),
+            TransferJobOutcome::Skipped {
+                reusable_session: false,
+            },
+        ),
+        Err(error) => (None, TransferJobOutcome::Failed { error }),
+    };
+    if let Some(terminal_event) = terminal_event
+        && let Err(error) = event_tx.send_async(terminal_event).await
+    {
+        warn!(error = %error, "local copy terminal event dropped");
+    }
+    outcome
+}
+
+/// Run a `Remote -> Remote` client-relayed streaming transfer job using
+/// separate source (read) and destination (write) SFTP sessions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_remote_relay_job(
+    source_session: Arc<TransferSessionSlot>,
+    dest_session: Arc<TransferSessionSlot>,
+    mut job: TransferJob,
+    plan_id: TransferPlanId,
+    event_tx: flume::Sender<AppEvent>,
+    cancel: CancellationToken,
+    conflict_context: TransferConflictContext,
+    dest_host_port: String,
+    same_server: bool,
+) -> TransferJobOutcome {
+    let mut skipped_during_conflict = false;
+    let result = match resolve_transfer_conflict(
+        ConflictSessions {
+            source: Some(source_session.session()),
+            destination: Some(dest_session.session()),
+        },
+        &mut job,
+        plan_id,
+        &event_tx,
+        &cancel,
+        conflict_context,
+    )
+    .await
+    {
+        Ok(()) => {
+            remote_relay_transfer(
+                &source_session,
+                &dest_session,
+                &job,
+                &event_tx,
+                &cancel,
+                &dest_host_port,
+                same_server,
+            )
+            .await
+        }
+        Err(error) => {
+            skipped_during_conflict = error.code == ErrorCode::Cancelled;
+            Err(error)
+        }
+    };
+
+    let (terminal_event, outcome) = match result {
+        Ok(()) => (
+            Some(AppEvent::TransferCompleted {
+                transfer_id: job.id,
+            }),
+            TransferJobOutcome::Completed,
+        ),
+        Err(error) if error.code == ErrorCode::UnsupportedFileType => (
+            Some(AppEvent::TransferSkipped {
+                transfer_id: job.id,
+            }),
+            TransferJobOutcome::Skipped {
+                reusable_session: true,
+            },
+        ),
+        Err(error) if error.code == ErrorCode::Cancelled => (
+            Some(AppEvent::TransferSkipped {
+                transfer_id: job.id,
+            }),
+            TransferJobOutcome::Skipped {
+                reusable_session: skipped_during_conflict,
+            },
+        ),
+        Err(error) => (None, TransferJobOutcome::Failed { error }),
+    };
+    if let Some(terminal_event) = terminal_event
+        && let Err(error) = event_tx.send_async(terminal_event).await
+    {
+        warn!(error = %error, "remote relay terminal event dropped");
+    }
+    outcome
+}
+
+#[derive(Clone, Copy)]
+struct ConflictSessions<'a> {
+    source: Option<&'a TransferSession>,
+    destination: Option<&'a TransferSession>,
+}
+
 async fn resolve_transfer_conflict(
-    session: &TransferSession,
+    sessions: ConflictSessions<'_>,
     job: &mut TransferJob,
     plan_id: TransferPlanId,
     event_tx: &flume::Sender<AppEvent>,
@@ -808,10 +1135,10 @@ async fn resolve_transfer_conflict(
     if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
         return Ok(());
     }
-    if !destination_exists(session, job).await? {
+    if !destination_exists(sessions.destination, job).await? {
         return Ok(());
     }
-    if directories_can_merge(session, job).await? {
+    if directories_can_merge(sessions, job).await? {
         return Ok(());
     }
     match job.conflict_policy.clone() {
@@ -823,7 +1150,7 @@ async fn resolve_transfer_conflict(
                 RenameStrategy::ExplicitName(name) => name,
             };
             rename_destination(job, &new_name)?;
-            if destination_exists(session, job).await? {
+            if destination_exists(sessions.destination, job).await? {
                 return Err(UserFacingError::new(
                     ErrorCode::FileExists,
                     "Destination already exists",
@@ -851,7 +1178,8 @@ async fn resolve_transfer_conflict(
                     "The existing-file choice couldn’t be shown. Try again.",
                 ));
             }
-            let (source_size, source_modified_at) = conflict_source_details(session, job).await;
+            let (source_size, source_modified_at) =
+                conflict_source_details(sessions.source, job).await;
             event_tx
                 .send_async(AppEvent::TransferConflict(TransferConflictPrompt {
                     request_id,
@@ -916,7 +1244,7 @@ async fn resolve_transfer_conflict(
                     apply_to_all,
                 } => {
                     rename_destination(job, &new_name)?;
-                    if destination_exists(session, job).await? {
+                    if destination_exists(sessions.destination, job).await? {
                         return Err(UserFacingError::new(
                             ErrorCode::FileExists,
                             "Destination already exists",
@@ -939,18 +1267,21 @@ async fn resolve_transfer_conflict(
 }
 
 async fn directories_can_merge(
-    session: &TransferSession,
+    sessions: ConflictSessions<'_>,
     job: &TransferJob,
 ) -> Result<bool, UserFacingError> {
     match (&job.source, &job.destination) {
         (TransferEndpoint::Local(source), TransferEndpoint::Remote(destination)) => {
+            let Some(dest_session) = sessions.destination else {
+                return Ok(false);
+            };
             let source_metadata = tokio::fs::symlink_metadata(source.as_str())
                 .await
                 .map_err(|error| local_transfer_error("Upload Item Unavailable", &error))?;
             if !source_metadata.is_dir() {
                 return Ok(false);
             }
-            match session.symlink_metadata(destination.as_str()).await {
+            match dest_session.symlink_metadata(destination.as_str()).await {
                 Ok(metadata) => Ok(metadata.file_type() == SftpFileType::Dir),
                 Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
                     Ok(false)
@@ -964,18 +1295,20 @@ async fn directories_can_merge(
             }
         }
         (TransferEndpoint::Remote(source), TransferEndpoint::Local(destination)) => {
-            let source_metadata =
-                session
-                    .symlink_metadata(source.as_str())
-                    .await
-                    .map_err(|error| {
-                        transfer_error(
-                            ErrorCode::Unknown,
-                            "Server Item Unavailable",
-                            "The remote source could not be checked. Try again.",
-                            sftp_status_guidance(&error),
-                        )
-                    })?;
+            let Some(source_session) = sessions.source else {
+                return Ok(false);
+            };
+            let source_metadata = source_session
+                .symlink_metadata(source.as_str())
+                .await
+                .map_err(|error| {
+                    transfer_error(
+                        ErrorCode::Unknown,
+                        "Server Item Unavailable",
+                        "The remote source could not be checked. Try again.",
+                        sftp_status_guidance(&error),
+                    )
+                })?;
             if source_metadata.file_type() != SftpFileType::Dir {
                 return Ok(false);
             }
@@ -985,12 +1318,57 @@ async fn directories_can_merge(
                 Err(error) => Err(local_transfer_error("Download Folder Unavailable", &error)),
             }
         }
-        _ => Ok(false),
+        (TransferEndpoint::Local(source), TransferEndpoint::Local(destination)) => {
+            let source_metadata = tokio::fs::symlink_metadata(source.as_str())
+                .await
+                .map_err(|error| local_transfer_error("Copy Item Unavailable", &error))?;
+            if !source_metadata.is_dir() {
+                return Ok(false);
+            }
+            match tokio::fs::symlink_metadata(destination.as_str()).await {
+                Ok(metadata) => Ok(metadata.is_dir()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(local_transfer_error("Copy Folder Unavailable", &error)),
+            }
+        }
+        (TransferEndpoint::Remote(source), TransferEndpoint::Remote(destination)) => {
+            let (Some(source_session), Some(dest_session)) =
+                (sessions.source, sessions.destination)
+            else {
+                return Ok(false);
+            };
+            let source_metadata = source_session
+                .symlink_metadata(source.as_str())
+                .await
+                .map_err(|error| {
+                    transfer_error(
+                        ErrorCode::Unknown,
+                        "Server Item Unavailable",
+                        "The remote source could not be checked. Try again.",
+                        sftp_status_guidance(&error),
+                    )
+                })?;
+            if source_metadata.file_type() != SftpFileType::Dir {
+                return Ok(false);
+            }
+            match dest_session.symlink_metadata(destination.as_str()).await {
+                Ok(metadata) => Ok(metadata.file_type() == SftpFileType::Dir),
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    Ok(false)
+                }
+                Err(error) => Err(transfer_error(
+                    ErrorCode::Unknown,
+                    "Server Folder Unavailable",
+                    "The remote destination could not be checked. Try again.",
+                    sftp_status_guidance(&error),
+                )),
+            }
+        }
     }
 }
 
 async fn conflict_source_details(
-    session: &TransferSession,
+    session: Option<&TransferSession>,
     job: &TransferJob,
 ) -> (Option<u64>, Option<Timestamp>) {
     match &job.source {
@@ -1005,45 +1383,58 @@ async fn conflict_source_details(
                 (None, None)
             }
         },
-        TransferEndpoint::Remote(source) => match session.symlink_metadata(source.as_str()).await {
-            Ok(metadata) => (
-                metadata.size,
-                metadata
-                    .mtime
-                    .map(|seconds| Timestamp::from_secs_since_epoch(seconds.into())),
-            ),
-            Err(error) => {
-                warn!(error = %error, "could not read remote conflict source metadata");
-                (None, None)
+        TransferEndpoint::Remote(source) => {
+            let Some(session) = session else {
+                return (None, None);
+            };
+            match session.symlink_metadata(source.as_str()).await {
+                Ok(metadata) => (
+                    metadata.size,
+                    metadata
+                        .mtime
+                        .map(|seconds| Timestamp::from_secs_since_epoch(seconds.into())),
+                ),
+                Err(error) => {
+                    warn!(error = %error, "could not read remote conflict source metadata");
+                    (None, None)
+                }
             }
-        },
+        }
     }
 }
 
 async fn destination_exists(
-    session: &TransferSession,
+    session: Option<&TransferSession>,
     job: &TransferJob,
 ) -> Result<bool, UserFacingError> {
     match &job.destination {
-        TransferEndpoint::Remote(destination) => match session.metadata(destination.as_str()).await
-        {
-            Ok(_) => Ok(true),
-            Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                Ok(false)
+        TransferEndpoint::Remote(destination) => {
+            let Some(session) = session else {
+                return Err(UserFacingError::new(
+                    ErrorCode::ChannelClosed,
+                    "Server Destination Unavailable",
+                    "The transfer session is unavailable. Reconnect and try again.",
+                ));
+            };
+            match session.metadata(destination.as_str()).await {
+                Ok(_) => Ok(true),
+                Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
+                    Ok(false)
+                }
+                Err(error) => Err(transfer_error(
+                    ErrorCode::Unknown,
+                    "Server Destination Unavailable",
+                    "The remote destination could not be checked. Try again.",
+                    sftp_status_guidance(&error),
+                )),
             }
-            Err(error) => Err(transfer_error(
-                ErrorCode::Unknown,
-                "Server Destination Unavailable",
-                "The remote destination could not be checked. Try again.",
-                sftp_status_guidance(&error),
-            )),
-        },
+        }
         TransferEndpoint::Local(destination) => {
             match tokio::fs::symlink_metadata(destination.as_str()).await {
                 Ok(_) => Ok(true),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(error) => Err(local_transfer_error(
-                    "Download Destination Unavailable",
+                    "Local Destination Unavailable",
                     &error,
                 )),
             }
@@ -2014,6 +2405,562 @@ async fn upload_single_file_pipelined(
     Ok(())
 }
 
+async fn preserve_remote_attrs_raw(
+    raw: &RawSftpSession,
+    job: &TransferJob,
+    source_attrs: &FileAttributes,
+    event_tx: &flume::Sender<AppEvent>,
+) {
+    let TransferEndpoint::Remote(destination) = &job.destination else {
+        return;
+    };
+    let mut attributes = FileAttributes::empty();
+    if job.metadata_policy.preserve_permissions
+        && let Some(permissions) = source_attrs.permissions
+    {
+        let safe_permissions = permissions & 0o777;
+        let mode = if source_attrs.file_type() == SftpFileType::Dir {
+            safe_permissions | 0o700
+        } else {
+            safe_permissions
+        };
+        attributes.permissions = Some(mode);
+    }
+    if job.metadata_policy.preserve_mtime {
+        attributes.mtime = source_attrs.mtime;
+    }
+    if attributes.permissions.is_none() && attributes.mtime.is_none() {
+        return;
+    }
+    if let Err(error) = raw.setstat(destination.as_str(), attributes).await {
+        emit_metadata_warning(event_tx, job.id, error.to_string()).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn remote_relay_symlink(
+    source_session: &TransferSessionSlot,
+    dest_session: &TransferSessionSlot,
+    dest_raw: &RawSftpSession,
+    job: &TransferJob,
+    source: &RemotePath,
+    destination: &RemotePath,
+    event_tx: &flume::Sender<AppEvent>,
+    cancel: &CancellationToken,
+    same_server: bool,
+) -> Result<(), UserFacingError> {
+    if same_server
+        && normalize_remote_path(source.as_str()) == normalize_remote_path(destination.as_str())
+    {
+        return Err(UserFacingError::new(
+            ErrorCode::FileExists,
+            "Source and Destination Are the Same Link",
+            "Choose Rename or Keep Both to create a duplicate link, or choose a different destination folder.",
+        ));
+    }
+    emit_transfer_running(event_tx, job, Some(0)).await?;
+    if cancel.is_cancelled() {
+        return Err(cancelled_transfer_error());
+    }
+    let target = source_session
+        .session()
+        .read_link(source.as_str())
+        .await
+        .map_err(|error| {
+            transfer_error(
+                ErrorCode::UnsupportedSymlink,
+                "Server Link Unavailable",
+                "The remote symlink target could not be read. Check server support and try again.",
+                sftp_status_guidance(&error),
+            )
+        })?;
+    if target.is_empty() || target.chars().any(is_bidi_or_control) {
+        return Err(UserFacingError::new(
+            ErrorCode::UnsupportedSymlink,
+            "Unsafe Link Target",
+            "The remote symlink target contains unsafe characters and cannot be copied.",
+        ));
+    }
+    ensure_remote_parent_directory_raw(dest_session, dest_raw, destination, cancel).await?;
+    if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
+        remove_remote_destination_raw(dest_raw, destination).await?;
+    }
+    dest_raw
+        .symlink(target, destination.as_str())
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            transfer_error(
+                ErrorCode::UnsupportedSymlink,
+                "Server Link Creation Failed",
+                "The remote symlink could not be created. Check server support and try again.",
+                sftp_status_guidance(&error),
+            )
+        })
+}
+
+async fn remote_relay_transfer(
+    source_session: &TransferSessionSlot,
+    dest_session: &TransferSessionSlot,
+    job: &TransferJob,
+    event_tx: &flume::Sender<AppEvent>,
+    cancel: &CancellationToken,
+    dest_host_port: &str,
+    same_server: bool,
+) -> Result<(), UserFacingError> {
+    let (TransferEndpoint::Remote(source), TransferEndpoint::Remote(destination)) =
+        (&job.source, &job.destination)
+    else {
+        return Err(UserFacingError::new(
+            ErrorCode::Unknown,
+            "Invalid Remote Transfer Job",
+            "Server-to-server transfers require remote source and destination paths.",
+        ));
+    };
+    let (
+        TransferSession::Raw {
+            session: source_raw,
+            chunk_size: source_chunk_size,
+            ..
+        },
+        TransferSession::Raw {
+            session: dest_raw,
+            chunk_size: dest_chunk_size,
+            ..
+        },
+    ) = (source_session.session(), dest_session.session())
+    else {
+        return Err(UserFacingError::new(
+            ErrorCode::Unknown,
+            "Invalid Relay Session",
+            "Server-to-server transfers require raw pipelined SFTP sessions.",
+        ));
+    };
+
+    let source_attrs = source_raw
+        .lstat(source.as_str())
+        .await
+        .map(|attrs| attrs.attrs)
+        .map_err(|error| {
+            transfer_error(
+                ErrorCode::Unknown,
+                "Server Item Unavailable",
+                "The remote source could not be read. Check permissions and try again.",
+                sftp_status_guidance(&error),
+            )
+        })?;
+
+    if source_attrs.file_type() == SftpFileType::Symlink {
+        return remote_relay_symlink(
+            source_session,
+            dest_session,
+            dest_raw,
+            job,
+            source,
+            destination,
+            event_tx,
+            cancel,
+            same_server,
+        )
+        .await;
+    }
+    if source_attrs.file_type() == SftpFileType::Dir {
+        if same_server && is_same_or_descendant_remote_path(source, destination) {
+            return Err(UserFacingError::new(
+                ErrorCode::Unknown,
+                "Cannot Copy Folder Into Itself",
+                "The destination folder is the same as or inside the folder you are copying. Choose a different destination folder.",
+            ));
+        }
+        emit_transfer_running(event_tx, job, Some(0)).await?;
+        create_remote_directory_raw(dest_session, dest_raw, destination, cancel).await?;
+        preserve_remote_attrs_raw(dest_raw, job, &source_attrs, event_tx).await;
+        return Ok(());
+    }
+    if is_unsupported_remote_file(&source_attrs) {
+        skip_unsupported_remote_file(event_tx, job, source).await;
+        return Err(unsupported_file_type_error());
+    }
+    if same_server
+        && normalize_remote_path(source.as_str()) == normalize_remote_path(destination.as_str())
+    {
+        return Err(UserFacingError::new(
+            ErrorCode::FileExists,
+            "Source and Destination Are the Same File",
+            "Choose Rename or Keep Both to create a duplicate, or choose a different destination folder.",
+        ));
+    }
+
+    let bytes_total = source_attrs.size;
+    emit_transfer_running(event_tx, job, bytes_total).await?;
+
+    ensure_remote_parent_directory_raw(dest_session, dest_raw, destination, cancel).await?;
+    let temporary_destination = remote_temporary_path(destination, job.id);
+    let dest_handle_packet = match dest_raw
+        .open(
+            temporary_destination.as_str(),
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            FileAttributes::empty(),
+        )
+        .await
+    {
+        Ok(packet) => Ok(packet),
+        Err(open_err) => {
+            if cleanup_remote_temp_raw(dest_raw, &temporary_destination, event_tx, job.id, None)
+                .await
+            {
+                dest_raw
+                    .open(
+                        temporary_destination.as_str(),
+                        OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                        FileAttributes::empty(),
+                    )
+                    .await
+                    .map_err(remote_destination_create_error)
+            } else {
+                Err(remote_destination_create_error(open_err))
+            }
+        }
+    }?;
+    let dest_handle = dest_handle_packet.handle;
+    emit_residual_temp_created(
+        event_tx,
+        ResidualTempRecord {
+            connection_key: dest_host_port.to_string(),
+            direction: TransferDirection::RemoteTransfer,
+            transfer_id: job.id,
+            path: temporary_destination.as_str().to_string(),
+            created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+        },
+    )
+    .await;
+
+    let relay_chunk_size = (*source_chunk_size).min(*dest_chunk_size).max(1);
+    let relay_result = async {
+        let source_handle_packet = source_raw
+            .open(source.as_str(), OpenFlags::READ, FileAttributes::empty())
+            .await
+            .map_err(|error| {
+                transfer_error(
+                    ErrorCode::Unknown,
+                    "Server File Unavailable",
+                    "The remote source file could not be opened. Check permissions and try again.",
+                    sftp_status_guidance(&error),
+                )
+            })?;
+        let source_handle = source_handle_packet.handle;
+
+        let stream_result = relay_sftp_stream(
+            source_raw,
+            &source_handle,
+            dest_raw,
+            &dest_handle,
+            relay_chunk_size,
+            bytes_total,
+            job.id,
+            event_tx,
+            cancel,
+        )
+        .await;
+
+        if let Err(close_err) = source_raw.close(source_handle).await {
+            warn!(error = %close_err, "failed to close source remote file handle after relay");
+        }
+        if let Err(close_err) = dest_raw.close(dest_handle).await {
+            warn!(error = %close_err, "failed to close destination remote file handle after relay");
+            if stream_result.is_ok() {
+                return Err(transfer_error(
+                    ErrorCode::Unknown,
+                    "Transfer Write Failed",
+                    "The remote destination file could not be closed after writing.",
+                    sftp_status_guidance(&close_err),
+                ));
+            }
+        }
+        stream_result
+    }
+    .await;
+
+    if let Err(error) = relay_result {
+        cleanup_remote_temp_raw(
+            dest_raw,
+            &temporary_destination,
+            event_tx,
+            job.id,
+            Some(job.id),
+        )
+        .await;
+        return Err(error);
+    }
+
+    if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
+        let commit_directory = destination
+            .as_str()
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or("");
+        if !dest_session.hardlink_commit_confirmed(commit_directory)
+            && verify_remote_hardlink_raw(dest_raw, &temporary_destination, event_tx, job.id)
+                .await?
+        {
+            dest_session.confirm_hardlink_commit(commit_directory.to_string());
+        }
+        remove_remote_destination_raw(dest_raw, destination).await?;
+    }
+    let commit_method =
+        match commit_remote_temp_raw(dest_raw, &temporary_destination, destination).await {
+            Ok(method) => method,
+            Err(error) => {
+                cleanup_remote_temp_raw(
+                    dest_raw,
+                    &temporary_destination,
+                    event_tx,
+                    job.id,
+                    Some(job.id),
+                )
+                .await;
+                return Err(error);
+            }
+        };
+    match commit_method {
+        RemoteCommitMethod::Hardlink => {
+            cleanup_remote_temp_raw(
+                dest_raw,
+                &temporary_destination,
+                event_tx,
+                job.id,
+                Some(job.id),
+            )
+            .await;
+        }
+        RemoteCommitMethod::Rename => {
+            emit_residual_temp_cleared(event_tx, job.id, temporary_destination.as_str()).await;
+        }
+    }
+    preserve_remote_attrs_raw(dest_raw, job, &source_attrs, event_tx).await;
+    Ok(())
+}
+
+/// Stream chunks directly from `source_raw` to `dest_raw` with strictly bounded
+/// in-flight memory (zero local disk staging, zero whole-file buffering).
+#[allow(clippy::too_many_arguments)]
+async fn relay_sftp_stream(
+    source_raw: &Arc<RawSftpSession>,
+    source_handle: &str,
+    dest_raw: &Arc<RawSftpSession>,
+    dest_handle: &str,
+    chunk_size: u32,
+    bytes_total: Option<u64>,
+    transfer_id: TransferId,
+    event_tx: &flume::Sender<AppEvent>,
+    cancel: &CancellationToken,
+) -> Result<(), UserFacingError> {
+    struct RelayReadResult {
+        offset: u64,
+        requested_len: u32,
+        result: Result<Vec<u8>, UserFacingError>,
+    }
+    struct RelayWriteResult {
+        len: u32,
+        result: Result<(), UserFacingError>,
+    }
+
+    if let Some(0) = bytes_total {
+        if cancel.is_cancelled() {
+            return Err(cancelled_transfer_error());
+        }
+        emit_transfer_progress(event_tx, transfer_id, 0, Some(0)).await?;
+        return Ok(());
+    }
+
+    // Strictly cap combined in-flight read + write chunks so relay RAM stays
+    // bounded (<= 8 MiB target window) regardless of file size.
+    let max_window = crate::pipelined_writer::optimal_window_capacity(chunk_size).min(32);
+    let max_reads = (max_window / 2).max(1);
+
+    let mut next_offset: u64 = 0;
+    let mut retry_ranges: std::collections::VecDeque<(u64, u32)> =
+        std::collections::VecDeque::new();
+    let mut eof_reached = false;
+    let mut in_flight_reads: tokio::task::JoinSet<RelayReadResult> = tokio::task::JoinSet::new();
+    let mut in_flight_writes: tokio::task::JoinSet<RelayWriteResult> = tokio::task::JoinSet::new();
+    let mut bytes_written: u64 = 0;
+    let mut throttle = crate::ProgressThrottle::new(10);
+
+    loop {
+        if cancel.is_cancelled() {
+            in_flight_reads.abort_all();
+            in_flight_writes.abort_all();
+            return Err(cancelled_transfer_error());
+        }
+
+        while in_flight_reads.len() < max_reads
+            && in_flight_reads.len() + in_flight_writes.len() < max_window
+        {
+            let (offset, read_len) = if let Some((offset, len)) = retry_ranges.pop_front() {
+                (offset, len)
+            } else if eof_reached {
+                break;
+            } else if let Some(total) = bytes_total {
+                if next_offset >= total {
+                    break;
+                }
+                let remaining = total - next_offset;
+                let len = remaining.min(u64::from(chunk_size)) as u32;
+                let offset = next_offset;
+                next_offset += u64::from(len);
+                (offset, len)
+            } else {
+                let offset = next_offset;
+                next_offset += u64::from(chunk_size);
+                (offset, chunk_size)
+            };
+
+            let raw = Arc::clone(source_raw);
+            let handle = source_handle.to_string();
+            in_flight_reads.spawn(async move {
+                let result = match raw.read(handle, offset, read_len).await {
+                    Ok(data) => Ok(data.data),
+                    Err(SftpError::Status(status)) if status.status_code == StatusCode::Eof => {
+                        Ok(Vec::new())
+                    }
+                    Err(error) => Err(transfer_error(
+                        ErrorCode::Unknown,
+                        "Transfer Read Failed",
+                        "The remote source file could not be read.",
+                        sftp_status_guidance(&error),
+                    )),
+                };
+                RelayReadResult {
+                    offset,
+                    requested_len: read_len,
+                    result,
+                }
+            });
+        }
+
+        if in_flight_reads.is_empty() && in_flight_writes.is_empty() {
+            break;
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                in_flight_reads.abort_all();
+                in_flight_writes.abort_all();
+                return Err(cancelled_transfer_error());
+            }
+            Some(read_join) = in_flight_reads.join_next(), if !in_flight_reads.is_empty() => {
+                let chunk = match read_join {
+                    Ok(chunk) => chunk,
+                    Err(_) => {
+                        in_flight_reads.abort_all();
+                        in_flight_writes.abort_all();
+                        return Err(UserFacingError::new(
+                            ErrorCode::Unknown,
+                            "Transfer Read Failed",
+                            "The transfer read worker failed unexpectedly.",
+                        ));
+                    }
+                };
+                let data = match chunk.result {
+                    Ok(data) => data,
+                    Err(error) => {
+                        in_flight_reads.abort_all();
+                        in_flight_writes.abort_all();
+                        return Err(error);
+                    }
+                };
+                let received = data.len() as u64;
+                let requested = u64::from(chunk.requested_len);
+                if received == 0 {
+                    match bytes_total {
+                        None => eof_reached = true,
+                        Some(total) if chunk.offset < total => {
+                            in_flight_reads.abort_all();
+                            in_flight_writes.abort_all();
+                            return Err(transfer_error(
+                                ErrorCode::Unknown,
+                                "Transfer Incomplete",
+                                "The source server stopped sending data before the file was complete.",
+                                format!("Expected {total} bytes, relayed {bytes_written} bytes"),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                } else {
+                    if received < requested {
+                        let received_end = chunk.offset + received;
+                        let requested_end = chunk.offset + requested;
+                        let missing_end = bytes_total.map_or(requested_end, |total| requested_end.min(total));
+                        if received_end < missing_end {
+                            retry_ranges.push_back((received_end, (missing_end - received_end) as u32));
+                        }
+                    }
+                    let raw = Arc::clone(dest_raw);
+                    let handle = dest_handle.to_string();
+                    let offset = chunk.offset;
+                    let len = data.len() as u32;
+                    in_flight_writes.spawn(async move {
+                        let result = match raw.write(handle, offset, data).await {
+                            Ok(status) if status.status_code == StatusCode::Ok => Ok(()),
+                            Ok(status) => Err(transfer_error(
+                                ErrorCode::Unknown,
+                                "Transfer Write Failed",
+                                "The remote destination file could not be written.",
+                                format!("Server status code: {:?}", status.status_code),
+                            )),
+                            Err(error) => Err(transfer_error(
+                                ErrorCode::Unknown,
+                                "Transfer Write Failed",
+                                "The remote destination file could not be written.",
+                                sftp_status_guidance(&error),
+                            )),
+                        };
+                        RelayWriteResult { len, result }
+                    });
+                }
+            }
+            Some(write_join) = in_flight_writes.join_next(), if !in_flight_writes.is_empty() => {
+                let outcome = match write_join {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        in_flight_reads.abort_all();
+                        in_flight_writes.abort_all();
+                        return Err(UserFacingError::new(
+                            ErrorCode::Unknown,
+                            "Transfer Write Failed",
+                            "The transfer write worker failed unexpectedly.",
+                        ));
+                    }
+                };
+                if let Err(error) = outcome.result {
+                    in_flight_reads.abort_all();
+                    in_flight_writes.abort_all();
+                    return Err(error);
+                }
+                bytes_written += u64::from(outcome.len);
+                if throttle.should_send(std::time::Instant::now()) {
+                    emit_transfer_progress(event_tx, transfer_id, bytes_written, bytes_total)
+                        .await?;
+                }
+            }
+        }
+    }
+
+    if let Some(total) = bytes_total
+        && bytes_written != total
+    {
+        return Err(transfer_error(
+            ErrorCode::Unknown,
+            "Transfer Incomplete",
+            "The relayed file size did not match the expected size.",
+            format!("Expected {total} bytes, wrote {bytes_written} bytes"),
+        ));
+    }
+    throttle.reset();
+    emit_transfer_progress(event_tx, transfer_id, bytes_written, bytes_total).await
+}
+
 async fn download_symlink_raw(
     transfer_session: &TransferSessionSlot,
     raw: &Arc<RawSftpSession>,
@@ -2462,6 +3409,339 @@ async fn download_directory(
     }
     preserve_download_metadata(job, source_metadata, event_tx).await;
     Ok(())
+}
+
+/// Returns `true` when `source` and `destination` resolve to the exact same
+/// filesystem entry (same `(dev, ino)` on Unix, or same normalized path).
+async fn paths_refer_to_same_entry(source: &LocalPath, destination: &LocalPath) -> bool {
+    if source == destination {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(src_meta), Ok(dst_meta)) = (
+            tokio::fs::symlink_metadata(source.as_str()).await,
+            tokio::fs::symlink_metadata(destination.as_str()).await,
+        ) && src_meta.dev() == dst_meta.dev()
+            && src_meta.ino() == dst_meta.ino()
+        {
+            return true;
+        }
+    }
+    crate::transfer_planner::normalize_path_for_containment(Path::new(source.as_str()))
+        == crate::transfer_planner::normalize_path_for_containment(Path::new(destination.as_str()))
+}
+
+async fn ensure_local_parent_directory_with_facts(
+    facts: &PlanTransferFacts,
+    destination: &LocalPath,
+    cancel: &CancellationToken,
+) -> Result<(), UserFacingError> {
+    let Some(parent) = std::path::Path::new(destination.as_str()).parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let parent_str = parent.to_string_lossy();
+    if facts.directory_verified(&parent_str) {
+        return Ok(());
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => Err(cancelled_transfer_error()),
+        result = tokio::fs::create_dir_all(parent) => {
+            result.map_err(|error| {
+                local_transfer_error("Copy Folder Creation Failed", &error)
+            })?;
+            let mut curr = parent;
+            while !curr.as_os_str().is_empty() {
+                let curr_str = curr.to_string_lossy();
+                if facts.directory_verified(&curr_str) {
+                    break;
+                }
+                facts.mark_directory_verified(curr_str.to_string());
+                match curr.parent() {
+                    Some(p) => curr = p,
+                    None => break,
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn local_copy_transfer(
+    facts: &PlanTransferFacts,
+    job: &TransferJob,
+    event_tx: &flume::Sender<AppEvent>,
+    cancel: &CancellationToken,
+    may_clear_destination: bool,
+) -> Result<(), UserFacingError> {
+    let (TransferEndpoint::Local(source), TransferEndpoint::Local(destination)) =
+        (&job.source, &job.destination)
+    else {
+        return Err(UserFacingError::new(
+            ErrorCode::Unknown,
+            "Invalid Copy Job",
+            "Local copy requires both a local source and a local destination.",
+        ));
+    };
+    let source_metadata = tokio::fs::symlink_metadata(source.as_str())
+        .await
+        .map_err(|error| local_transfer_error("Copy Source Unavailable", &error))?;
+
+    if source_metadata.file_type().is_symlink() {
+        return local_copy_symlink(facts, job, source, destination, event_tx, cancel).await;
+    }
+    if source_metadata.file_type().is_dir() {
+        return local_copy_directory(
+            facts,
+            job,
+            source,
+            destination,
+            &source_metadata,
+            event_tx,
+            cancel,
+            may_clear_destination,
+        )
+        .await;
+    }
+    if !source_metadata.file_type().is_file() {
+        emit_transfer_warning(
+            event_tx,
+            job.id,
+            ErrorCode::UnsupportedFileType,
+            "Special files (such as sockets, pipes, and devices) cannot be copied and were skipped.",
+            source.as_str().to_string(),
+        )
+        .await;
+        return Err(unsupported_file_type_error());
+    }
+
+    if paths_refer_to_same_entry(source, destination).await {
+        return Err(UserFacingError::new(
+            ErrorCode::FileExists,
+            "Source and Destination Are the Same File",
+            "Choose Rename or Keep Both to create a duplicate, or choose a different destination folder.",
+        ));
+    }
+
+    let bytes_total = Some(source_metadata.len());
+    emit_transfer_running(event_tx, job, bytes_total).await?;
+    ensure_local_parent_directory_with_facts(facts, destination, cancel).await?;
+
+    let temporary_destination = local_temporary_path(destination, job.id);
+    let mut destination_file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(temporary_destination.as_str())
+        .await
+    {
+        Ok(file) => Ok(file),
+        Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if cleanup_local_temp(&temporary_destination, event_tx, job.id, None).await {
+                tokio::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(temporary_destination.as_str())
+                    .await
+                    .map_err(local_destination_create_error)
+            } else {
+                Err(local_destination_create_error(open_err))
+            }
+        }
+        Err(open_err) => Err(local_destination_create_error(open_err)),
+    }?;
+    emit_residual_temp_created(
+        event_tx,
+        ResidualTempRecord {
+            connection_key: "local".to_string(),
+            direction: TransferDirection::LocalCopy,
+            transfer_id: job.id,
+            path: temporary_destination.as_str().to_string(),
+            created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+        },
+    )
+    .await;
+
+    let copy_result = async {
+        let mut source_file = tokio::fs::File::open(source.as_str())
+            .await
+            .map_err(|error| local_transfer_error("Copy Source Unavailable", &error))?;
+        copy_file_chunks(
+            &mut source_file,
+            &mut destination_file,
+            job.id,
+            bytes_total,
+            event_tx,
+            cancel,
+        )
+        .await
+    }
+    .await;
+    drop(destination_file);
+    if let Err(error) = copy_result {
+        cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
+        return Err(error);
+    }
+
+    if let Ok(existing) = tokio::fs::symlink_metadata(destination.as_str()).await
+        && existing.is_dir()
+    {
+        cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
+        return Err(UserFacingError::new(
+            ErrorCode::FileExists,
+            "Destination Changed Type",
+            "The destination path is a folder, but the source item is a file. Resolve the conflict manually.",
+        ));
+    }
+
+    if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
+        if let Err(error) =
+            tokio::fs::rename(temporary_destination.as_str(), destination.as_str()).await
+        {
+            cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
+            return Err(local_transfer_error("Copied File Commit Failed", &error));
+        }
+        emit_residual_temp_cleared(event_tx, job.id, temporary_destination.as_str()).await;
+    } else {
+        if let Err(error) = commit_local_temp(&temporary_destination, destination).await {
+            cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
+            return Err(error);
+        }
+        cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
+    }
+
+    preserve_local_copy_metadata(job, &source_metadata, event_tx).await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn local_copy_directory(
+    facts: &PlanTransferFacts,
+    job: &TransferJob,
+    source: &LocalPath,
+    destination: &LocalPath,
+    source_metadata: &std::fs::Metadata,
+    event_tx: &flume::Sender<AppEvent>,
+    cancel: &CancellationToken,
+    may_clear_destination: bool,
+) -> Result<(), UserFacingError> {
+    if is_same_or_descendant_path(Path::new(source.as_str()), Path::new(destination.as_str())) {
+        return Err(UserFacingError::new(
+            ErrorCode::Unknown,
+            "Cannot Copy Folder Into Itself",
+            "The destination folder is the same as or inside the folder you are copying. Choose a different destination folder.",
+        ));
+    }
+    emit_transfer_running(event_tx, job, Some(0)).await?;
+    if cancel.is_cancelled() {
+        return Err(cancelled_transfer_error());
+    }
+    if may_clear_destination && matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
+        remove_local_destination(destination.as_str()).await?;
+    }
+    if !facts.directory_verified(destination.as_str()) {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+            result = tokio::fs::create_dir_all(destination.as_str()) => result.map_err(|error| {
+                local_transfer_error("Copy Folder Creation Failed", &error)
+            })?,
+        }
+        let dest_path = Path::new(destination.as_str());
+        let mut curr = dest_path;
+        while !curr.as_os_str().is_empty() {
+            let curr_str = curr.to_string_lossy();
+            if facts.directory_verified(&curr_str) {
+                break;
+            }
+            facts.mark_directory_verified(curr_str.to_string());
+            match curr.parent() {
+                Some(parent) => curr = parent,
+                None => break,
+            }
+        }
+    }
+    preserve_local_copy_metadata(job, source_metadata, event_tx).await;
+    Ok(())
+}
+
+async fn local_copy_symlink(
+    facts: &PlanTransferFacts,
+    job: &TransferJob,
+    source: &LocalPath,
+    destination: &LocalPath,
+    event_tx: &flume::Sender<AppEvent>,
+    cancel: &CancellationToken,
+) -> Result<(), UserFacingError> {
+    if paths_refer_to_same_entry(source, destination).await {
+        return Err(UserFacingError::new(
+            ErrorCode::FileExists,
+            "Source and Destination Are the Same Link",
+            "Choose Rename or Keep Both to create a duplicate link, or choose a different destination folder.",
+        ));
+    }
+    emit_transfer_running(event_tx, job, Some(0)).await?;
+    if cancel.is_cancelled() {
+        return Err(cancelled_transfer_error());
+    }
+    let target = tokio::fs::read_link(source.as_str())
+        .await
+        .map_err(|error| local_transfer_error("Link Target Unavailable", &error))?;
+    ensure_local_parent_directory_with_facts(facts, destination, cancel).await?;
+    if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
+        remove_downloaded_file_destination(destination.as_str()).await?;
+    }
+    tokio::fs::symlink(&target, destination.as_str())
+        .await
+        .map_err(|error| local_transfer_error("Local Link Creation Failed", &error))
+}
+
+async fn preserve_local_copy_metadata(
+    job: &TransferJob,
+    source_metadata: &std::fs::Metadata,
+    event_tx: &flume::Sender<AppEvent>,
+) {
+    let TransferEndpoint::Local(destination) = &job.destination else {
+        return;
+    };
+    let result = async {
+        if job.metadata_policy.preserve_permissions {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+                let safe_permissions = source_metadata.mode() & 0o777;
+                let mode = if source_metadata.is_dir() {
+                    safe_permissions | 0o700
+                } else {
+                    safe_permissions
+                };
+                tokio::fs::set_permissions(
+                    destination.as_str(),
+                    std::fs::Permissions::from_mode(mode),
+                )
+                .await?;
+            }
+        }
+        if job.metadata_policy.preserve_mtime
+            && let Ok(modified) = source_metadata.modified()
+        {
+            let destination = destination.as_str().to_string();
+            tokio::task::spawn_blocking(move || {
+                let file = std::fs::File::open(destination)?;
+                file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            })
+            .await
+            .map_err(std::io::Error::other)??;
+        }
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        emit_metadata_warning(event_tx, job.id, error.to_string()).await;
+    }
 }
 
 async fn upload_symlink(
@@ -3657,7 +4937,10 @@ mod tests {
 
         // Must succeed immediately without blocking on network I/O
         let result = super::resolve_transfer_conflict(
-            &session,
+            super::ConflictSessions {
+                source: None,
+                destination: Some(&session),
+            },
             &mut job,
             TransferPlanId(1),
             &event_tx,
@@ -3916,6 +5199,75 @@ mod tests {
             } else {
                 let _ = std::fs::remove_dir_all(&unique);
             }
+        }
+
+        #[test]
+        fn remote_path_normalization_and_descendant_guards_handle_edges() {
+            use crate::transfer_job::{
+                is_same_or_descendant_remote_path, normalize_remote_path, remote_relay_destination,
+            };
+
+            assert_eq!(normalize_remote_path("/"), "/");
+            assert_eq!(normalize_remote_path("///"), "/");
+            assert_eq!(normalize_remote_path("/srv/a/b/"), "/srv/a/b");
+            assert_eq!(normalize_remote_path("/srv//a///b/"), "/srv/a/b");
+            assert_eq!(normalize_remote_path("/srv/a/./b/../c"), "/srv/a/c");
+
+            assert!(is_same_or_descendant_remote_path(
+                &RemotePath::new("/srv/dir"),
+                &RemotePath::new("/srv/dir")
+            ));
+            assert!(is_same_or_descendant_remote_path(
+                &RemotePath::new("/srv/dir/"),
+                &RemotePath::new("/srv/dir")
+            ));
+            assert!(is_same_or_descendant_remote_path(
+                &RemotePath::new("/srv/dir"),
+                &RemotePath::new("/srv/dir/sub/deep")
+            ));
+            assert!(is_same_or_descendant_remote_path(
+                &RemotePath::new("/"),
+                &RemotePath::new("/srv/dir")
+            ));
+            assert!(!is_same_or_descendant_remote_path(
+                &RemotePath::new("/srv/dir"),
+                &RemotePath::new("/srv/dir2")
+            ));
+            assert!(!is_same_or_descendant_remote_path(
+                &RemotePath::new("/srv/dir"),
+                &RemotePath::new("/srv/other/dir")
+            ));
+
+            assert_eq!(
+                remote_relay_destination(&RemotePath::new("/dst"), "sub/file.txt")
+                    .expect("sub/file.txt")
+                    .as_str(),
+                "/dst/sub/file.txt"
+            );
+            assert_eq!(
+                remote_relay_destination(&RemotePath::new("/dst/"), "file.txt")
+                    .expect("file.txt")
+                    .as_str(),
+                "/dst/file.txt"
+            );
+            assert_eq!(
+                remote_relay_destination(&RemotePath::new("/"), "file.txt")
+                    .expect("root file.txt")
+                    .as_str(),
+                "/file.txt"
+            );
+            assert!(
+                remote_relay_destination(&RemotePath::new("/dst/dir"), "").is_err(),
+                "empty relative path must be rejected"
+            );
+            assert!(
+                remote_relay_destination(&RemotePath::new("/dst/dir"), "../escape").is_err(),
+                "parent traversal segment must be rejected"
+            );
+            assert!(
+                remote_relay_destination(&RemotePath::new("/dst/dir"), "sub\\win").is_err(),
+                "backslash must be rejected"
+            );
         }
     }
 }

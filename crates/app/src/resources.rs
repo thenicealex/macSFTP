@@ -7,6 +7,7 @@
 //! window (Cmd+N) shares them rather than opening its own duplicate copies
 //! of the same on-disk files.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,6 +30,9 @@ pub struct AppResources {
     pub config: ConfigStore,
     pub profiles: ProfileStore,
     pub residual_temps: ResidualTempStore,
+    /// In-flight remote residual temp cleanup requests `(transfer_id, path)`,
+    /// deduplicated across concurrent same-server tabs until cleared.
+    pub in_flight_residual_cleanups: HashSet<(TransferId, String)>,
     /// Recent successful connections (host/user/paths). No secrets.
     pub recents: RecentsStore,
     /// Active remote-edit sessions. Registered here so the store is
@@ -98,6 +102,7 @@ impl AppResources {
             config,
             profiles,
             residual_temps,
+            in_flight_residual_cleanups: HashSet::new(),
             recents,
             edit_sessions: RemoteEditLifecycle::new(edits_dir, edit_run_id.clone()),
             edit_run_id,

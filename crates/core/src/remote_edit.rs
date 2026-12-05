@@ -260,7 +260,7 @@ impl RemoteEditLifecycle {
                 let notice = match existing_phase {
                     EditPhase::Editing | EditPhase::UploadingBack => {
                         return BeginEdit::Handled(vec![EditEffect::OpenEditor {
-                            tab_id: existing_tab_id,
+                            tab_id: pending.tab_id,
                             temp_path: existing_temp_path,
                         }]);
                     }
@@ -296,6 +296,7 @@ impl RemoteEditLifecycle {
         // The download worker creates the parent directory itself and reports
         // creation failures as transfer errors, so no synchronous FS call
         // belongs in this UI path.
+        let remote_connection_key = Some(pending.connection_key.clone());
         self.store.register(EditSession {
             id,
             remote_path: pending.remote_path.clone(),
@@ -319,6 +320,8 @@ impl RemoteEditLifecycle {
             tab_id: pending.tab_id,
             session_epoch: pending.session_epoch,
             profile_id: pending.profile_id,
+            remote_connection_key,
+            destination_remote: None,
             direction: TransferDirection::Download,
             sources: vec![TransferEndpoint::Remote(pending.io_path)],
             destination: TransferEndpoint::Local(temp_path.clone()),
@@ -433,6 +436,7 @@ impl RemoteEditLifecycle {
                         session.session_epoch,
                         session.profile_id,
                         session.tab_id,
+                        &session.connection_key,
                     );
                     session.phase = EditPhase::UploadingBack;
                     session.pending_check_id = None;
@@ -598,6 +602,7 @@ impl RemoteEditLifecycle {
                     session.session_epoch,
                     session.profile_id,
                     session.tab_id,
+                    &session.connection_key,
                 );
                 let tab_id = session.tab_id;
                 if let Some(session) = self.store.get_mut(id) {
@@ -671,6 +676,8 @@ impl RemoteEditLifecycle {
             tab_id: session.tab_id,
             session_epoch: session.session_epoch,
             profile_id,
+            remote_connection_key: Some(session.connection_key.clone()),
+            destination_remote: None,
             direction: TransferDirection::Download,
             sources: vec![TransferEndpoint::Remote(session.io_path.clone())],
             destination: TransferEndpoint::Local(conflict_remote_path(&session.local_temp_path)),
@@ -799,6 +806,17 @@ impl RemoteEditLifecycle {
         self.store.find_active(connection_key, io_path)
     }
 
+    /// Find any live edit session on `connection_key` covering `remote_path`
+    /// (matching `io_path` or `remote_path`), regardless of which tab owns it.
+    pub fn find_active_for_connection_remote_path(
+        &self,
+        connection_key: &ConnectionKey,
+        remote_path: &RemotePath,
+    ) -> Option<&EditSession> {
+        self.store
+            .find_active_for_connection_remote_path(connection_key, remote_path)
+    }
+
     /// Every `Editing` session owned by `tab_id`.
     pub fn editing_sessions_for_tab(&self, tab_id: TabId) -> impl Iterator<Item = &EditSession> {
         self.store.editing_sessions_for_tab(tab_id)
@@ -894,11 +912,14 @@ fn build_edit_upload_command(
     session_epoch: u64,
     profile_id: ProfileId,
     tab_id: TabId,
+    connection_key: &ConnectionKey,
 ) -> AppCommand {
     AppCommand::StartTransfer(StartTransferCommand {
         tab_id,
         session_epoch,
         profile_id,
+        remote_connection_key: Some(connection_key.clone()),
+        destination_remote: None,
         direction: TransferDirection::Upload,
         sources: vec![TransferEndpoint::Local(temp.clone())],
         destination: TransferEndpoint::Remote(remote_path.clone()),
@@ -2077,6 +2098,122 @@ mod tests {
         assert_eq!(
             conflict_remote_path(&LocalPath::new("/tmp/e/1/Makefile")),
             LocalPath::new("/tmp/e/1/compare/conflict-remote")
+        );
+    }
+
+    #[test]
+    fn all_remote_edit_transfer_commands_carry_remote_connection_key() {
+        let mut edits = lifecycle();
+        let expected_key = connection_key();
+
+        // 1. start_download
+        let started = edits
+            .start_download(pending("/srv/app.toml"))
+            .expect("start_download must succeed");
+        match started.command {
+            AppCommand::StartTransfer(command) => {
+                assert_eq!(
+                    command.remote_connection_key.as_ref(),
+                    Some(&expected_key),
+                    "start_download must carry remote_connection_key"
+                );
+            }
+            other => panic!("expected StartTransfer from start_download, got {other:?}"),
+        }
+
+        // 2. upload via on_check_result (matched remote snapshot)
+        let mut edits_upload = lifecycle();
+        let (_check_session, check) = start_check(&mut edits_upload);
+        let upload_effects = edits_upload.on_check_result(
+            result_for(&check, EditCheckOutcome::Matched(snapshot(10, 100))),
+            Some(timestamp(200)),
+        );
+        let upload_command = upload_effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                EditEffect::Dispatch { command, .. } => Some(command),
+                _ => None,
+            })
+            .expect("matched snapshot must dispatch upload");
+        match upload_command {
+            AppCommand::StartTransfer(command) => {
+                assert_eq!(
+                    command.remote_connection_key.as_ref(),
+                    Some(&expected_key),
+                    "build_edit_upload_command via on_check_result must carry remote_connection_key"
+                );
+            }
+            other => panic!("expected StartTransfer for upload, got {other:?}"),
+        }
+
+        // 3. plan_conflict_compare + conflict Overwrite upload
+        let mut edits_conflict = lifecycle();
+        let conflict_session = seed_session(&mut edits_conflict, EditPhase::RemoteConflict, 1);
+        let compare_command = edits_conflict
+            .plan_conflict_compare(conflict_session, ProfileId(5))
+            .expect("plan_conflict_compare must build download command");
+        match compare_command {
+            AppCommand::StartTransfer(command) => {
+                assert_eq!(
+                    command.remote_connection_key.as_ref(),
+                    Some(&expected_key),
+                    "plan_conflict_compare must carry remote_connection_key"
+                );
+            }
+            other => panic!("expected StartTransfer from plan_conflict_compare, got {other:?}"),
+        }
+
+        let overwrite_effects =
+            edits_conflict.resolve_conflict(conflict_session, ConflictChoice::Overwrite);
+        let overwrite_command = overwrite_effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                EditEffect::Dispatch { command, .. } => Some(command),
+                _ => None,
+            })
+            .expect("ConflictChoice::Overwrite must dispatch upload");
+        match overwrite_command {
+            AppCommand::StartTransfer(command) => {
+                assert_eq!(
+                    command.remote_connection_key.as_ref(),
+                    Some(&expected_key),
+                    "ConflictChoice::Overwrite upload must carry remote_connection_key"
+                );
+            }
+            other => panic!("expected StartTransfer for conflict overwrite, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sibling_tab_reopen_routes_open_editor_to_acting_tab_and_lookup_sees_owner() {
+        let mut edits = lifecycle();
+        let session_id = seed_session(&mut edits, EditPhase::Editing, 1);
+        let temp_path = edits
+            .session(session_id)
+            .expect("session registered")
+            .local_temp_path
+            .clone();
+
+        let key = connection_key();
+        let active = edits
+            .find_active_for_connection_remote_path(&key, &RemotePath::new("/srv/a.txt"))
+            .expect("sibling tab query must find active session");
+        assert_eq!(active.id, session_id);
+        assert_eq!(active.tab_id, TabId(1));
+
+        // Sibling TabId(2) on the same connection reopens the same remote file.
+        let mut sibling_pending = pending("/srv/a.txt");
+        sibling_pending.tab_id = TabId(2);
+        let BeginEdit::Handled(effects) = edits.begin(sibling_pending, |_| true) else {
+            panic!("expected existing edit session to be reused");
+        };
+        assert_eq!(
+            effects,
+            vec![EditEffect::OpenEditor {
+                tab_id: TabId(2),
+                temp_path,
+            }],
+            "OpenEditor effect must route to the acting sibling tab, not the original owner tab"
         );
     }
 }

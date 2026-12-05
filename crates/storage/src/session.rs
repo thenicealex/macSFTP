@@ -1,21 +1,46 @@
-use macsftp_core::{LocalPath, WindowSessionId, is_bidi_or_control};
+use macsftp_core::{FileSort, LocalPath, WindowSessionId, is_bidi_or_control};
 use serde::{Deserialize, Serialize};
+use tracing::info;
 
 use super::StorageError;
 use crate::write_private_file_atomically;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTabKind {
+    #[default]
+    Empty,
+    Local,
+    Remote,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTabSnapshot {
+    #[serde(default)]
+    pub kind: SessionTabKind,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
+    #[serde(default)]
     pub port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_path: Option<String>,
+    pub path: Option<String>,
+    #[serde(default)]
+    pub sort: FileSort,
+    #[serde(default)]
+    pub show_hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SessionPaneGroupSnapshot {
+    #[serde(default)]
+    pub active_tab_index: usize,
+    #[serde(default)]
+    pub tabs: Vec<SessionTabSnapshot>,
 }
 
 // `PartialEq` only: the remembered layout is an `f32`, which has no `Eq`.
@@ -23,12 +48,12 @@ pub struct SessionTabSnapshot {
 pub struct SessionWindowSnapshot {
     pub id: WindowSessionId,
     #[serde(default)]
-    pub active_tab_index: usize,
+    pub left_pane: SessionPaneGroupSnapshot,
     #[serde(default)]
-    pub tabs: Vec<SessionTabSnapshot>,
-    /// Share of the content area the local pane took, so a window reopens with
+    pub right_pane: SessionPaneGroupSnapshot,
+    /// Share of the content area the left pane took, so a window reopens with
     /// the balance the user left it at. `serde(default)` keeps sessions written
-    /// before it was recorded loading unchanged.
+    /// without a recorded layout loading cleanly.
     #[serde(default)]
     pub pane_split_ratio: Option<f32>,
     /// Transfer drawer height in points.
@@ -50,16 +75,49 @@ struct SessionVersion {
     version: u32,
 }
 
-#[derive(Deserialize)]
-struct LegacySessionFileV1 {
-    #[serde(default)]
-    active_tab_index: usize,
-    #[serde(default)]
-    tabs: Vec<SessionTabSnapshot>,
+fn sanitize_pane_group(pane: &mut SessionPaneGroupSnapshot) {
+    if pane.tabs.is_empty() {
+        pane.active_tab_index = 0;
+    } else if pane.active_tab_index >= pane.tabs.len() {
+        pane.active_tab_index = pane.tabs.len() - 1;
+    }
+    for tab in &mut pane.tabs {
+        if tab.kind == SessionTabKind::Remote && tab.port == 0 {
+            tab.port = 22;
+        }
+        if tab.title.chars().any(is_bidi_or_control) {
+            tab.title = tab
+                .title
+                .chars()
+                .filter(|c| !is_bidi_or_control(*c))
+                .collect();
+            if tab.title.is_empty() {
+                tab.title = match tab.kind {
+                    SessionTabKind::Empty => "New Tab".to_string(),
+                    SessionTabKind::Local => "Local".to_string(),
+                    SessionTabKind::Remote => "Restored Connection".to_string(),
+                };
+            }
+        }
+        if tab.host.chars().any(is_bidi_or_control) {
+            tab.host = tab
+                .host
+                .chars()
+                .filter(|c| !is_bidi_or_control(*c))
+                .collect();
+        }
+        if tab.username.chars().any(is_bidi_or_control) {
+            tab.username = tab
+                .username
+                .chars()
+                .filter(|c| !is_bidi_or_control(*c))
+                .collect();
+        }
+    }
 }
 
 impl SessionFile {
-    pub const CURRENT_VERSION: u32 = 2;
+    pub const CURRENT_VERSION: u32 = 3;
 
     pub fn empty() -> Self {
         Self {
@@ -77,21 +135,8 @@ impl SessionFile {
             window.transfer_drawer_height = window
                 .transfer_drawer_height
                 .filter(|height| height.is_finite() && *height > 0.0);
-            for tab in &mut window.tabs {
-                if tab.port == 0 {
-                    tab.port = 22;
-                }
-                if tab.title.chars().any(is_bidi_or_control) {
-                    tab.title = tab
-                        .title
-                        .chars()
-                        .filter(|c| !is_bidi_or_control(*c))
-                        .collect();
-                    if tab.title.is_empty() {
-                        tab.title = "Restored Connection".to_string();
-                    }
-                }
-            }
+            sanitize_pane_group(&mut window.left_pane);
+            sanitize_pane_group(&mut window.right_pane);
         }
     }
 
@@ -103,24 +148,13 @@ impl SessionFile {
                         message: error.to_string(),
                     })?;
                 match version.version {
-                    0 | 1 => {
-                        let legacy: LegacySessionFileV1 =
-                            serde_json::from_str(&contents).map_err(|error| {
-                                StorageError::Parse {
-                                    message: error.to_string(),
-                                }
-                            })?;
-                        SessionFile {
-                            version: Self::CURRENT_VERSION,
-                            active_window_index: 0,
-                            windows: vec![SessionWindowSnapshot {
-                                id: WindowSessionId(1),
-                                active_tab_index: legacy.active_tab_index,
-                                tabs: legacy.tabs,
-                                pane_split_ratio: None,
-                                transfer_drawer_height: None,
-                            }],
-                        }
+                    0..=2 => {
+                        info!(
+                            legacy_version = version.version,
+                            current_version = Self::CURRENT_VERSION,
+                            "resetting legacy session.json to default dual-pane state"
+                        );
+                        Self::empty()
                     }
                     Self::CURRENT_VERSION => {
                         serde_json::from_str(&contents).map_err(|error| StorageError::Parse {
@@ -283,64 +317,132 @@ mod tests {
     }
 
     #[test]
-    fn session_round_trip_preserves_tabs_and_active_index() {
+    fn session_round_trip_preserves_dual_pane_tabs_sort_and_hidden() {
+        use macsftp_core::{FileSortField, SortDirection};
+
         let path = temp_path("roundtrip");
         let mut store = SessionStore::open_or_empty(path.clone());
+        let custom_sort = FileSort {
+            field: FileSortField::ModifiedAt,
+            direction: SortDirection::Descending,
+            directories_first: false,
+        };
         store.replace(SessionFile {
             version: SessionFile::CURRENT_VERSION,
             active_window_index: 0,
             windows: vec![SessionWindowSnapshot {
                 id: WindowSessionId(7),
-                active_tab_index: 1,
-                pane_split_ratio: None,
-                transfer_drawer_height: None,
-                tabs: vec![
-                    SessionTabSnapshot {
-                        title: "a.example".into(),
-                        profile_id: Some(3),
-                        host: "a.example".into(),
-                        port: 22,
-                        username: "alex".into(),
-                        local_path: Some("/Users/alex".into()),
-                        remote_path: Some("/home/alex".into()),
-                    },
-                    SessionTabSnapshot {
-                        title: "b.example".into(),
-                        profile_id: None,
-                        host: "b.example".into(),
-                        port: 2222,
-                        username: "root".into(),
-                        local_path: None,
-                        remote_path: None,
-                    },
-                ],
+                left_pane: SessionPaneGroupSnapshot {
+                    active_tab_index: 0,
+                    tabs: vec![
+                        SessionTabSnapshot {
+                            kind: SessionTabKind::Local,
+                            title: "Home".into(),
+                            profile_id: None,
+                            host: String::new(),
+                            port: 0,
+                            username: String::new(),
+                            path: Some("/Users/alex".into()),
+                            sort: custom_sort.clone(),
+                            show_hidden: true,
+                        },
+                        SessionTabSnapshot {
+                            kind: SessionTabKind::Empty,
+                            title: "New Tab".into(),
+                            profile_id: None,
+                            host: String::new(),
+                            port: 0,
+                            username: String::new(),
+                            path: None,
+                            sort: FileSort::default(),
+                            show_hidden: false,
+                        },
+                    ],
+                },
+                right_pane: SessionPaneGroupSnapshot {
+                    active_tab_index: 1,
+                    tabs: vec![
+                        SessionTabSnapshot {
+                            kind: SessionTabKind::Remote,
+                            title: "a.example".into(),
+                            profile_id: Some(3),
+                            host: "a.example".into(),
+                            port: 22,
+                            username: "alex".into(),
+                            path: Some("/home/alex".into()),
+                            sort: FileSort::default(),
+                            show_hidden: false,
+                        },
+                        SessionTabSnapshot {
+                            kind: SessionTabKind::Remote,
+                            title: "b.example".into(),
+                            profile_id: None,
+                            host: "b.example".into(),
+                            port: 2222,
+                            username: "root".into(),
+                            path: None,
+                            sort: FileSort {
+                                field: FileSortField::Size,
+                                direction: SortDirection::Ascending,
+                                directories_first: true,
+                            },
+                            show_hidden: true,
+                        },
+                    ],
+                },
+                pane_split_ratio: Some(0.55),
+                transfer_drawer_height: Some(180.0),
             }],
         });
         store.save().expect("save session");
         let reloaded = SessionStore::open(path).expect("reopen");
-        assert_eq!(reloaded.file().windows[0].id, WindowSessionId(7));
-        assert_eq!(reloaded.file().windows[0].active_tab_index, 1);
-        assert_eq!(reloaded.file().windows[0].tabs.len(), 2);
-        assert_eq!(reloaded.file().windows[0].tabs[0].profile_id, Some(3));
-        assert_eq!(reloaded.file().windows[0].tabs[1].port, 2222);
+        let window = &reloaded.file().windows[0];
+        assert_eq!(window.id, WindowSessionId(7));
+        assert_eq!(window.left_pane.active_tab_index, 0);
+        assert_eq!(window.left_pane.tabs.len(), 2);
+        assert_eq!(window.left_pane.tabs[0].kind, SessionTabKind::Local);
+        assert_eq!(window.left_pane.tabs[0].sort, custom_sort);
+        assert!(window.left_pane.tabs[0].show_hidden);
+        assert_eq!(window.left_pane.tabs[1].kind, SessionTabKind::Empty);
+
+        assert_eq!(window.right_pane.active_tab_index, 1);
+        assert_eq!(window.right_pane.tabs.len(), 2);
+        assert_eq!(window.right_pane.tabs[0].kind, SessionTabKind::Remote);
+        assert_eq!(window.right_pane.tabs[0].profile_id, Some(3));
+        assert_eq!(window.right_pane.tabs[1].port, 2222);
+        assert!(window.right_pane.tabs[1].show_hidden);
+        assert_eq!(window.right_pane.tabs[1].sort.field, FileSortField::Size);
     }
 
     #[test]
-    fn version_one_migrates_to_one_window() {
-        let path = temp_path("v1");
-        std::fs::write(
-            path.as_str(),
-            r#"{"version":1,"active_tab_index":1,"tabs":[{"title":"a","host":"a","port":22,"username":"u"},{"title":"b","host":"b","port":22,"username":"u"}]}"#,
-        )
-        .expect("write v1 session fixture");
+    fn legacy_version_one_and_two_reset_cleanly_without_initial_error() {
+        let fixtures = [
+            (
+                "legacy-v1",
+                r#"{"version":1,"active_tab_index":1,"tabs":[{"title":"a","host":"a","port":22,"username":"u"}]}"#,
+            ),
+            (
+                "legacy-v2",
+                r#"{"version":2,"active_window_index":0,"windows":[{"id":1,"active_tab_index":0,"tabs":[{"title":"a","host":"a","port":22,"username":"u","local_path":"/tmp","remote_path":"/srv"}]}]}"#,
+            ),
+        ];
+        for (label, payload) in fixtures {
+            let path = temp_path(label);
+            std::fs::write(path.as_str(), payload).expect("write legacy session fixture");
 
-        let store = SessionStore::open(path).expect("v1 session should migrate");
-        assert_eq!(store.file().version, SessionFile::CURRENT_VERSION);
-        assert_eq!(store.file().active_window_index, 0);
-        assert_eq!(store.file().windows.len(), 1);
-        assert_eq!(store.file().windows[0].id, WindowSessionId(1));
-        assert_eq!(store.file().windows[0].active_tab_index, 1);
-        assert_eq!(store.file().windows[0].tabs.len(), 2);
+            let store = SessionStore::open_or_empty(path.clone());
+            assert!(
+                store.initial_error().is_none(),
+                "{label} must reset cleanly without setting initial_error"
+            );
+            assert_eq!(store.file().version, SessionFile::CURRENT_VERSION);
+            assert!(store.file().windows.is_empty());
+            // Normal save remains enabled (not blocked by RecoveryRequired).
+            store
+                .save()
+                .expect("normal save must succeed after clean legacy reset");
+            std::fs::remove_file(path.as_str()).expect("clean up fixture");
+        }
     }
 
     #[test]
@@ -415,18 +517,23 @@ mod tests {
             active_window_index: 0,
             windows: vec![SessionWindowSnapshot {
                 id: WindowSessionId(1),
+                left_pane: SessionPaneGroupSnapshot::default(),
+                right_pane: SessionPaneGroupSnapshot {
+                    active_tab_index: 0,
+                    tabs: vec![SessionTabSnapshot {
+                        kind: SessionTabKind::Remote,
+                        title: "h".into(),
+                        profile_id: None,
+                        host: "h".into(),
+                        port: 22,
+                        username: "u".into(),
+                        path: Some("/srv".into()),
+                        sort: FileSort::default(),
+                        show_hidden: false,
+                    }],
+                },
                 pane_split_ratio: None,
                 transfer_drawer_height: None,
-                active_tab_index: 0,
-                tabs: vec![SessionTabSnapshot {
-                    title: "h".into(),
-                    profile_id: None,
-                    host: "h".into(),
-                    port: 22,
-                    username: "u".into(),
-                    local_path: None,
-                    remote_path: None,
-                }],
             }],
         });
         store.save().expect("save");
@@ -462,34 +569,32 @@ mod tests {
         std::fs::remove_dir_all(directory).expect("remove protected session directory");
     }
 
-    /// A session file written by a NEWER release is not "corrupt": the
-    /// recovery guidance differs (upgrade vs restore), so it must be
+    /// A session file written by a NEWER release (v4 or v99) is not "corrupt":
+    /// the recovery guidance differs (upgrade vs restore), so it must be
     /// classified as UnsupportedVersion rather than Parse.
     #[test]
     fn newer_session_version_reports_unsupported_version() {
-        let path = temp_path("future-version");
-        std::fs::write(path.as_str(), r#"{"version": 99}"#).expect("write future fixture");
+        for future_version in [4u32, 99u32] {
+            let path = temp_path(&format!("future-v{future_version}"));
+            let fixture = format!(r#"{{"version": {future_version}}}"#);
+            std::fs::write(path.as_str(), &fixture).expect("write future fixture");
 
-        let error = SessionStore::open(path.clone())
-            .err()
-            .expect("future version must be rejected");
-        assert!(matches!(
-            &error,
-            StorageError::UnsupportedVersion { found: 99, .. }
-        ));
-        assert_eq!(
-            match error {
-                StorageError::UnsupportedVersion { supported, .. } => supported,
-                _ => unreachable!("checked above"),
-            },
-            SessionFile::CURRENT_VERSION
-        );
-        // The future-version bytes are preserved untouched.
-        assert_eq!(
-            std::fs::read_to_string(path.as_str()).expect("reread fixture"),
-            r#"{"version": 99}"#
-        );
+            let error = SessionStore::open(path.clone())
+                .err()
+                .expect("future version must be rejected");
+            assert!(matches!(
+                &error,
+                StorageError::UnsupportedVersion { found, supported }
+                    if *found == future_version && *supported == SessionFile::CURRENT_VERSION
+            ));
+            // The future-version bytes are preserved untouched.
+            assert_eq!(
+                std::fs::read_to_string(path.as_str()).expect("reread fixture"),
+                fixture
+            );
+        }
     }
+
     /// The remembered layout is an `f32` in JSON, so it has to survive a
     /// write/read round trip exactly — otherwise a restart would nudge the
     /// divider every time.
@@ -497,8 +602,8 @@ mod tests {
     fn remembered_layout_round_trips_through_json() {
         let snapshot = SessionWindowSnapshot {
             id: WindowSessionId(3),
-            active_tab_index: 0,
-            tabs: Vec::new(),
+            left_pane: SessionPaneGroupSnapshot::default(),
+            right_pane: SessionPaneGroupSnapshot::default(),
             pane_split_ratio: Some(0.62),
             transfer_drawer_height: Some(220.5),
         };
@@ -512,41 +617,68 @@ mod tests {
         assert_eq!(back.windows.first(), Some(&snapshot));
     }
 
-    /// A session written before the layout was recorded still loads.
+    /// A v3 session written without optional layout/sort/hidden fields loads with defaults.
     #[test]
-    fn a_session_without_a_layout_loads_with_defaults() {
-        let json = r#"{"version":2,"active_window_index":0,"windows":[{"id":1,"active_tab_index":0,"tabs":[]}]}"#;
-        let file: SessionFile = serde_json::from_str(json).expect("legacy session loads");
+    fn a_session_without_optional_fields_loads_with_defaults() {
+        let json = r#"{"version":3,"active_window_index":0,"windows":[{"id":1,"left_pane":{"tabs":[{"kind":"local","title":"Local","path":"/tmp"}]},"right_pane":{"tabs":[]}}]}"#;
+        let file: SessionFile = serde_json::from_str(json).expect("minimal v3 session loads");
         let window = file.windows.first().expect("one window");
         assert_eq!(window.pane_split_ratio, None);
         assert_eq!(window.transfer_drawer_height, None);
+        assert_eq!(window.left_pane.tabs[0].sort, FileSort::default());
+        assert!(!window.left_pane.tabs[0].show_hidden);
     }
 
     #[test]
-    fn session_sanitize_filters_nan_and_port_zero_and_bidi() {
+    fn session_sanitize_filters_nan_port_zero_bidi_and_clamps_active_indices() {
         let mut session = SessionFile {
             version: SessionFile::CURRENT_VERSION,
             active_window_index: 0,
             windows: vec![SessionWindowSnapshot {
                 id: WindowSessionId(1),
-                active_tab_index: 0,
                 pane_split_ratio: Some(f32::NAN),
                 transfer_drawer_height: Some(-100.0),
-                tabs: vec![SessionTabSnapshot {
-                    title: "evil\u{202E}tab".into(),
-                    profile_id: None,
-                    host: "example.com".into(),
-                    port: 0,
-                    username: "user".into(),
-                    local_path: None,
-                    remote_path: None,
-                }],
+                left_pane: SessionPaneGroupSnapshot {
+                    active_tab_index: 99,
+                    tabs: vec![SessionTabSnapshot {
+                        kind: SessionTabKind::Local,
+                        title: "local\u{202E}dir".into(),
+                        profile_id: None,
+                        host: String::new(),
+                        port: 0,
+                        username: String::new(),
+                        path: Some("/tmp".into()),
+                        sort: FileSort::default(),
+                        show_hidden: false,
+                    }],
+                },
+                right_pane: SessionPaneGroupSnapshot {
+                    active_tab_index: 5,
+                    tabs: vec![SessionTabSnapshot {
+                        kind: SessionTabKind::Remote,
+                        title: "evil\u{202E}tab".into(),
+                        profile_id: None,
+                        host: "ex\u{202E}ample.com".into(),
+                        port: 0,
+                        username: "us\u{200E}er".into(),
+                        path: None,
+                        sort: FileSort::default(),
+                        show_hidden: false,
+                    }],
+                },
             }],
         };
         session.sanitize();
-        assert_eq!(session.windows[0].pane_split_ratio, None);
-        assert_eq!(session.windows[0].transfer_drawer_height, None);
-        assert_eq!(session.windows[0].tabs[0].port, 22);
-        assert_eq!(session.windows[0].tabs[0].title, "eviltab");
+        let window = &session.windows[0];
+        assert_eq!(window.pane_split_ratio, None);
+        assert_eq!(window.transfer_drawer_height, None);
+        assert_eq!(window.left_pane.active_tab_index, 0);
+        assert_eq!(window.left_pane.tabs[0].port, 0);
+        assert_eq!(window.left_pane.tabs[0].title, "localdir");
+        assert_eq!(window.right_pane.active_tab_index, 0);
+        assert_eq!(window.right_pane.tabs[0].port, 22);
+        assert_eq!(window.right_pane.tabs[0].title, "eviltab");
+        assert_eq!(window.right_pane.tabs[0].host, "example.com");
+        assert_eq!(window.right_pane.tabs[0].username, "user");
     }
 }

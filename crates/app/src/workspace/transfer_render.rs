@@ -5,7 +5,7 @@ use gpui_kit::{
     MouseButton, MouseDownEvent, ParentElement, Pixels, Role, SharedString, Styled, Window, div,
     prelude::*, px,
 };
-use macsftp_core::{EditPhase, EntryPath, TransferId, TransferJob, TransferState};
+use macsftp_core::{EditPhase, PaneTarget, TransferId, TransferJob, TransferState};
 use macsftp_ui::{
     ActiveTheme, IconName, TextRoleExt, connection_status, format_size, icon, icon_button,
     section_header_static, text_tooltip, transfer_row, transfer_title,
@@ -13,7 +13,6 @@ use macsftp_ui::{
 
 use crate::palette_commands::labeled_shortcut;
 use crate::resources::{ActiveResources, ActiveTransfers};
-use crate::workspace::PaneSide;
 
 /// How long the progress bar takes to ease toward a newly reported fraction.
 /// Chunk updates arrive far faster than the eye can resolve, so the bar chases
@@ -501,6 +500,9 @@ impl crate::workspace::Workspace {
                     Some(total) if *total > 0 => {
                         format!("{}%", bytes_done * 100 / total)
                     }
+                    _ if job.direction == macsftp_core::TransferDirection::LocalCopy => {
+                        "Copying…".to_string()
+                    }
                     _ => "Transferring…".to_string(),
                 };
                 (label.into(), theme.colors.accent)
@@ -658,29 +660,22 @@ impl crate::workspace::Workspace {
             }
         }
     }
-    /// Count of selected paths on the focused pane (local or remote).
+    /// Count of selected paths on the focused pane's active tab.
     pub(crate) fn focused_selection_count(&self) -> usize {
-        let Some(tab) = self.active_tab() else {
-            return 0;
-        };
-        tab.selection
-            .selected_paths
-            .iter()
-            .filter(|path| {
-                matches!(
-                    (self.focused_side, path),
-                    (PaneSide::Local, EntryPath::Local(_))
-                        | (PaneSide::Remote, EntryPath::Remote(_))
-                )
-            })
-            .count()
+        self.focused_tab()
+            .map(|tab| tab.selection.selected_paths.len())
+            .unwrap_or(0)
     }
 
     pub(crate) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
 
-        let (status_color, status_text) = match self.active_tab() {
-            Some(tab) => connection_status(&tab.connection, &theme),
+        let (status_color, status_text) = match self.focused_tab() {
+            Some(tab) => match &tab.target {
+                PaneTarget::Empty => (theme.colors.text_disabled, SharedString::from("New Tab")),
+                PaneTarget::Local(_) => (theme.colors.text_muted, SharedString::from("Local")),
+                PaneTarget::Remote(remote) => connection_status(&remote.connection, &theme),
+            },
             None => (
                 theme.colors.text_disabled,
                 SharedString::from("Not Connected"),
@@ -707,12 +702,16 @@ impl crate::workspace::Workspace {
             .filter(|job| matches!(job.state, TransferState::Failed { .. }))
             .count();
         let selected_edit = self.selected_edit_session(cx);
+        let sibling_editing = selected_edit.is_none() && self.selected_sibling_edit_session(cx);
 
         // One spoken summary for the whole bar: the dot is decorative, and the
         // trailing counts would otherwise read as separate fragments.
         let mut spoken = status_text.to_string();
         if selected_count > 0 {
             spoken.push_str(&format!(", {selected_count} selected"));
+        }
+        if sibling_editing {
+            spoken.push_str(", Editing in another tab");
         }
         if let Some(line) = &self.status_message {
             spoken.push_str(&format!(", {}", line.message));
@@ -788,6 +787,7 @@ impl crate::workspace::Workspace {
                                     .is_some_and(|s| s.local_modified);
                                 div()
                                     .id("upload-modified-file")
+                                    .debug_selector(|| "upload-modified-file".into())
                                     .flex()
                                     .items_center()
                                     .h(px(18.0))
@@ -836,6 +836,28 @@ impl crate::workspace::Workspace {
                                 .child("Review Changes")
                                 .into_any_element(),
                         })
+                    })
+                    .when(sibling_editing, |row| {
+                        row.child(
+                            div()
+                                .id("editing-in-another-tab")
+                                .debug_selector(|| "editing-in-another-tab".into())
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .h(px(18.0))
+                                .px_2()
+                                .rounded(theme.sizes.button_radius)
+                                .border_1()
+                                .border_color(theme.colors.border)
+                                .bg(theme.colors.surface)
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_muted)
+                                .tooltip(text_tooltip(
+                                    "This file is open for editing in another tab. Switch to that tab to upload changes.",
+                                ))
+                                .child("Editing in another tab"),
+                        )
                     })
                     .child(
                         div()
@@ -924,6 +946,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(1),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp/file.txt")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/file.txt")),
                 state: plan_state,
@@ -1023,6 +1046,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(1),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp/dir")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/dir")),
                 state: TransferPlanState::Completed,
@@ -1055,6 +1079,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(1),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp/dir")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/dir")),
                 state: TransferPlanState::Planning,

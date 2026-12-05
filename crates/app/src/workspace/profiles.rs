@@ -965,14 +965,16 @@ impl crate::workspace::Workspace {
                             "could not decouple recents from deleted profile"
                         );
                     }
-                    for tab in self.state.tabs.tabs_mut() {
-                        if tab.profile_id == Some(profile_id) {
-                            tab.profile_id = None;
-                        }
-                        if let Some(target) = tab.restored_target.as_mut()
-                            && target.profile_id == Some(profile_id)
-                        {
-                            target.profile_id = None;
+                    for tab in self.state.all_tabs_mut() {
+                        if let Some(remote) = tab.remote_mut() {
+                            if remote.profile_id == Some(profile_id) {
+                                remote.profile_id = None;
+                            }
+                            if let Some(target) = remote.restored_target.as_mut()
+                                && target.profile_id == Some(profile_id)
+                            {
+                                target.profile_id = None;
+                            }
                         }
                     }
                     self.show_status("Saved connection deleted.".into(), cx);
@@ -1019,27 +1021,15 @@ impl crate::workspace::Workspace {
                 self.set_settings_section(SettingsSection::Profiles, cx);
             }
         }
-        self.restore_focus_after_profile_delete(window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 
     /// Dismiss the profile-delete confirmation without deleting.
     pub(crate) fn cancel_delete_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.profile_delete_confirm = None;
-        self.restore_focus_after_profile_delete(window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
-    }
-
-    /// After dismissing the delete confirm, return keyboard focus to Connect
-    /// or Settings when those surfaces are still open (not always the file pane).
-    fn restore_focus_after_profile_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.connect_form_ui.form.is_some() {
-            window.focus(&self.connect_form_ui.focus, cx);
-        } else if self.surface == WorkspaceSurface::Settings {
-            window.focus(&self.workspace_focus, cx);
-        } else {
-            window.focus(self.pane_focus(self.focused_side), cx);
-        }
     }
 
     /// Leave Settings: discard unsaved editor drafts (including New Profile)
@@ -1052,7 +1042,7 @@ impl crate::workspace::Workspace {
         self.settings.profile_delete_confirm = None;
         self.settings.section = SettingsSection::General;
         self.surface = WorkspaceSurface::Files;
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 

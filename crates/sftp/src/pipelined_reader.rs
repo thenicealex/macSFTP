@@ -29,6 +29,7 @@ fn negotiated_chunk_size(
     let limit = match direction {
         TransferDirection::Download => max_read_len,
         TransferDirection::Upload => max_write_len,
+        TransferDirection::LocalCopy | TransferDirection::RemoteTransfer => 0,
     };
     if limit > 0 {
         chunk_size = limit.min(u64::from(DEFAULT_CHUNK_SIZE)) as u32;

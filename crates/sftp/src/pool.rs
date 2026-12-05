@@ -27,12 +27,25 @@ pub(crate) const DEFAULT_MAX_CHANNELS_PER_CONNECTION: usize = 9;
 /// Lowering below 2 would starve all transfers while a browsing tab is open.
 pub(crate) const MIN_CHANNELS_PER_CONNECTION: usize = 2;
 
+/// Availability of `needed` concurrent transfer channels on a [`SharedConnection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransferChannelBudget {
+    /// Channels can be reserved right now.
+    Ready,
+    /// Temporary contention with other running transfers; wait and re-check.
+    Wait,
+    /// Even with zero running transfers, `browsing_channels + needed` exceeds
+    /// the connection's `transfer_channel_ceiling`, so the job can never start.
+    ExceedsCeiling,
+}
+
 pub struct SharedConnection {
     pub connection_key: ConnectionKey,
     pub handle: client::Handle<ClientHandler>,
     pub remote_root: String,
     pub host_port_string: String,
     pub active_channels: AtomicUsize,
+    pub active_transfer_channels: AtomicUsize,
     pub max_transfer_channels: AtomicUsize,
     pub transfer_channel_ceiling: AtomicUsize,
     pub last_used: Mutex<Instant>,
@@ -43,6 +56,55 @@ pub struct SharedConnection {
 }
 
 impl SharedConnection {
+    /// Evaluate whether `needed` transfer channels can be reserved right now
+    /// (1 for single-server transfers or each side of a cross-server relay,
+    /// 2 for a same-server `Remote -> Remote` relay).
+    pub(crate) fn transfer_channel_budget(&self, needed: usize) -> TransferChannelBudget {
+        use std::sync::atomic::Ordering;
+        let active_total = self.active_channels.load(Ordering::Acquire);
+        let active_transfers = self.active_transfer_channels.load(Ordering::Acquire);
+        let browsing = active_total.saturating_sub(active_transfers);
+        let ceiling = self.transfer_channel_ceiling.load(Ordering::Acquire);
+        if browsing.saturating_add(needed) > ceiling {
+            return TransferChannelBudget::ExceedsCeiling;
+        }
+        let mut cap = self
+            .max_transfer_channels
+            .load(Ordering::Acquire)
+            .min(ceiling);
+        // Prevent slow-start deadlock: when no transfer is currently active on
+        // this connection, allow the first transfer (including a 2-channel
+        // same-server relay alongside open browsing tabs) to start so long as
+        // it fits under the negotiated ceiling.
+        if active_transfers == 0 {
+            cap = cap.max(browsing.saturating_add(needed)).min(ceiling);
+        }
+        if active_total.saturating_add(needed) <= cap {
+            TransferChannelBudget::Ready
+        } else {
+            TransferChannelBudget::Wait
+        }
+    }
+
+    /// Atomically account for `count` newly started transfer channels and return
+    /// the resulting total `active_channels` (`active_at_start`).
+    pub(crate) fn reserve_transfer_channels(&self, count: usize) -> usize {
+        use std::sync::atomic::Ordering;
+        self.active_transfer_channels
+            .fetch_add(count, Ordering::AcqRel);
+        self.active_channels.fetch_add(count, Ordering::AcqRel) + count
+    }
+
+    /// Release `count` previously reserved transfer channels and stamp `last_used`.
+    pub(crate) fn release_transfer_channels(&self, count: usize) {
+        use std::sync::atomic::Ordering;
+        self.active_transfer_channels
+            .fetch_sub(count, Ordering::AcqRel);
+        self.active_channels.fetch_sub(count, Ordering::AcqRel);
+        if let Ok(mut last_used) = self.last_used.lock() {
+            *last_used = Instant::now();
+        }
+    }
     /// Halve the per-connection transfer channel cap (down to
     /// [`MIN_CHANNELS_PER_CONNECTION`]) when a concurrent channel or SFTP
     /// request fails under multi-channel load, and lock the ceiling so
@@ -412,6 +474,7 @@ impl ConnectionManager {
                     remote_root: root,
                     host_port_string: format!("{}:{}", settings.host, settings.port),
                     active_channels: AtomicUsize::new(0),
+                    active_transfer_channels: AtomicUsize::new(0),
                     max_transfer_channels: AtomicUsize::new(MIN_CHANNELS_PER_CONNECTION),
                     transfer_channel_ceiling: AtomicUsize::new(DEFAULT_MAX_CHANNELS_PER_CONNECTION),
                     last_used: Mutex::new(Instant::now()),
@@ -421,17 +484,26 @@ impl ConnectionManager {
             }
             .await;
 
-            if let Ok(shared) = &result {
-                if manager.mark_connected(&key_clone, attempt, shared.clone()) {
+            match &result {
+                Ok(shared) => {
+                    if manager.mark_connected(&key_clone, attempt, shared.clone()) {
+                        guard.completed = true;
+                    } else {
+                        warn!(
+                            target: "macsftp_sftp::connection",
+                            host = settings.host.as_str(),
+                            port = settings.port,
+                            attempt,
+                            "discarding the result of a superseded connection attempt"
+                        );
+                    }
+                }
+                Err(_) => {
+                    // Remove the `Connecting` entry before broadcasting the
+                    // failure so no concurrent caller can `resubscribe()` after
+                    // `tx.send()` and observe `RecvError::Closed`.
+                    manager.abandon_attempt(&key_clone, attempt);
                     guard.completed = true;
-                } else {
-                    warn!(
-                        target: "macsftp_sftp::connection",
-                        host = settings.host.as_str(),
-                        port = settings.port,
-                        attempt,
-                        "discarding the result of a superseded connection attempt"
-                    );
                 }
             }
             let _ = tx.send(result);
@@ -1011,5 +1083,112 @@ mod tests {
 
     async fn futures_pending() {
         std::future::pending::<()>().await;
+    }
+
+    #[tokio::test]
+    async fn transfer_channel_budget_avoids_same_server_slow_start_deadlock_and_respects_ceiling() {
+        use super::{MIN_CHANNELS_PER_CONNECTION, TransferChannelBudget};
+        use std::sync::{Arc, Mutex};
+
+        let Some(server) = macsftp_test_support::SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let manager = Arc::new(ConnectionManager::new());
+        let known_hosts_path = server.fixture_dir.join("pool-budget-known-hosts");
+        std::fs::write(
+            &known_hosts_path,
+            format!("[127.0.0.1]:{} {}\n", server.port, server.host_public_key),
+        )
+        .expect("write known_hosts");
+        let known_hosts = Arc::new(Mutex::new(KnownHostsStore::load(&known_hosts_path, None)));
+        let trust_config = Arc::new(HostTrustConfig::new(known_hosts_path, None));
+        let trust_registry = Arc::new(TrustRegistry::new());
+        let (event_tx, _event_rx) = flume::bounded(32);
+        let settings = ConnectionSettings {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            username: server.username.clone(),
+            auth: AuthCredential::PrivateKey {
+                key_path: server.client_key_path.display().to_string(),
+                passphrase: None,
+            },
+            route: ResolvedConnectionRoute::Direct,
+        };
+        let scope = RemoteEventScope::new(macsftp_core::TabId(1), SessionId(1), 1);
+        let mut rx = manager.get_or_connect(
+            &settings,
+            &ConnectionPoolIdentity::Ephemeral(SessionId(1)),
+            &scope,
+            known_hosts,
+            trust_config,
+            trust_registry,
+            event_tx,
+        );
+        let connection = rx
+            .recv()
+            .await
+            .expect("broadcast")
+            .expect("connect to test sshd");
+
+        // Simulate 2 browsing tabs on one SharedConnection with initial slow-start cap = 2,
+        // ceiling = 9: a same-server relay needing 2 channels must be Ready (not deadlocked!).
+        connection
+            .active_channels
+            .store(2, std::sync::atomic::Ordering::Release);
+        connection
+            .active_transfer_channels
+            .store(0, std::sync::atomic::Ordering::Release);
+        connection.max_transfer_channels.store(
+            MIN_CHANNELS_PER_CONNECTION,
+            std::sync::atomic::Ordering::Release,
+        );
+        assert_eq!(
+            connection.transfer_channel_budget(2),
+            TransferChannelBudget::Ready,
+            "first same-server relay with 2 browsing tabs must bypass slow-start=2 under ceiling=9"
+        );
+
+        // Reserving 2 channels accounts for both active_channels and active_transfer_channels.
+        let active_at_start = connection.reserve_transfer_channels(2);
+        assert_eq!(active_at_start, 4);
+        assert_eq!(
+            connection
+                .active_transfer_channels
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        // While that relay is active and cap=2, a second relay must Wait (temporary contention).
+        assert_eq!(
+            connection.transfer_channel_budget(2),
+            TransferChannelBudget::Wait
+        );
+        connection.release_transfer_channels(2);
+        assert_eq!(
+            connection
+                .active_channels
+                .load(std::sync::atomic::Ordering::Acquire),
+            2
+        );
+        assert_eq!(
+            connection
+                .active_transfer_channels
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+
+        // Tight bastion ceiling=2 with 1 browsing channel: needed=2 can never fit -> ExceedsCeiling.
+        connection
+            .active_channels
+            .store(1, std::sync::atomic::Ordering::Release);
+        connection.cap_transfer_concurrency(2);
+        assert_eq!(
+            connection.transfer_channel_budget(2),
+            TransferChannelBudget::ExceedsCeiling
+        );
+        assert_eq!(
+            connection.transfer_channel_budget(1),
+            TransferChannelBudget::Ready
+        );
     }
 }

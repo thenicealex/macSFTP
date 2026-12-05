@@ -15,12 +15,17 @@ use crate::workspace::overlay::OverlayFade;
 
 impl Workspace {
     pub(crate) fn palette_context(&self) -> PaletteContext {
+        let focused_pane = self.state.pane(self.state.focused_slot);
         PaletteContext {
-            has_tabs: !self.state.tabs.tabs().is_empty(),
-            has_active_tab: self.state.tabs.active_tab_id().is_some(),
-            remote_connected: self
-                .active_tab()
-                .is_some_and(|tab| matches!(tab.connection, ConnectionState::Connected { .. })),
+            has_tabs: !focused_pane.is_empty(),
+            has_active_tab: focused_pane.active_tab_id().is_some(),
+            focused_remote_connected: self.focused_tab().is_some_and(|tab| {
+                tab.remote().is_some_and(|remote| {
+                    matches!(remote.connection, ConnectionState::Connected { .. })
+                })
+            }),
+            can_transfer_between_panes: self.can_transfer_between_active_panes(),
+            local_remote_transfer_ready: self.active_connected_local_remote_pair().is_some(),
         }
     }
 
@@ -41,7 +46,7 @@ impl Workspace {
         self.palette.open = false;
         self.palette.input.clear();
         self.palette.selected = 0;
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 

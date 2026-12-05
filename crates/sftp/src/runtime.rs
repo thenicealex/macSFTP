@@ -734,9 +734,8 @@ async fn command_dispatch_loop(
                                                 &failure,
                                             );
                                             let event = connection_failure_event(&scope, &failure);
-                                            if let Some(event) = event
-                                                && let Err(send_error) =
-                                                    event_tx_clone.send_async(event).await
+                                            if let Err(send_error) =
+                                                event_tx_clone.send_async(event).await
                                             {
                                                 warn!(error = %send_error, "connection lifecycle event dropped");
                                             }
@@ -751,9 +750,7 @@ async fn command_dispatch_loop(
                                         &failure,
                                     );
                                     let event = connection_failure_event(&scope, &failure);
-                                    if let Some(event) = event
-                                        && let Err(send_error) =
-                                            event_tx_clone.send_async(event).await
+                                    if let Err(send_error) = event_tx_clone.send_async(event).await
                                     {
                                         warn!(error = %send_error, "connection lifecycle event dropped");
                                     }
@@ -769,6 +766,25 @@ async fn command_dispatch_loop(
                                         failure = "connection_result_unavailable",
                                         "connection failed"
                                     );
+                                    let error = UserFacingError::new(
+                                        ErrorCode::ChannelClosed,
+                                        "Connection Failed",
+                                        format!("Could not connect to {host_clone}:{port}."),
+                                    )
+                                    .with_retryable(true);
+                                    if let Err(send_error) = event_tx_clone
+                                        .send_async(AppEvent::TabDisconnected(RemoteScoped::new(
+                                            scope,
+                                            macsftp_core::TabDisconnected {
+                                                reason: macsftp_core::DisconnectReason::Error(
+                                                    error,
+                                                ),
+                                            },
+                                        )))
+                                        .await
+                                    {
+                                        warn!(error = %send_error, "connection lifecycle event dropped");
+                                    }
                                 }
                             }
                         });
@@ -948,7 +964,7 @@ async fn command_dispatch_loop(
 
             Ok(AppCommand::StartTransfer(command)) => {
                 if let Err(error) = transfer_manager_tx
-                    .send_async(TransferManagerRequest::Start(command))
+                    .send_async(TransferManagerRequest::Start(Box::new(command)))
                     .await
                 {
                     warn!(error = %error, "transfer start could not reach transfer manager");
@@ -1164,52 +1180,16 @@ async fn emit_remote_entry_resolve_failure(
 }
 
 /// Translate a physical connection failure into the lifecycle event the
-/// runtime would publish for this logical connection attempt.
+/// runtime publishes for this logical connection attempt.
 ///
 /// The logical `scope` is supplied by the caller — it is never read from the
 /// failure, so a pooled handshake shared by several waiters gives each waiter
-/// its own scoped event. `HostKeyMismatch` now emits one non-retryable,
-/// session-scoped `AppEvent::HostKeyMismatch` instead of being dropped.
+/// its own scoped terminal event (including `AuthFailed` and `HostKeyMismatch`).
 fn connection_failure_event(
     scope: &RemoteEventScope,
     failure: &crate::physical_connection::ConnectFailure,
-) -> Option<AppEvent> {
-    match failure {
-        crate::physical_connection::ConnectFailure::HostKeyMismatch(details) => Some(
-            crate::physical_connection::host_key_mismatch_event(scope.clone(), details.clone()),
-        ),
-        crate::physical_connection::ConnectFailure::TrustRejected => {
-            Some(AppEvent::TabDisconnected(RemoteScoped::new(
-                scope.clone(),
-                macsftp_core::TabDisconnected {
-                    reason: macsftp_core::DisconnectReason::UserRequested,
-                },
-            )))
-        }
-        crate::physical_connection::ConnectFailure::TrustTimeout => {
-            Some(AppEvent::TabDisconnected(RemoteScoped::new(
-                scope.clone(),
-                macsftp_core::TabDisconnected {
-                    reason: macsftp_core::DisconnectReason::Error(
-                        macsftp_core::UserFacingError::new(
-                            ErrorCode::Unknown,
-                            "Trust prompt timed out",
-                            "You did not respond to the host key prompt in time.",
-                        ),
-                    ),
-                },
-            )))
-        }
-        crate::physical_connection::ConnectFailure::AuthFailed(_) => None,
-        crate::physical_connection::ConnectFailure::Connection(error) => {
-            Some(AppEvent::TabDisconnected(RemoteScoped::new(
-                scope.clone(),
-                macsftp_core::TabDisconnected {
-                    reason: macsftp_core::DisconnectReason::Error(error.clone()),
-                },
-            )))
-        }
-    }
+) -> AppEvent {
+    failure.to_app_event(scope)
 }
 
 /// Emit a `RemoteEditSnapshotDispatchFailed` when a check command cannot reach
@@ -1697,6 +1677,8 @@ mod tests {
                     tab_id: TabId(1),
                     session_epoch: 1,
                     profile_id: ProfileId(1),
+                    remote_connection_key: None,
+                    destination_remote: None,
                     direction: TransferDirection::Upload,
                     sources: vec![TransferEndpoint::Local(LocalPath::new(
                         fixture_path.display().to_string(),
@@ -1758,6 +1740,8 @@ mod tests {
                     tab_id: TabId(1),
                     session_epoch: 1,
                     profile_id: ProfileId(1),
+                    remote_connection_key: None,
+                    destination_remote: None,
                     direction: TransferDirection::Upload,
                     sources: vec![TransferEndpoint::Local(LocalPath::new(
                         fixture_path.display().to_string(),
@@ -1849,6 +1833,8 @@ mod tests {
                     tab_id: TabId(1),
                     session_epoch: 1,
                     profile_id: ProfileId(1),
+                    remote_connection_key: None,
+                    destination_remote: None,
                     direction: TransferDirection::Upload,
                     sources: vec![TransferEndpoint::Local(LocalPath::new(
                         fixture_path.display().to_string(),
@@ -1922,6 +1908,8 @@ mod tests {
                     tab_id: TabId(1),
                     session_epoch: 1,
                     profile_id: ProfileId(1),
+                    remote_connection_key: None,
+                    destination_remote: None,
                     direction: TransferDirection::Upload,
                     sources: vec![TransferEndpoint::Local(LocalPath::new(
                         fixture_path.display().to_string(),
@@ -2111,7 +2099,7 @@ mod tests {
         );
 
         match event {
-            Some(AppEvent::HostKeyMismatch(mismatch)) => {
+            AppEvent::HostKeyMismatch(mismatch) => {
                 assert_eq!(
                     mismatch.scope, scope,
                     "mismatch must carry the logical scope"
@@ -2141,7 +2129,7 @@ mod tests {
         );
 
         match event {
-            Some(AppEvent::HostKeyMismatch(mismatch)) => {
+            AppEvent::HostKeyMismatch(mismatch) => {
                 assert_eq!(
                     mismatch.scope, scope,
                     "mismatch must carry the logical scope"
@@ -2153,6 +2141,88 @@ mod tests {
                 );
             }
             other => panic!("expected exactly one scoped HostKeyMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pooled_auth_failure_uses_each_waiters_logical_scope() {
+        let auth_failure = macsftp_core::AuthFailure {
+            reason: UserFacingError::new(
+                ErrorCode::AuthFailed,
+                "Sign-In Failed",
+                "The server rejected your sign-in details.",
+            ),
+        };
+        let failure = crate::physical_connection::ConnectFailure::AuthFailed(auth_failure.clone());
+        let first_scope = RemoteEventScope::new(TabId(1), SessionId(10), 1);
+        let second_scope = RemoteEventScope::new(TabId(2), SessionId(20), 3);
+
+        for expected_scope in [&first_scope, &second_scope] {
+            match connection_failure_event(expected_scope, &failure) {
+                AppEvent::AuthFailed(scoped) => {
+                    assert_eq!(
+                        &scoped.scope, expected_scope,
+                        "auth failure must carry each waiting tab's logical scope"
+                    );
+                    assert_eq!(scoped.payload, auth_failure);
+                }
+                other => panic!("expected scoped AuthFailed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_connect_failure_variant_maps_to_caller_scoped_terminal_event() {
+        let scope = RemoteEventScope::new(TabId(9), SessionId(90), 4);
+
+        let rejected = connection_failure_event(
+            &scope,
+            &crate::physical_connection::ConnectFailure::TrustRejected,
+        );
+        match rejected {
+            AppEvent::TabDisconnected(scoped) => {
+                assert_eq!(scoped.scope, scope);
+                assert_eq!(
+                    scoped.payload.reason,
+                    macsftp_core::DisconnectReason::UserRequested
+                );
+            }
+            other => panic!("expected TabDisconnected for TrustRejected, got {other:?}"),
+        }
+
+        let timed_out = connection_failure_event(
+            &scope,
+            &crate::physical_connection::ConnectFailure::TrustTimeout,
+        );
+        match timed_out {
+            AppEvent::TabDisconnected(scoped) => {
+                assert_eq!(scoped.scope, scope);
+                assert!(matches!(
+                    scoped.payload.reason,
+                    macsftp_core::DisconnectReason::Error(_)
+                ));
+            }
+            other => panic!("expected TabDisconnected for TrustTimeout, got {other:?}"),
+        }
+
+        let conn_error = UserFacingError::new(
+            ErrorCode::NetworkTimeout,
+            "Connection Timed Out",
+            "Timed out.",
+        );
+        let connection_failed = connection_failure_event(
+            &scope,
+            &crate::physical_connection::ConnectFailure::Connection(conn_error.clone()),
+        );
+        match connection_failed {
+            AppEvent::TabDisconnected(scoped) => {
+                assert_eq!(scoped.scope, scope);
+                assert_eq!(
+                    scoped.payload.reason,
+                    macsftp_core::DisconnectReason::Error(conn_error)
+                );
+            }
+            other => panic!("expected TabDisconnected for Connection, got {other:?}"),
         }
     }
 
@@ -2820,5 +2890,28 @@ mod tests {
         assert_eq!(response.responses, vec!["secret-answer"]);
         assert_eq!(controller.keyboard_interactive_registry.pending_count(), 0);
         controller.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dispatch_fs_command_ignores_local_scope_with_read_epoch() {
+        let (event_tx, event_rx) = flume::bounded(8);
+        let sessions: HashMap<TabId, RemoteSessionHandle> = HashMap::new();
+        let command = FsCommand {
+            scope: FsScope::Local {
+                tab_id: TabId(1),
+                read_epoch: 3,
+            },
+            op: macsftp_core::FsOp::CreateDirectory {
+                parent: macsftp_core::FsPath::Local(LocalPath::new("/tmp")),
+                name: "ignored".into(),
+            },
+        };
+
+        dispatch_fs_command(command, &sessions, &event_tx).await;
+
+        assert!(
+            event_rx.try_recv().is_err(),
+            "local FsCommand must be ignored by the SFTP runtime without emitting events"
+        );
     }
 }

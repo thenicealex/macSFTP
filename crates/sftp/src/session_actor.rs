@@ -94,7 +94,7 @@ pub enum RemoteSessionRequest {
         responder: oneshot::Sender<Arc<crate::pool::SharedConnection>>,
     },
     PlanRemoteDownload {
-        command: StartTransferCommand,
+        command: Box<StartTransferCommand>,
         plan_id: TransferPlanId,
         created_at: Timestamp,
         next_transfer_id: Arc<AtomicU64>,
@@ -262,19 +262,21 @@ impl RemoteSessionActor {
             } => match open_transfer_sftp(&self.shared_connection.handle).await {
                 Ok(planning_sftp) => {
                     let event_tx = self.event_tx.clone();
+                    let source_connection_key = self.shared_connection.connection_key.clone();
                     std::mem::drop(tokio::spawn(async move {
                         let jobs = plan_remote_download(
                             planning_sftp,
-                            command,
+                            *command,
                             plan_id,
                             created_at,
                             next_transfer_id,
                             event_tx,
                             cancel,
+                            Some(source_connection_key),
                         )
                         .await;
                         if responder.send(jobs).is_err() {
-                            warn!("remote download planning result was not received");
+                            warn!("remote transfer planning result was not received");
                         }
                     }));
                 }

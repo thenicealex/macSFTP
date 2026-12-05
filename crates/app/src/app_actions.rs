@@ -1,4 +1,5 @@
 use gpui_kit::{App, KeyBinding, actions};
+use macsftp_core::PaneSlot;
 use tracing::warn;
 
 // Stable action names from the plan (§16) plus the file-list and tab
@@ -10,10 +11,13 @@ actions!(
         NewWindow,
         NewTab,
         CloseTab,
+        MoveTabToOppositePane,
+        SwapActiveTabs,
         ReconnectTab,
         RefreshPane,
-        FocusLocalPane,
-        FocusRemotePane,
+        FocusLeftPane,
+        FocusRightPane,
+        TransferSelection,
         UploadSelection,
         UploadEditedFile,
         DownloadSelection,
@@ -126,8 +130,8 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-shift-tab", TabSwitcherPrev, Some("Workspace")),
         KeyBinding::new("enter", ConfirmTabSwitcher, Some("TabSwitcher")),
         KeyBinding::new("escape", CancelActiveModal, Some("TabSwitcher")),
-        KeyBinding::new("cmd-1", FocusLocalPane, Some("Workspace")),
-        KeyBinding::new("cmd-2", FocusRemotePane, Some("Workspace")),
+        KeyBinding::new("cmd-1", FocusLeftPane, Some("Workspace")),
+        KeyBinding::new("cmd-2", FocusRightPane, Some("Workspace")),
         KeyBinding::new("cmd-j", ShowTransferDrawer, Some("Workspace")),
         KeyBinding::new("cmd-r", RefreshPane, Some("Workspace")),
         KeyBinding::new("cmd-shift-r", ReconnectTab, Some("Workspace")),
@@ -216,4 +220,33 @@ pub(crate) struct CopyRecentEndpoint {
 #[action(namespace = macsftp, no_json)]
 pub(crate) struct ForgetRecent {
     pub(crate) id: u64,
+}
+
+/// Tab context-menu commands targeting a specific tab or pane slot rather than
+/// the currently focused tab. Kept out of the command palette and keymap so
+/// right-clicking an inactive tab acts on that exact tab without shifting focus
+/// unexpectedly.
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct MoveTabContextAction {
+    pub(crate) tab_id: u64,
+    pub(crate) target_slot: PaneSlot,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct SwitchTabToLocalAction {
+    pub(crate) tab_id: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct NewTabInSlotAction {
+    pub(crate) slot: PaneSlot,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct CloseTabContextAction {
+    pub(crate) tab_id: u64,
 }

@@ -1,4 +1,4 @@
-//! Native (AppKit) context menus for the local and remote file panes.
+//! Native (AppKit) context menus for local and remote file panes.
 //!
 //! The menu model is plain data ([`NativeMenu`]), so the item set is unit
 //! tested without a window; only [`macsftp_native_menu::show`] touches AppKit.
@@ -6,16 +6,18 @@
 //! mouse and dispatches the selected item through the focused pane.
 
 use gpui_kit::base::input::NativeMenu;
-use gpui_kit::{App, Context, Pixels, Point, Window};
-use macsftp_core::FileKind;
+use gpui_kit::{Context, Pixels, Point, Window};
+use macsftp_core::{FileKind, FsSide, PaneSlot, PaneTarget, TabId};
 use tracing::warn;
 
 use crate::app_actions::{
-    ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, DeleteSelection, DownloadSelection,
-    ForgetRecent, NewFolder, OpenSelectedEntry, PasteFiles, RefreshPane, RenameEntry, ShowInFinder,
-    ToggleHiddenFiles, UploadSelection,
+    CloseTabContextAction, ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, DeleteSelection,
+    DownloadSelection, ForgetRecent, MoveTabContextAction, NewFolder, NewTabInSlotAction,
+    OpenSelectedEntry, PasteFiles, RefreshPane, RenameEntry, ShowInFinder, SwitchTabToLocalAction,
+    ToggleHiddenFiles, TransferSelection, UploadSelection,
 };
-use crate::workspace::{PaneSide, Workspace};
+use crate::workspace::Workspace;
+use crate::workspace::helpers::connected_transfer_session;
 
 /// What the user targeted inside a file pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,13 +33,16 @@ pub(crate) enum ContextMenuTarget {
 /// HIG conventions: primary action first, the destructive item in its own
 /// group, an ellipsis on items that still ask for input or confirmation, and
 /// commands that exist but are unavailable right now are disabled instead of
-/// hidden. Only side and entry-kind differences remove items (Show in Finder
-/// is local-only, Download is remote-only), because those commands never apply
-/// to the other pane.
+/// hidden. `self_connected` gates single-pane remote actions, while
+/// `can_transfer_to_opposite` gates cross-pane Upload/Download/Copy/Transfer
+/// independently (e.g., a connected remote pane opposite a disconnected remote
+/// pane keeps local file operations enabled while disabling cross-pane transfer).
 pub(crate) fn file_context_menu(
-    side: PaneSide,
+    side: FsSide,
     target: ContextMenuTarget,
-    remote_ready: bool,
+    self_connected: bool,
+    can_transfer_to_opposite: bool,
+    opposite_side: Option<FsSide>,
     can_paste: bool,
     show_hidden_files: bool,
 ) -> NativeMenu {
@@ -48,7 +53,7 @@ pub(crate) fn file_context_menu(
     };
     match (side, target) {
         (_, ContextMenuTarget::Background) => {
-            let enabled = side == PaneSide::Local || remote_ready;
+            let enabled = side == FsSide::Local || self_connected;
             NativeMenu::new()
                 .menu_with_disabled("New Folder…", !enabled, Box::new(NewFolder))
                 .separator()
@@ -56,45 +61,66 @@ pub(crate) fn file_context_menu(
                 .separator()
                 .menu(hidden_label, Box::new(ToggleHiddenFiles))
         }
-        // Every local row opens: folders navigate, links resolve their target,
-        // and files go to their default application (the Finder convention for
-        // the user's own disk), so the entry kind no longer splits the menu.
-        (PaneSide::Local, ContextMenuTarget::Entry(_)) => NativeMenu::new()
-            .menu("Open", Box::new(OpenSelectedEntry))
-            .separator()
-            .menu_with_disabled("Upload", !remote_ready, Box::new(UploadSelection))
-            .separator()
-            .menu("Rename…", Box::new(RenameEntry))
-            .menu("New Folder…", Box::new(NewFolder))
-            .separator()
-            .menu("Delete…", Box::new(DeleteSelection))
-            .separator()
-            .menu("Copy", Box::new(CopyFiles))
-            .menu_with_disabled("Paste", !can_paste, Box::new(PasteFiles))
-            .separator()
-            .menu("Copy Path", Box::new(CopyPath))
-            .menu("Show in Finder", Box::new(ShowInFinder))
-            .separator()
-            .menu(hidden_label, Box::new(ToggleHiddenFiles)),
-        (PaneSide::Remote, ContextMenuTarget::Entry(kind)) => {
+        (FsSide::Local, ContextMenuTarget::Entry(_)) => {
+            let menu = NativeMenu::new()
+                .menu("Open", Box::new(OpenSelectedEntry))
+                .separator();
+            let menu = if opposite_side == Some(FsSide::Local) {
+                menu.menu_with_disabled(
+                    "Copy to Opposite Pane",
+                    !can_transfer_to_opposite,
+                    Box::new(TransferSelection),
+                )
+            } else {
+                menu.menu_with_disabled(
+                    "Upload",
+                    !can_transfer_to_opposite,
+                    Box::new(UploadSelection),
+                )
+            };
+            menu.separator()
+                .menu("Rename…", Box::new(RenameEntry))
+                .menu("New Folder…", Box::new(NewFolder))
+                .separator()
+                .menu("Delete…", Box::new(DeleteSelection))
+                .separator()
+                .menu("Copy", Box::new(CopyFiles))
+                .menu_with_disabled("Paste", !can_paste, Box::new(PasteFiles))
+                .separator()
+                .menu("Copy Path", Box::new(CopyPath))
+                .menu("Show in Finder", Box::new(ShowInFinder))
+                .separator()
+                .menu(hidden_label, Box::new(ToggleHiddenFiles))
+        }
+        (FsSide::Remote, ContextMenuTarget::Entry(kind)) => {
             let open_label = match kind {
                 FileKind::Directory | FileKind::Symlink => "Open",
                 _ => "Open for Editing",
             };
-            NativeMenu::new()
-                .menu_with_disabled(open_label, !remote_ready, Box::new(OpenSelectedEntry))
+            let menu = NativeMenu::new()
+                .menu_with_disabled(open_label, !self_connected, Box::new(OpenSelectedEntry))
+                .separator();
+            let menu = if opposite_side == Some(FsSide::Remote) {
+                menu.menu_with_disabled(
+                    "Transfer to Opposite Pane",
+                    !can_transfer_to_opposite,
+                    Box::new(TransferSelection),
+                )
+            } else {
+                menu.menu_with_disabled(
+                    "Download",
+                    !can_transfer_to_opposite,
+                    Box::new(DownloadSelection),
+                )
+            };
+            menu.separator()
+                .menu_with_disabled("Rename…", !self_connected, Box::new(RenameEntry))
+                .menu_with_disabled("New Folder…", !self_connected, Box::new(NewFolder))
                 .separator()
-                .menu_with_disabled("Download", !remote_ready, Box::new(DownloadSelection))
-                .separator()
-                .menu_with_disabled("Rename…", !remote_ready, Box::new(RenameEntry))
-                .menu_with_disabled("New Folder…", !remote_ready, Box::new(NewFolder))
-                .separator()
-                .menu_with_disabled("Delete…", !remote_ready, Box::new(DeleteSelection))
+                .menu_with_disabled("Delete…", !self_connected, Box::new(DeleteSelection))
                 .separator()
                 .menu("Copy", Box::new(CopyFiles))
-                // Pasting into the server pane needs the session, unlike
-                // copying the selection it would move.
-                .menu_with_disabled("Paste", !can_paste || !remote_ready, Box::new(PasteFiles))
+                .menu_with_disabled("Paste", !can_paste || !self_connected, Box::new(PasteFiles))
                 .separator()
                 .menu("Copy Path", Box::new(CopyPath))
                 .separator()
@@ -103,39 +129,92 @@ pub(crate) fn file_context_menu(
     }
 }
 
+/// Build the native context menu for one pane tab.
+///
+/// Follows the same HIG rules as [`file_context_menu`]: unavailable commands
+/// stay visible and disabled rather than shifting menu order, and `Close Tab`
+/// sits in its own trailing group.
+pub(crate) fn tab_context_menu(
+    tab_id: TabId,
+    slot: PaneSlot,
+    is_local: bool,
+    is_sole_empty: bool,
+) -> NativeMenu {
+    let move_label = match slot {
+        PaneSlot::Left => "Move to Right Pane",
+        PaneSlot::Right => "Move to Left Pane",
+    };
+    NativeMenu::new()
+        .menu_with_disabled(
+            move_label,
+            is_sole_empty,
+            Box::new(MoveTabContextAction {
+                tab_id: tab_id.0,
+                target_slot: slot.opposite(),
+            }),
+        )
+        .menu_with_disabled(
+            "Switch to Local Files",
+            is_local,
+            Box::new(SwitchTabToLocalAction { tab_id: tab_id.0 }),
+        )
+        .menu("New Tab", Box::new(NewTabInSlotAction { slot }))
+        .separator()
+        .menu_with_disabled(
+            "Close Tab",
+            is_sole_empty,
+            Box::new(CloseTabContextAction { tab_id: tab_id.0 }),
+        )
+}
+
 impl Workspace {
     /// Select the row under the pointer (Transmit-style right-click semantics)
-    /// and present the native context menu for the pane at `position`.
+    /// and present the native context menu for `slot` at `position`.
     pub(crate) fn show_file_context_menu(
         &mut self,
-        side: PaneSide,
+        slot: PaneSlot,
         entry_index: Option<usize>,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Focus first: the presenter captures the focused handle and drops the
-        // selected action if focus moved while the menu was open.
-        self.focus_pane(side, window, cx);
+        self.focus_pane(slot, window, cx);
         if let Some(index) = entry_index {
-            self.select_index(side, index, cx);
+            self.select_index(slot, index, cx);
         }
-        let target = match entry_index.and_then(|index| self.entry_kind_at(side, index, cx)) {
+        let Some(tab) = self.active_tab(slot) else {
+            return;
+        };
+        let Some(side) = tab.fs_side() else {
+            return;
+        };
+        let self_connected = side == FsSide::Local || connected_transfer_session(tab).is_some();
+        let show_hidden_files = tab.show_hidden;
+        let can_transfer_to_opposite = self.can_transfer_between_active_panes();
+        let opposite_side = self
+            .active_tab(slot.opposite())
+            .and_then(|opposite| opposite.fs_side());
+        let can_paste = self.can_paste_into_slot(slot);
+        let target = match entry_index.and_then(|index| self.entry_kind_at(slot, index)) {
             Some(kind) => ContextMenuTarget::Entry(kind),
             None => ContextMenuTarget::Background,
         };
-        let remote_ready = self.fs_scope_for_side(PaneSide::Remote).is_some();
-        let can_paste = !self.file_clipboard.is_empty();
-        let show_hidden_files = self.show_hidden_files(side, cx);
-        let menu = file_context_menu(side, target, remote_ready, can_paste, show_hidden_files);
+        let menu = file_context_menu(
+            side,
+            target,
+            self_connected,
+            can_transfer_to_opposite,
+            opposite_side,
+            can_paste,
+            show_hidden_files,
+        );
         if let Err(error) = macsftp_native_menu::show(menu, position, window, cx) {
             warn!(%error, "could not present the file context menu");
         }
     }
 
     /// Present the recent-connection row menu: reconnect, copy the endpoint,
-    /// or forget the entry. Pure row actions — no pane state is involved, so
-    /// unlike the file menu nothing here is ever disabled.
+    /// or forget the entry.
     pub(crate) fn show_recent_context_menu(
         &mut self,
         recent_id: u64,
@@ -159,13 +238,37 @@ impl Workspace {
         }
     }
 
+    /// Present the native context menu for a tab in `slot`.
+    pub(crate) fn show_tab_context_menu(
+        &mut self,
+        slot: PaneSlot,
+        tab_id: TabId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.state.pane(slot);
+        let Some(tab) = pane.find_tab(tab_id) else {
+            return;
+        };
+        let is_local = tab.local().is_some();
+        let is_sole_empty = pane.tabs().len() == 1 && tab.is_empty();
+        let menu = tab_context_menu(tab_id, slot, is_local, is_sole_empty);
+        if let Err(error) = macsftp_native_menu::show(menu, position, window, cx) {
+            warn!(%error, "could not present the tab context menu");
+        }
+    }
+
     /// Kind of the entry at a visible index, used for menu item wording.
-    fn entry_kind_at(&self, side: PaneSide, visible_index: usize, cx: &App) -> Option<FileKind> {
-        let real_index = self.real_index_at(side, visible_index, cx)?;
-        let tab = self.active_tab()?;
-        match side {
-            PaneSide::Local => tab.local.entries.get(real_index).map(|entry| entry.kind),
-            PaneSide::Remote => tab.remote.entries.get(real_index).map(|entry| entry.kind),
+    fn entry_kind_at(&self, slot: PaneSlot, visible_index: usize) -> Option<FileKind> {
+        let real_index = self.real_index_at(slot, visible_index)?;
+        let tab = self.active_tab(slot)?;
+        match &tab.target {
+            PaneTarget::Empty => None,
+            PaneTarget::Local(local) => local.entries.get(real_index).map(|entry| entry.kind),
+            PaneTarget::Remote(remote) => {
+                remote.pane.entries.get(real_index).map(|entry| entry.kind)
+            }
         }
     }
 }
@@ -208,9 +311,11 @@ mod tests {
     #[test]
     fn local_directory_menu_groups_open_transfer_edit_delete_and_path() {
         let menu = file_context_menu(
-            PaneSide::Local,
+            FsSide::Local,
             ContextMenuTarget::Entry(FileKind::Directory),
             true,
+            true,
+            Some(FsSide::Remote),
             true,
             false,
         );
@@ -245,14 +350,14 @@ mod tests {
         assert_action::<ToggleHiddenFiles>(&menu, "Show Hidden Files");
     }
 
-    /// A local file opens in its default application, so the menu leads with
-    /// Open exactly like a folder or link does.
     #[test]
     fn local_file_menu_leads_with_open() {
         let menu = file_context_menu(
-            PaneSide::Local,
+            FsSide::Local,
             ContextMenuTarget::Entry(FileKind::File),
             true,
+            true,
+            Some(FsSide::Remote),
             true,
             false,
         );
@@ -262,11 +367,30 @@ mod tests {
     }
 
     #[test]
-    fn remote_file_menu_opens_for_editing_and_keeps_local_only_items_out() {
+    fn local_to_local_menu_offers_copy_to_opposite_pane() {
         let menu = file_context_menu(
-            PaneSide::Remote,
+            FsSide::Local,
             ContextMenuTarget::Entry(FileKind::File),
             true,
+            true,
+            Some(FsSide::Local),
+            true,
+            false,
+        );
+        assert_eq!(layout(&menu)[0], (Some("Open"), false));
+        assert_eq!(layout(&menu)[2], (Some("Copy to Opposite Pane"), false));
+        assert_action::<TransferSelection>(&menu, "Copy to Opposite Pane");
+        assert_action::<PasteFiles>(&menu, "Paste");
+    }
+
+    #[test]
+    fn remote_file_menu_opens_for_editing_and_keeps_local_only_items_out() {
+        let menu = file_context_menu(
+            FsSide::Remote,
+            ContextMenuTarget::Entry(FileKind::File),
+            true,
+            true,
+            Some(FsSide::Local),
             true,
             true,
         );
@@ -304,17 +428,17 @@ mod tests {
     #[test]
     fn disconnected_remote_menu_disables_session_commands_but_keeps_copy_path() {
         let menu = file_context_menu(
-            PaneSide::Remote,
+            FsSide::Remote,
             ContextMenuTarget::Entry(FileKind::Directory),
             false,
+            false,
+            Some(FsSide::Local),
             true,
             false,
         );
         for (label, disabled) in layout(&menu) {
             match label {
                 Some("Copy Path") => assert!(!disabled, "Copy Path works offline"),
-                // Copying a selection needs no session; pasting it into the
-                // server pane does.
                 Some("Copy") => assert!(!disabled, "Copy works offline"),
                 Some("Show Hidden Files") => {
                     assert!(!disabled, "Show Hidden Files works offline")
@@ -326,27 +450,73 @@ mod tests {
     }
 
     #[test]
-    fn local_upload_waits_for_a_remote_session() {
-        let disconnected = file_context_menu(
-            PaneSide::Local,
+    fn remote_to_remote_menu_offers_transfer_to_opposite_pane() {
+        let enabled = file_context_menu(
+            FsSide::Remote,
             ContextMenuTarget::Entry(FileKind::File),
-            false,
+            true,
+            true,
+            Some(FsSide::Remote),
             true,
             false,
         );
-        // Open stays available offline: a local file needs no session.
+        assert_eq!(layout(&enabled)[0], (Some("Open for Editing"), false));
+        assert_eq!(
+            layout(&enabled)[2],
+            (Some("Transfer to Opposite Pane"), false)
+        );
+        assert_action::<TransferSelection>(&enabled, "Transfer to Opposite Pane");
+        assert_action::<PasteFiles>(&enabled, "Paste");
+
+        let opposite_disconnected = file_context_menu(
+            FsSide::Remote,
+            ContextMenuTarget::Entry(FileKind::File),
+            true,
+            false,
+            Some(FsSide::Remote),
+            false,
+            false,
+        );
+        for (label, disabled) in layout(&opposite_disconnected) {
+            match label {
+                Some("Transfer to Opposite Pane") | Some("Paste") => {
+                    assert!(
+                        disabled,
+                        "{label:?} requires opposite Remote pane to be connected / clipboard"
+                    )
+                }
+                Some(_) => assert!(
+                    !disabled,
+                    "{label:?} must stay enabled for connected remote"
+                ),
+                None => {}
+            }
+        }
+    }
+
+    #[test]
+    fn local_upload_waits_for_a_remote_session() {
+        let disconnected = file_context_menu(
+            FsSide::Local,
+            ContextMenuTarget::Entry(FileKind::File),
+            true,
+            false,
+            Some(FsSide::Remote),
+            true,
+            false,
+        );
         assert_eq!(layout(&disconnected)[0], (Some("Open"), false));
         assert_eq!(layout(&disconnected)[2], (Some("Upload"), true));
     }
 
-    /// Paste is offered but disabled with nothing copied, and Copy is always
-    /// available: it only needs the selection.
     #[test]
     fn paste_waits_for_a_copied_selection() {
         let menu = file_context_menu(
-            PaneSide::Local,
+            FsSide::Local,
             ContextMenuTarget::Entry(FileKind::File),
             true,
+            true,
+            Some(FsSide::Remote),
             false,
             false,
         );
@@ -364,9 +534,11 @@ mod tests {
     #[test]
     fn background_menu_offers_new_folder_then_refresh_and_hidden_toggle() {
         let menu = file_context_menu(
-            PaneSide::Local,
+            FsSide::Local,
             ContextMenuTarget::Background,
+            true,
             false,
+            None,
             true,
             false,
         );
@@ -385,9 +557,11 @@ mod tests {
         assert_action::<ToggleHiddenFiles>(&menu, "Show Hidden Files");
 
         let offline = file_context_menu(
-            PaneSide::Remote,
+            FsSide::Remote,
             ContextMenuTarget::Background,
             false,
+            false,
+            Some(FsSide::Local),
             true,
             true,
         );
@@ -403,5 +577,48 @@ mod tests {
             "a disconnected remote pane disables session commands while keeping hidden-files toggle enabled"
         );
         assert_action::<ToggleHiddenFiles>(&offline, "Hide Hidden Files");
+    }
+
+    #[test]
+    fn tab_context_menu_reflects_slot_endpoint_and_sole_empty_invariants() {
+        let sole_empty_right = tab_context_menu(TabId(2), PaneSlot::Right, false, true);
+        assert_eq!(
+            layout(&sole_empty_right),
+            vec![
+                (Some("Move to Left Pane"), true),
+                (Some("Switch to Local Files"), false),
+                (Some("New Tab"), false),
+                (None, false),
+                (Some("Close Tab"), true),
+            ]
+        );
+        assert_action::<MoveTabContextAction>(&sole_empty_right, "Move to Left Pane");
+        assert_action::<SwitchTabToLocalAction>(&sole_empty_right, "Switch to Local Files");
+        assert_action::<NewTabInSlotAction>(&sole_empty_right, "New Tab");
+        assert_action::<CloseTabContextAction>(&sole_empty_right, "Close Tab");
+
+        let local_left = tab_context_menu(TabId(1), PaneSlot::Left, true, false);
+        assert_eq!(
+            layout(&local_left),
+            vec![
+                (Some("Move to Right Pane"), false),
+                (Some("Switch to Local Files"), true),
+                (Some("New Tab"), false),
+                (None, false),
+                (Some("Close Tab"), false),
+            ]
+        );
+
+        let remote_left = tab_context_menu(TabId(3), PaneSlot::Left, false, false);
+        assert_eq!(
+            layout(&remote_left),
+            vec![
+                (Some("Move to Right Pane"), false),
+                (Some("Switch to Local Files"), false),
+                (Some("New Tab"), false),
+                (None, false),
+                (Some("Close Tab"), false),
+            ]
+        );
     }
 }

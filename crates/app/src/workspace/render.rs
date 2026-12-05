@@ -1,28 +1,32 @@
-use crate::workspace::TextInputTarget;
+use std::collections::HashSet;
+
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     AppContext, Context, IntoElement, ParentElement, Role, SharedString, Styled, Window,
     WindowControlArea, div, prelude::*, px, uniform_list,
 };
-use macsftp_core::{ConnectionState, EntryPath, LocalPath, RemotePath};
+use macsftp_core::{
+    ConnectionState, EntryPath, FsSide, HistoryOp, LocalPath, PaneSlot, PaneTabState, PaneTarget,
+    RemotePath, TabId,
+};
 use macsftp_ui::{
     ActiveTheme, DragPreview, FileRowModel, IconName, TextRoleExt, connection_status, empty_state,
     file_row, file_table_header, format_size_label, format_timestamp, icon, icon_button,
     loading_state, tab, text_button, text_tooltip,
 };
-use std::collections::HashSet;
 
 use crate::palette_commands::labeled_shortcut;
 use crate::resources::ActiveResources;
+use crate::workspace::TextInputTarget;
+use crate::workspace::helpers::*;
+use crate::workspace::nav::{breadcrumb_display_indices, breadcrumb_segments};
 use crate::workspace::overlay::OverlayFade;
-use crate::workspace::{PaneSide, pane_split, view_state};
+use crate::workspace::profiles::SettingsSection;
+use crate::workspace::{WorkspaceSurface, pane_split, view_state};
 
 /// Left inset of the transparent titlebar reserved for the native macOS
 /// traffic lights (`TitlebarOptions::traffic_light_position`).
 pub(crate) const TRAFFIC_LIGHT_RESERVE: f32 = 80.0;
-use crate::workspace::helpers::*;
-use crate::workspace::nav::{breadcrumb_display_indices, breadcrumb_segments};
-use macsftp_core::HistoryOp;
 
 /// Payload for a row drag inside a file pane.
 ///
@@ -30,28 +34,37 @@ use macsftp_core::HistoryOp;
 /// dragging one file out of a multi-selection is supposed to move all of them,
 /// and the opposite pane already accepts several sources. `path` is the row the
 /// gesture started on, kept so a single-row drag can name itself in the drag
-/// preview.
+/// preview. `source_tab_id` and `source_slot` identify the origin so same-slot
+/// drops are no-ops and cross-pane drops validate live endpoints.
 #[derive(Clone, Debug)]
 pub(crate) struct DragPayload {
+    pub(crate) source_tab_id: TabId,
+    pub(crate) source_slot: PaneSlot,
     pub(crate) path: EntryPath,
     pub(crate) paths: Vec<EntryPath>,
 }
 
 impl DragPayload {
-    /// Build the payload for dragging `path` out of `side`.
+    /// Build the payload for dragging `path` out of `source_slot`'s active tab.
     ///
     /// The selection expands only when the grabbed row is part of it. Dragging
     /// an unselected row while something else is selected moves just that row,
     /// which is what a user aiming at one file expects.
-    pub(crate) fn new(path: EntryPath, side: PaneSide, selection: &[EntryPath]) -> Self {
+    pub(crate) fn new(
+        source_tab_id: TabId,
+        source_slot: PaneSlot,
+        source_side: FsSide,
+        path: EntryPath,
+        selection: &[EntryPath],
+    ) -> Self {
         let paths = if selection.contains(&path) && !selection.is_empty() {
             selection
                 .iter()
                 .filter(|candidate| {
                     matches!(
-                        (side, candidate),
-                        (PaneSide::Local, EntryPath::Local(_))
-                            | (PaneSide::Remote, EntryPath::Remote(_))
+                        (source_side, candidate),
+                        (FsSide::Local, EntryPath::Local(_))
+                            | (FsSide::Remote, EntryPath::Remote(_))
                     )
                 })
                 .cloned()
@@ -59,10 +72,15 @@ impl DragPayload {
         } else {
             vec![path.clone()]
         };
-        Self { path, paths }
+        Self {
+            source_tab_id,
+            source_slot,
+            path,
+            paths,
+        }
     }
 
-    /// The local paths a drop on the remote pane uploads.
+    /// The local paths a drop on a remote pane uploads.
     pub(crate) fn local_sources(&self) -> Vec<LocalPath> {
         self.paths
             .iter()
@@ -73,7 +91,7 @@ impl DragPayload {
             .collect()
     }
 
-    /// The remote paths a drop on the local pane downloads.
+    /// The remote paths a drop on a local pane downloads.
     pub(crate) fn remote_sources(&self) -> Vec<RemotePath> {
         self.paths
             .iter()
@@ -85,15 +103,46 @@ impl DragPayload {
     }
 }
 
+/// Payload for dragging a tab across the left and right pane tab bars.
+///
+/// Separate from [`DragPayload`] (file-row drag) so file drops and tab drops
+/// never collide.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabDragPayload {
+    pub(crate) tab_id: TabId,
+    pub(crate) source_slot: PaneSlot,
+    pub(crate) title: SharedString,
+}
+
+fn tab_status_indicator(
+    tab_state: &PaneTabState,
+    theme: &macsftp_ui::Theme,
+) -> (gpui_kit::Hsla, SharedString) {
+    match &tab_state.target {
+        PaneTarget::Empty => (theme.colors.text_muted, SharedString::from("New Tab")),
+        PaneTarget::Local(_) => (theme.colors.accent, SharedString::from("Local")),
+        PaneTarget::Remote(remote) => connection_status(&remote.connection, theme),
+    }
+}
+
 impl crate::workspace::Workspace {
-    /// Native window title (§12.7): the active tab's title — the connection's
-    /// name or host — or the app name while no tab is open. macOS shows it in
-    /// Mission Control and the Window menu; the transparent titlebar keeps it
-    /// out of the window itself.
+    /// Native window title (§12.7): `LeftTitle — RightTitle`, omitting `Empty`
+    /// sides and falling back to the app name when both active tabs are empty.
     pub(crate) fn window_title(&self) -> String {
-        self.active_tab()
-            .map(|tab| tab.title.clone())
-            .unwrap_or_else(|| crate::APP_NAME.to_string())
+        let title_for = |slot: PaneSlot| {
+            self.active_tab(slot).and_then(|tab_state| {
+                if matches!(tab_state.target, PaneTarget::Empty) || tab_state.title.is_empty() {
+                    None
+                } else {
+                    Some(tab_state.title.as_str())
+                }
+            })
+        };
+        match (title_for(PaneSlot::Left), title_for(PaneSlot::Right)) {
+            (Some(left), Some(right)) => format!("{left} — {right}"),
+            (Some(title), None) | (None, Some(title)) => title.to_string(),
+            (None, None) => crate::APP_NAME.to_string(),
+        }
     }
 
     /// Push [`Self::window_title`] to the platform when it changed. Comparing
@@ -105,32 +154,14 @@ impl crate::workspace::Workspace {
         }
     }
 
-    pub(crate) fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Compact window titlebar chrome: reserves native traffic lights, acts as
+    /// the window drag strip, and hosts window-wide actions (Swap Active Tabs).
+    pub(crate) fn render_window_chrome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-        let active_tab_id = self.state.tabs.active_tab_id();
-
-        let tabs = self.state.tabs.tabs().iter().map(|tab_state| {
-            let tab_id = tab_state.id;
-            let (status_color, status_label) = connection_status(&tab_state.connection, &theme);
-            tab(
-                ("tab", tab_id.0),
-                tab_state.title.clone(),
-                status_color,
-                status_label,
-                // The hover group is derived from the tab id so the close button
-                // appears only while the pointer is on this tab.
-                format!("tab-{}", tab_id.0),
-            )
-            .active(active_tab_id == Some(tab_id))
-            .on_activate(cx.listener(move |workspace, _event, window, cx| {
-                workspace.activate_tab(tab_id, window, cx);
-            }))
-            .on_close(cx.listener(move |workspace, _event, window, cx| {
-                workspace.close_tab_by_id(tab_id, window, cx);
-            }))
-        });
-
         div()
+            .id("window-chrome")
+            .debug_selector(|| "window-chrome".into())
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -139,37 +170,27 @@ impl crate::workspace::Workspace {
             .border_b_1()
             .border_color(theme.colors.border)
             // Transparent-titlebar mode: the whole strip drags the window;
-            // tabs/buttons paint above this hitbox and keep their clicks.
+            // controls paint above this hitbox and keep their clicks.
             .window_control_area(WindowControlArea::Drag)
             .child(div().w(px(TRAFFIC_LIGHT_RESERVE)).flex_none().h_full())
+            .child(div().flex_1().min_w_0().h_full())
             .child(
                 div()
-                    .id("tab-strip")
+                    .px_2()
+                    .flex_none()
                     .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
                     .items_center()
-                    .gap_1()
-                    .px_1()
-                    .overflow_x_scroll()
-                    .children(tabs),
-            )
-            .child(
-                div().px_1().flex_none().flex().items_center().child(
-                    icon_button(
-                        "new-tab",
-                        IconName::Plus,
-                        labeled_shortcut("New Connection", "NewTab"),
-                    )
-                    .on_click(cx.listener(|workspace, _event, window, cx| {
-                        workspace.open_new_tab(window, cx);
-                    })),
-                ),
+                    .debug_selector(|| "swap-active-tabs".into())
+                    .child(
+                        icon_button("swap-active-tabs", IconName::Transfers, "Swap Active Tabs")
+                            .on_click(cx.listener(|workspace, _event, window, cx| {
+                                workspace.swap_active_tabs(window, cx);
+                            })),
+                    ),
             )
             // The window's top edge catches the light (§12.5). The hairline
             // paints over the first pixel row and is taken out of the flex
-            // flow, so the frozen tab and button heights keep their geometry.
+            // flow, so the frozen chrome height keeps its geometry.
             .child(
                 div()
                     .absolute()
@@ -181,26 +202,172 @@ impl crate::workspace::Workspace {
             )
     }
 
-    /// Elevated MRU list for ctrl-tab. Confirm with Enter; Esc cancels (no key-up required).
+    /// Independent tab strip for one pane slot (`Left` or `Right`).
+    pub(crate) fn render_pane_tab_bar(
+        &self,
+        slot: PaneSlot,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let slot_tag = slot.as_str();
+        let pane_store = self.state.pane(slot);
+        let active_tab_id = pane_store.active_tab_id();
+        let tab_count = pane_store.tabs().len();
+        let drop_background = theme.colors.element_selected;
+        let drop_accent = theme.colors.accent;
+
+        let tabs = pane_store.tabs().iter().map(|tab_state| {
+            let tab_id = tab_state.id;
+            let title: SharedString = tab_state.title.clone().into();
+            let (status_color, status_label) = tab_status_indicator(tab_state, &theme);
+            let is_active = active_tab_id == Some(tab_id);
+            let is_sole_empty = tab_count == 1 && tab_state.is_empty();
+            let drag_payload = TabDragPayload {
+                tab_id,
+                source_slot: slot,
+                title: title.clone(),
+            };
+            div()
+                .id(("pane-tab-drag", tab_id.0))
+                .debug_selector(move || {
+                    if is_active {
+                        format!("pane-active-tab-{slot_tag}")
+                    } else {
+                        format!("pane-tab-{}", tab_id.0)
+                    }
+                })
+                .flex_none()
+                .when(!is_sole_empty, |wrapper| {
+                    wrapper.on_drag(drag_payload, |value: &TabDragPayload, _, _, cx| {
+                        cx.new(|_| DragPreview {
+                            label: value.title.clone(),
+                        })
+                    })
+                })
+                .child(
+                    tab(
+                        ("tab", tab_id.0),
+                        title,
+                        status_color,
+                        status_label,
+                        // The hover group is derived from the tab id so the close button
+                        // appears only while the pointer is on this tab.
+                        format!("tab-{}", tab_id.0),
+                    )
+                    .active(is_active)
+                    .on_activate(cx.listener(move |workspace, _event, window, cx| {
+                        workspace.activate_tab_in(slot, tab_id, window, cx);
+                    }))
+                    .on_close(cx.listener(move |workspace, _event, window, cx| {
+                        workspace.close_tab_by_id(tab_id, window, cx);
+                    }))
+                    .on_secondary_click(cx.listener(
+                        move |workspace, event: &gpui_kit::MouseUpEvent, window, cx| {
+                            workspace.show_tab_context_menu(
+                                slot,
+                                tab_id,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        },
+                    )),
+                )
+        });
+
+        div()
+            .id(SharedString::from(format!("pane-tab-bar-{slot_tag}")))
+            .debug_selector(move || format!("pane-tab-bar-{slot_tag}"))
+            .flex()
+            .flex_none()
+            .min_w_0()
+            .w_full()
+            .items_center()
+            .h(theme.sizes.tab_bar_height)
+            .bg(theme.colors.surface)
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .drag_over::<TabDragPayload>(move |style, payload, _window, _cx| {
+                if payload.source_slot != slot {
+                    style
+                        .bg(drop_background)
+                        .border_b_2()
+                        .border_color(drop_accent)
+                } else {
+                    style
+                }
+            })
+            .on_drop(
+                cx.listener(move |workspace, payload: &TabDragPayload, window, cx| {
+                    if payload.source_slot == slot {
+                        return;
+                    }
+                    workspace.move_tab_to_slot(payload.tab_id, slot, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("pane-tab-strip-{slot_tag}")))
+                    .debug_selector(move || format!("pane-tab-strip-{slot_tag}"))
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .overflow_x_scroll()
+                    .scrollbar_width(px(0.0))
+                    .children(tabs),
+            )
+            .child(
+                div()
+                    .px_1()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .debug_selector(move || format!("new-tab-{slot_tag}"))
+                    .child(
+                        icon_button(
+                            SharedString::from(format!("new-tab-{slot_tag}")),
+                            IconName::Plus,
+                            labeled_shortcut("New Tab", "NewTab"),
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _event, window, cx| {
+                                workspace.open_new_tab_in(slot, window, cx);
+                            },
+                        )),
+                    ),
+            )
+    }
+
+    /// Elevated MRU list for ctrl-tab scoped to the focused pane. Confirm with
+    /// Enter; Esc cancels (no key-up required).
     pub(crate) fn render_tab_switcher(
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         let fade = OverlayFade::sample("tab-switcher", self.tab_switcher.open, window, cx);
-        let recent_tabs = self.state.tabs.recent_tabs();
+        let focused_slot = self.state.focused_slot;
+        let recent_tabs = self.state.pane(focused_slot).recent_tabs();
         if !self.tab_switcher.open || recent_tabs.is_empty() {
             return None;
         }
         let theme = cx.theme().clone();
         let selected = self.tab_switcher.index.min(recent_tabs.len() - 1);
+        let switcher_heading = match focused_slot {
+            PaneSlot::Left => "Switch Left Tabs · Enter to select · Esc to cancel",
+            PaneSlot::Right => "Switch Right Tabs · Enter to select · Esc to cancel",
+        };
 
         let rows = recent_tabs
             .iter()
             .enumerate()
             .filter_map(|(index, tab_id)| {
-                let tab_state = self.state.tabs.find_tab(*tab_id)?;
-                let (status_color, status_label) = connection_status(&tab_state.connection, &theme);
+                let tab_state = self.state.find_tab(*tab_id)?;
+                let (status_color, status_label) = tab_status_indicator(tab_state, &theme);
                 let title: SharedString = tab_state.title.clone().into();
                 let is_selected = index == selected;
                 let background = if is_selected {
@@ -295,7 +462,7 @@ impl crate::workspace::Workspace {
                                 .border_color(theme.colors.border)
                                 .text_role(&theme, theme.typography.secondary)
                                 .text_color(theme.colors.text_muted)
-                                .child("Switch Tabs · Enter to select · Esc to cancel"),
+                                .child(switcher_heading),
                         )
                         .child({
                             let scrollbar = macsftp_ui::Scrollbar::vertical(
@@ -400,122 +567,160 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn render_pane(
         &self,
-        side: PaneSide,
+        slot: PaneSlot,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-        let pane_focused = self.pane_focus(side).contains_focused(window, cx);
-        let tab_state = self.active_tab();
-        let is_remote_refreshing =
-            side == PaneSide::Remote && tab_state.is_some_and(|tab| tab.remote.is_refreshing);
-        let show_hidden_files = self.show_hidden_files(side, cx);
-        let entry_count = self.entry_count(side, cx);
-        let remote_error = (side == PaneSide::Remote)
-            .then(|| tab_state.and_then(|tab| tab.remote.error.clone()))
-            .flatten();
-        let local_error = (side == PaneSide::Local)
-            .then(|| tab_state.and_then(|tab| tab.local.error.clone()))
-            .flatten();
-        let inline_edit_active = self
+        let slot_tag = slot.as_str();
+        let slot_index: usize = match slot {
+            PaneSlot::Left => 0,
+            PaneSlot::Right => 1,
+        };
+        let pane_focused = self.pane_focus(slot).contains_focused(window, cx);
+        let tab_state = self.active_tab(slot);
+        let active_tab_id = tab_state.map(|tab| tab.id);
+        let pane_side = tab_state.and_then(|tab| tab.fs_side());
+        let is_empty_target = tab_state.is_none_or(|tab| matches!(tab.target, PaneTarget::Empty));
+        let is_remote_refreshing = tab_state
+            .and_then(|tab| tab.remote())
+            .is_some_and(|remote| remote.pane.is_refreshing);
+        let show_hidden_files = self.show_hidden_files(slot);
+        let entry_count = self.entry_count(slot);
+        let remote_error = tab_state
+            .and_then(|tab| tab.remote())
+            .and_then(|remote| remote.pane.error.clone());
+        let local_error = tab_state
+            .and_then(|tab| tab.local())
+            .and_then(|local| local.error.clone());
+        let inline_edit = self
             .modal_inputs
             .inline_edit
             .as_ref()
-            .is_some_and(|edit| edit.side == side);
+            .filter(|edit| edit.slot == slot)
+            .cloned();
 
-        let (path_label, sort) = match (tab_state, side) {
-            (Some(tab), PaneSide::Local) => (
-                tab.local
-                    .path
-                    .as_ref()
-                    .map(|path| path.as_str().to_string()),
-                tab.sort.clone(),
-            ),
-            (Some(tab), PaneSide::Remote) => (
-                tab.remote
-                    .path
-                    .as_ref()
-                    .map(|path| path.as_str().to_string()),
-                tab.sort.clone(),
-            ),
-            (None, _) => (None, Default::default()),
+        let (path_label, sort) = match tab_state {
+            Some(tab) => match &tab.target {
+                PaneTarget::Empty => (None, tab.sort.clone()),
+                PaneTarget::Local(local) => (
+                    local.path.as_ref().map(|path| path.as_str().to_string()),
+                    tab.sort.clone(),
+                ),
+                PaneTarget::Remote(remote) => (
+                    remote
+                        .pane
+                        .path
+                        .as_ref()
+                        .map(|path| path.as_str().to_string()),
+                    tab.sort.clone(),
+                ),
+            },
+            None => (None, Default::default()),
         };
 
-        let (pane_name, back_id, forward_id, up_id, refresh_id, copy_id, list_container_id) =
-            match side {
-                PaneSide::Local => (
-                    "My Mac",
-                    "local-back",
-                    "local-forward",
-                    "local-up",
-                    "local-refresh",
-                    "local-copy-path",
-                    "local-list-container",
-                ),
-                PaneSide::Remote => (
-                    "Server",
-                    "remote-back",
-                    "remote-forward",
-                    "remote-up",
-                    "remote-refresh",
-                    "remote-copy-path",
-                    "remote-list-container",
-                ),
-            };
-        let can_navigate_back = self.pane_can_navigate_back(side);
-        let can_navigate_forward = self.pane_can_navigate_forward(side);
-
-        // Transfer affordances: enabled only when the tab is connected and
-        // the relevant pane has a selection. This surfaces the previously
-        // menu-only Upload/Download actions as visible, discoverable buttons.
-        let connected = tab_state
-            .is_some_and(|tab| matches!(tab.connection, ConnectionState::Connected { .. }));
-        let local_selected = tab_state
-            .map(|tab| {
-                tab.selection
-                    .selected_paths
-                    .iter()
-                    .filter(|path| matches!(path, EntryPath::Local(_)))
-                    .count()
-            })
-            .unwrap_or(0);
-        let remote_selected = tab_state
-            .map(|tab| {
-                tab.selection
-                    .selected_paths
-                    .iter()
-                    .filter(|path| matches!(path, EntryPath::Remote(_)))
-                    .count()
-            })
-            .unwrap_or(0);
-        let can_upload = connected && local_selected > 0;
-        let can_download = connected && remote_selected > 0;
-
-        // Rule between the path bar's functional clusters. The icon buttons keep
-        // their frozen 26x22 hit areas, so grouping is carried by the rule and
-        // the existing spacing rather than by resizing anything. The rule takes
-        // one pixel plus one gap, so the breadcrumb keeps its width. Both panes
-        // build the same rules, so each selector names its side.
-        let pane_tag = match side {
-            PaneSide::Local => "local",
-            PaneSide::Remote => "remote",
+        let pane_placeholder_name = match pane_side {
+            Some(FsSide::Local) => "My Mac",
+            Some(FsSide::Remote) => "Server",
+            None => "New Tab",
         };
+        let list_container_id = format!("{slot_tag}-list-container");
+        let can_navigate_back = self.pane_can_navigate_back(slot);
+        let can_navigate_forward = self.pane_can_navigate_forward(slot);
+
+        // Slot-aligned transfer button: Left points right (`→`), Right points
+        // left (`←`), enabled only when the two active panes form a connected
+        // `Local ↔ Remote` pair and this pane has a selection.
+        let opposite_tab = self.active_tab(slot.opposite());
+        let opposite_side = opposite_tab.and_then(|tab| tab.fs_side());
+        let selected_count = tab_state
+            .map(|tab| tab.selection.selected_paths.len())
+            .unwrap_or(0);
+        let transfer_icon = match slot {
+            PaneSlot::Left => IconName::ChevronRight,
+            PaneSlot::Right => IconName::ChevronLeft,
+        };
+        let (can_transfer, transfer_tooltip) = match (pane_side, opposite_side) {
+            (Some(FsSide::Local), Some(FsSide::Remote)) => {
+                let remote_connected =
+                    opposite_tab.is_some_and(|tab| connected_transfer_session(tab).is_some());
+                let tooltip = if remote_connected {
+                    labeled_shortcut("Upload to Opposite Pane", "UploadSelection")
+                } else {
+                    "Connect to the server in the opposite pane to upload".to_string()
+                };
+                (remote_connected && selected_count > 0, tooltip)
+            }
+            (Some(FsSide::Remote), Some(FsSide::Local)) => {
+                let remote_connected =
+                    tab_state.is_some_and(|tab| connected_transfer_session(tab).is_some());
+                let tooltip = if remote_connected {
+                    labeled_shortcut("Download to Opposite Pane", "DownloadSelection")
+                } else {
+                    "Connect to the server to download".to_string()
+                };
+                (remote_connected && selected_count > 0, tooltip)
+            }
+            (Some(FsSide::Local), Some(FsSide::Local)) => {
+                let tooltip = match slot {
+                    PaneSlot::Left => "Copy to Right Pane",
+                    PaneSlot::Right => "Copy to Left Pane",
+                };
+                (selected_count > 0, tooltip.to_string())
+            }
+            (Some(FsSide::Remote), Some(FsSide::Remote)) => {
+                let both_connected = tab_state
+                    .is_some_and(|tab| connected_transfer_session(tab).is_some())
+                    && opposite_tab.is_some_and(|tab| connected_transfer_session(tab).is_some());
+                let tooltip = if both_connected {
+                    match slot {
+                        PaneSlot::Left => "Transfer to Right Pane",
+                        PaneSlot::Right => "Transfer to Left Pane",
+                    }
+                } else {
+                    "Connect both servers to transfer"
+                };
+                (both_connected && selected_count > 0, tooltip.to_string())
+            }
+            _ => (
+                false,
+                "Open local folders or a server connection to transfer".to_string(),
+            ),
+        };
+
+        let remote_disconnected_or_empty =
+            tab_state
+                .and_then(|tab| tab.remote())
+                .is_some_and(|remote| {
+                    matches!(
+                        remote.connection,
+                        ConnectionState::Empty
+                            | ConnectionState::Disconnected { .. }
+                            | ConnectionState::Failed { .. }
+                    )
+                });
+
+        // Rule between the path bar's functional clusters. Both panes build the
+        // same rules, so each selector names its slot.
         let bar_separator = |boundary: &'static str| {
             div()
                 .flex_none()
                 .w(px(1.0))
                 .h(px(14.0))
                 .bg(theme.colors.border)
-                .debug_selector(move || format!("path-bar-separator-{pane_tag}-{boundary}"))
+                .debug_selector(move || format!("path-bar-separator-{slot_tag}-{boundary}"))
         };
 
         let path_bar = div()
             .flex()
             .flex_none()
+            .min_w_0()
+            .w_full()
+            .overflow_x_hidden()
             .items_center()
-            .gap_1()
+            .gap(px(2.0))
             .h(theme.sizes.path_bar_height)
-            .px_2()
+            .px(px(6.0))
             .bg(theme.colors.surface)
             .border_b_1()
             .border_color(if pane_focused {
@@ -525,47 +730,49 @@ impl crate::workspace::Workspace {
             })
             .child(
                 icon_button(
-                    back_id,
+                    SharedString::from(format!("{slot_tag}-back")),
                     IconName::ChevronLeft,
                     labeled_shortcut("Back", "NavigateBack"),
                 )
                 .disabled(!can_navigate_back)
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
-                    workspace.focused_side = side;
+                    workspace.state.focused_slot = slot;
                     workspace.navigate_focused(HistoryOp::Back, window, cx);
                 })),
             )
             .child(
                 icon_button(
-                    forward_id,
+                    SharedString::from(format!("{slot_tag}-forward")),
                     IconName::ChevronRight,
                     labeled_shortcut("Forward", "NavigateForward"),
                 )
                 .disabled(!can_navigate_forward)
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
-                    workspace.focused_side = side;
+                    workspace.state.focused_slot = slot;
                     workspace.navigate_focused(HistoryOp::Forward, window, cx);
                 })),
             )
             .child(
                 icon_button(
-                    up_id,
+                    SharedString::from(format!("{slot_tag}-up")),
                     IconName::ArrowUp,
                     labeled_shortcut("Up One Level", "ParentDirectory"),
                 )
+                .disabled(is_empty_target)
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
-                    workspace.focused_side = side;
+                    workspace.state.focused_slot = slot;
                     workspace.go_to_parent_directory(window, cx);
                 })),
             )
             .child(
                 icon_button(
-                    refresh_id,
+                    SharedString::from(format!("{slot_tag}-refresh")),
                     IconName::Refresh,
                     labeled_shortcut("Refresh", "RefreshPane"),
                 )
+                .disabled(is_empty_target)
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
-                    workspace.focused_side = side;
+                    workspace.state.focused_slot = slot;
                     workspace.refresh_focused_pane(window, cx);
                 })),
             )
@@ -579,14 +786,10 @@ impl crate::workspace::Workspace {
                 let muted_color = theme.colors.text_muted;
                 let hover_background = theme.colors.element_hover;
                 let active_background = theme.colors.element_active;
-                let side_tag: u32 = match side {
-                    PaneSide::Local => 0,
-                    PaneSide::Remote => 1,
-                };
 
                 let mut trail = div()
-                    .id(("path-breadcrumb", side_tag as usize))
-                    .debug_selector(move || format!("path-breadcrumb-{pane_tag}"))
+                    .id(("path-breadcrumb", slot_index))
+                    .debug_selector(move || format!("path-breadcrumb-{slot_tag}"))
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -600,17 +803,8 @@ impl crate::workspace::Workspace {
                     .border_color(theme.colors.border)
                     .overflow_x_hidden();
 
-                match path_label.as_deref() {
-                    None => {
-                        trail = trail.child(
-                            div()
-                                .text_role(&theme, theme.typography.secondary)
-                                .text_color(text_color)
-                                .truncate()
-                                .child(pane_name.to_string()),
-                        );
-                    }
-                    Some(path) => {
+                match (path_label.as_deref(), pane_side, active_tab_id) {
+                    (Some(path), Some(side), Some(tab_id)) => {
                         let segments = breadcrumb_segments(path);
                         let display = breadcrumb_display_indices(segments.len());
                         let display_len = display.len();
@@ -651,14 +845,14 @@ impl crate::workspace::Workspace {
                                     let label = label.clone();
                                     let absolute = absolute.clone();
                                     let element_id =
-                                        ("breadcrumb-seg", side_tag as usize * 1000 + display_i);
+                                        ("breadcrumb-seg", slot_index * 1000 + display_i);
                                     trail = trail.child(
                                         div()
                                             .id(element_id)
-                                            // Per-pane selector so a test can assert
+                                            // Per-slot selector so a test can assert
                                             // the trail stays inside a narrow pane.
                                             .debug_selector(move || {
-                                                format!("breadcrumb-segment-{pane_tag}-{display_i}")
+                                                format!("breadcrumb-segment-{slot_tag}-{display_i}")
                                             })
                                             .when(is_last, |seg| {
                                                 // Priority to the current directory:
@@ -693,18 +887,20 @@ impl crate::workspace::Workspace {
                                             .tooltip(text_tooltip(absolute.clone()))
                                             .on_click(cx.listener(
                                                 move |workspace, _event, window, cx| {
-                                                    workspace.focused_side = side;
+                                                    workspace.state.focused_slot = slot;
                                                     match side {
-                                                        PaneSide::Local => {
-                                                            workspace.navigate_pane_local(
+                                                        FsSide::Local => {
+                                                            workspace.navigate_tab_local(
+                                                                tab_id,
                                                                 LocalPath::new(absolute.clone()),
                                                                 HistoryOp::Push,
                                                                 window,
                                                                 cx,
                                                             );
                                                         }
-                                                        PaneSide::Remote => {
-                                                            workspace.navigate_pane_remote(
+                                                        FsSide::Remote => {
+                                                            workspace.navigate_tab_remote(
+                                                                tab_id,
                                                                 RemotePath::new(absolute.clone()),
                                                                 HistoryOp::Push,
                                                                 cx,
@@ -718,6 +914,15 @@ impl crate::workspace::Workspace {
                                 }
                             }
                         }
+                    }
+                    _ => {
+                        trail = trail.child(
+                            div()
+                                .text_role(&theme, theme.typography.secondary)
+                                .text_color(text_color)
+                                .truncate()
+                                .child(pane_placeholder_name.to_string()),
+                        );
                     }
                 }
                 trail
@@ -734,28 +939,24 @@ impl crate::workspace::Workspace {
             .child(bar_separator("breadcrumb-file-actions"))
             .child(
                 icon_button(
-                    copy_id,
+                    SharedString::from(format!("{slot_tag}-copy-path")),
                     IconName::Copy,
                     labeled_shortcut("Copy Path", "CopyPath"),
                 )
+                .disabled(is_empty_target)
                 .on_click(cx.listener(move |workspace, _event, _window, cx| {
-                    workspace.focused_side = side;
+                    workspace.state.focused_slot = slot;
                     workspace.copy_focused_path(cx);
                 })),
             )
             .child({
-                // Labels and icon differ by toggle state; chord always from registry.
                 let hidden_tooltip = if show_hidden_files {
                     labeled_shortcut("Hide Hidden Files", "ToggleHiddenFiles")
                 } else {
                     labeled_shortcut("Show Hidden Files", "ToggleHiddenFiles")
                 };
                 icon_button(
-                    if side == PaneSide::Local {
-                        "local-toggle-hidden"
-                    } else {
-                        "remote-toggle-hidden"
-                    },
+                    SharedString::from(format!("{slot_tag}-toggle-hidden")),
                     if show_hidden_files {
                         IconName::Eye
                     } else {
@@ -764,116 +965,99 @@ impl crate::workspace::Workspace {
                     hidden_tooltip,
                 )
                 .emphasis(show_hidden_files)
+                .disabled(is_empty_target)
                 .on_click(cx.listener(move |workspace, _event, _window, cx| {
-                    workspace.focused_side = side;
-                    workspace.toggle_hidden_files_for(side, cx);
+                    workspace.state.focused_slot = slot;
+                    workspace.toggle_hidden_files_for(slot, cx);
                 }))
             })
             .child(
                 icon_button(
-                    if side == PaneSide::Local {
-                        "local-new-folder"
-                    } else {
-                        "remote-new-folder"
-                    },
+                    SharedString::from(format!("{slot_tag}-new-folder")),
                     IconName::Plus,
                     labeled_shortcut("New Folder", "NewFolder"),
                 )
+                .disabled(is_empty_target)
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
-                    workspace.focused_side = side;
+                    workspace.state.focused_slot = slot;
                     workspace.begin_new_folder(window, cx);
                 })),
             )
             .child(
                 icon_button(
-                    if side == PaneSide::Local {
-                        "local-delete"
-                    } else {
-                        "remote-delete"
-                    },
+                    SharedString::from(format!("{slot_tag}-delete")),
                     IconName::Trash,
                     labeled_shortcut("Delete", "DeleteSelection"),
                 )
+                .disabled(is_empty_target)
                 .on_click(cx.listener(move |workspace, _event, window, cx| {
-                    workspace.focused_side = side;
+                    workspace.state.focused_slot = slot;
                     workspace.request_delete_selection(window, cx);
                 })),
             )
             .child(bar_separator("file-actions-transfer"))
-            .when(side == PaneSide::Local, |bar| {
-                bar.child(
-                    icon_button(
-                        "local-upload",
-                        IconName::Upload,
-                        labeled_shortcut("Upload", "UploadSelection"),
-                    )
-                    .emphasis(can_upload)
-                    .disabled(!can_upload)
-                    .on_click(cx.listener(
-                        move |workspace, _event, _window, cx| {
-                            workspace.focused_side = PaneSide::Local;
-                            workspace.upload_selection(cx);
-                        },
-                    )),
+            .child(
+                icon_button(
+                    SharedString::from(format!("{slot_tag}-transfer")),
+                    transfer_icon,
+                    transfer_tooltip,
                 )
-            })
-            .when(side == PaneSide::Remote, |bar| {
-                bar.child(
-                    icon_button(
-                        "remote-download",
-                        IconName::Download,
-                        labeled_shortcut("Download", "DownloadSelection"),
-                    )
-                    .emphasis(can_download)
-                    .disabled(!can_download)
-                    .on_click(cx.listener(
-                        move |workspace, _event, _window, cx| {
-                            workspace.focused_side = PaneSide::Remote;
-                            workspace.download_selection(cx);
-                        },
-                    )),
-                )
-            });
+                .emphasis(can_transfer)
+                .disabled(!can_transfer)
+                .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                    workspace.state.focused_slot = slot;
+                    workspace.transfer_selection_to_opposite_pane(slot, cx);
+                })),
+            );
 
-        // Remote pane visualizes the connection lifecycle; the local
-        // pane is always browsable. States per architecture §12.6.
         let target_host = tab_state.map(|tab| tab.title.clone()).unwrap_or_default();
-        let connect_button = |id: &'static str, label: &'static str| {
-            text_button(id, label).on_click(cx.listener(|workspace, _event, window, cx| {
-                workspace.request_connect(window, cx);
-            }))
-        };
-        let edit_connection_button = |id: &'static str| {
-            text_button(id, "Edit Connection…").on_click(cx.listener(
-                |workspace, _event, window, cx| {
-                    workspace.open_connect_form(window, cx);
+        let connect_button = |id: String, label: &'static str| {
+            text_button(SharedString::from(id), label).on_click(cx.listener(
+                move |workspace, _event, window, cx| {
+                    workspace.state.focused_slot = slot;
+                    workspace.request_connect(window, cx);
                 },
             ))
         };
-        let open_local_network_settings_button = |id: &'static str| {
-            text_button(id, "Open Network Settings").on_click(cx.listener(
+        let edit_connection_button = |id: String| {
+            text_button(SharedString::from(id), "Edit Connection…").on_click(cx.listener(
+                move |workspace, _event, window, cx| {
+                    workspace.state.focused_slot = slot;
+                    if let Some(tab_id) = active_tab_id {
+                        workspace.open_connect_form_for_tab(tab_id, window, cx);
+                    } else {
+                        workspace.open_connect_form(window, cx);
+                    }
+                },
+            ))
+        };
+        let open_local_network_settings_button = |id: String| {
+            text_button(SharedString::from(id), "Open Network Settings").on_click(cx.listener(
                 |workspace, _event, _window, cx| {
                     workspace.open_local_network_settings(cx);
                 },
             ))
         };
-        let retry_directory_button = |id: &'static str| {
-            text_button(id, "Try Again").on_click(cx.listener(|workspace, _event, window, cx| {
-                let Some(tab) = workspace.active_tab() else {
-                    return;
-                };
-                let tab_id = tab.id;
-                if let Some(path) = tab.remote.path.clone() {
-                    workspace.request_remote_directory(tab_id, path, cx);
-                } else {
-                    workspace.focused_side = PaneSide::Remote;
-                    workspace.refresh_focused_pane(window, cx);
-                }
-            }))
+        let retry_directory_button = |id: String| {
+            text_button(SharedString::from(id), "Try Again").on_click(cx.listener(
+                move |workspace, _event, window, cx| {
+                    workspace.state.focused_slot = slot;
+                    let Some(tab) = workspace.active_tab(slot) else {
+                        return;
+                    };
+                    let tab_id = tab.id;
+                    if let Some(path) = tab.remote().and_then(|remote| remote.pane.path.clone()) {
+                        workspace.request_remote_directory(tab_id, path, cx);
+                    } else {
+                        workspace.refresh_focused_pane(window, cx);
+                    }
+                },
+            ))
         };
 
+        let needs_launcher_recents = is_empty_target || remote_disconnected_or_empty;
         let recent_rows: Vec<(u64, SharedString, Option<SharedString>, SharedString)> =
-            if side == PaneSide::Remote {
+            if needs_launcher_recents {
                 cx.resources()
                     .recents
                     .entries()
@@ -900,23 +1084,21 @@ impl crate::workspace::Workspace {
             } else {
                 Vec::new()
             };
-        // Center the first connection action; recent connections retain their
-        // top-aligned browsing layout.
-        let remote_empty_with_recents =
-            |title: Option<SharedString>,
-             detail: Option<SharedString>,
-             actions: Vec<gpui_kit::AnyElement>,
-             window: &mut Window,
-             cx: &mut Context<Self>| {
-                let theme = cx.theme();
-                let rows = recent_rows.clone();
-                let surface = div().flex().flex_col().items_center().py_3().px_3().child(
+
+        let launcher_with_recents = |title: Option<SharedString>,
+                                     detail: Option<SharedString>,
+                                     actions: Vec<gpui_kit::AnyElement>,
+                                     window: &mut Window,
+                                     cx: &mut Context<Self>| {
+            let theme = cx.theme();
+            let rows = recent_rows.clone();
+            let surface = div().flex().flex_col().items_center().py_3().px_3().child(
                     div()
                         .flex()
                         .flex_col()
                         .w_full()
-                        .max_w(px(320.0))
-                        .debug_selector(|| "remote-empty-card".into())
+                        .max_w(px(340.0))
+                        .debug_selector(move || format!("pane-empty-card-{slot_tag}"))
                         .when(title.is_some() || detail.is_some(), |container| {
                             container.child(
                                 div()
@@ -947,6 +1129,7 @@ impl crate::workspace::Workspace {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_center()
                                 .gap_2()
@@ -960,7 +1143,7 @@ impl crate::workspace::Workspace {
                                     .flex_col()
                                     .gap_1p5()
                                     .w_full()
-                                    .mt_6()
+                                    .mt_4()
                                     .child(
                                         div()
                                             .px_1()
@@ -990,7 +1173,7 @@ impl crate::workspace::Workspace {
                                                     });
                                                     let row = div()
                                                         .id(SharedString::from(format!(
-                                                            "recent-{id}"
+                                                            "recent-{slot_tag}-{id}"
                                                         )))
                                                         .flex()
                                                         .items_center()
@@ -1039,9 +1222,19 @@ impl crate::workspace::Workspace {
                                                         })
                                                         .on_click(cx.listener(
                                                             move |workspace, _event, window, cx| {
-                                                                workspace.open_recent_connection(
-                                                                    id, window, cx,
-                                                                );
+                                                                workspace.state.focused_slot = slot;
+                                                                if let Some(tab_id) = active_tab_id
+                                                                {
+                                                                    workspace
+                                                                        .open_recent_connection_for_tab(
+                                                                            tab_id, id, window, cx,
+                                                                        );
+                                                                } else {
+                                                                    workspace
+                                                                        .open_recent_connection(
+                                                                            id, window, cx,
+                                                                        );
+                                                                }
                                                             },
                                                         ))
                                                         .on_mouse_up(
@@ -1069,229 +1262,290 @@ impl crate::workspace::Workspace {
                             )
                         }),
                 );
-                if recent_rows.is_empty() {
-                    surface.flex_1().justify_center().into_any_element()
-                } else {
-                    // The scroll content takes at least the viewport height so
-                    // the card centers while it fits, and grows instead of
-                    // overflowing negatively once the rows are taller than the
-                    // pane (a negative offset would hide the top row from
-                    // scrolling entirely).
-                    macsftp_ui::scroll_area(
-                        "remote-connection-empty",
-                        div()
-                            .flex()
-                            .flex_col()
-                            .justify_center()
-                            .min_h_full()
-                            .child(surface.flex_none()),
-                        &self.remote_empty_scroll,
-                        &self.remote_empty_scrollbar,
-                        window,
-                        cx,
-                    )
-                    .into_any_element()
-                }
-            };
-        let connection_placeholder: Option<gpui_kit::AnyElement> = if side == PaneSide::Remote {
-            match tab_state.map(|tab| &tab.connection) {
-                Some(ConnectionState::Empty) => {
-                    let theme = cx.theme().clone();
-                    let focus = window
-                        .use_keyed_state("connect-remote", cx, |_, cx| cx.focus_handle())
-                        .read(cx)
-                        .clone();
-                    let focused = focus.is_focused(window);
-                    let connect_action = gpui_kit::base::Button::new("connect-remote")
-                        // app_actions.rs excludes this context from OpenSelectedEntry.
-                        .key_context("ConnectionEntry")
-                        .track_focus(&focus)
-                        .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
-                            window.focus(&focus, cx);
-                            cx.stop_propagation();
-                        })
-                        .accessibility_label("Connect to Server")
-                        .debug_selector(|| "connect-remote".into())
+            if recent_rows.is_empty() {
+                surface.flex_1().justify_center().into_any_element()
+            } else {
+                let pane_ui = self.pane_ui(slot);
+                macsftp_ui::scroll_area(
+                    SharedString::from(format!("pane-empty-{slot_tag}")),
+                    div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .w(px(160.0))
-                        .h(px(34.0))
-                        .px_3()
-                        .relative()
-                        .rounded(theme.sizes.button_radius)
-                        .border_1()
-                        .border_color(if focused {
-                            theme.colors.border_focused
-                        } else {
-                            theme.colors.accent
-                        })
-                        .cursor_pointer()
-                        .bg(theme.colors.accent)
-                        .text_role(&theme, theme.typography.body)
-                        .text_color(theme.colors.text_on_accent)
-                        .hover(|style| style.opacity(0.9))
-                        .active(|style| style.opacity(0.8))
-                        .when(focused, |button| {
-                            button.child(
-                                div()
-                                    .absolute()
-                                    .top(-theme.sizes.button_focus_ring - px(1.0))
-                                    .left(-theme.sizes.button_focus_ring - px(1.0))
-                                    .right(-theme.sizes.button_focus_ring - px(1.0))
-                                    .bottom(-theme.sizes.button_focus_ring - px(1.0))
-                                    .border(theme.sizes.button_focus_ring)
-                                    .rounded(px(8.0))
-                                    .border_color(gpui_kit::Hsla {
-                                        a: 0.5,
-                                        ..theme.colors.border_focused
-                                    }),
-                            )
-                        })
-                        .child("Connect…")
-                        .child(
-                            div()
-                                .opacity(0.6)
-                                .text_role(&theme, theme.typography.shortcut)
-                                .child("⌘⇧R"),
-                        )
-                        .on_click(cx.listener(|workspace, _event, window, cx| {
-                            workspace.request_connect(window, cx);
-                        }))
-                        .into_any_element();
-                    Some(remote_empty_with_recents(
-                        None,
-                        None,
-                        vec![connect_action],
-                        window,
-                        cx,
-                    ))
+                        .flex_col()
+                        .justify_center()
+                        .min_h_full()
+                        .child(surface.flex_none()),
+                    &pane_ui.empty_scroll,
+                    &pane_ui.empty_scrollbar,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            }
+        };
+
+        let render_empty_launcher = |window: &mut Window, cx: &mut Context<Self>| {
+            let theme = cx.theme().clone();
+            let focus = window
+                .use_keyed_state(
+                    SharedString::from(format!("connect-remote-{slot_tag}")),
+                    cx,
+                    |_, cx| cx.focus_handle(),
+                )
+                .read(cx)
+                .clone();
+            let focused = focus.is_focused(window);
+            let connect_action = gpui_kit::base::Button::new(SharedString::from(format!(
+                "connect-remote-{slot_tag}"
+            )))
+            // app_actions.rs excludes this context from OpenSelectedEntry.
+            .key_context("ConnectionEntry")
+            .track_focus(&focus)
+            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
+                window.focus(&focus, cx);
+                cx.stop_propagation();
+            })
+            .accessibility_label(match slot {
+                PaneSlot::Left => "Connect to Server in Left Pane",
+                PaneSlot::Right => "Connect to Server in Right Pane",
+            })
+            .debug_selector(move || format!("connect-remote-{slot_tag}"))
+            .flex()
+            .items_center()
+            .justify_between()
+            .w(px(160.0))
+            .h(px(34.0))
+            .px_3()
+            .relative()
+            .rounded(theme.sizes.button_radius)
+            .border_1()
+            .border_color(if focused {
+                theme.colors.border_focused
+            } else {
+                theme.colors.accent
+            })
+            .cursor_pointer()
+            .bg(theme.colors.accent)
+            .text_role(&theme, theme.typography.body)
+            .text_color(theme.colors.text_on_accent)
+            .hover(|style| style.opacity(0.9))
+            .active(|style| style.opacity(0.8))
+            .when(focused, |button| {
+                button.child(
+                    div()
+                        .absolute()
+                        .top(-theme.sizes.button_focus_ring - px(1.0))
+                        .left(-theme.sizes.button_focus_ring - px(1.0))
+                        .right(-theme.sizes.button_focus_ring - px(1.0))
+                        .bottom(-theme.sizes.button_focus_ring - px(1.0))
+                        .border(theme.sizes.button_focus_ring)
+                        .rounded(px(8.0))
+                        .border_color(gpui_kit::Hsla {
+                            a: 0.5,
+                            ..theme.colors.border_focused
+                        }),
+                )
+            })
+            .child("Connect…")
+            .child(
+                div()
+                    .opacity(0.6)
+                    .text_role(&theme, theme.typography.shortcut)
+                    .child("⌘⇧R"),
+            )
+            .on_click(cx.listener(move |workspace, _event, window, cx| {
+                workspace.state.focused_slot = slot;
+                if let Some(tab_id) = active_tab_id {
+                    workspace.open_connect_form_for_tab(tab_id, window, cx);
+                } else {
+                    workspace.request_connect(window, cx);
                 }
-                Some(ConnectionState::Connecting { .. } | ConnectionState::Reconnecting { .. }) => {
-                    Some(
-                        empty_state(
-                            format!("Connecting to {target_host}…"),
-                            vec![
-                                text_button("cancel-connect", "Cancel").on_click(cx.listener(
-                                    |workspace, _event, window, cx| {
-                                        workspace.cancel_connect(window, cx);
-                                    },
-                                )),
-                            ],
-                        )
-                        .into_any_element(),
-                    )
+            }))
+            .into_any_element();
+            let local_action = text_button(
+                SharedString::from(format!("open-local-{slot_tag}")),
+                "Local Files",
+            )
+            .on_click(cx.listener(move |workspace, _event, window, cx| {
+                workspace.state.focused_slot = slot;
+                if let Some(tab_id) = active_tab_id {
+                    let path = workspace.default_local_path.clone();
+                    workspace.switch_tab_to_local(tab_id, path, window, cx);
                 }
-                Some(ConnectionState::AwaitingHostKey { .. }) => Some(
+            }))
+            .into_any_element();
+            let profiles_action = text_button(
+                SharedString::from(format!("open-profiles-{slot_tag}")),
+                "Profiles…",
+            )
+            .on_click(cx.listener(move |workspace, _event, window, cx| {
+                workspace.state.focused_slot = slot;
+                if workspace.can_switch_surface(cx) {
+                    workspace.modal_inputs.about_open = false;
+                    workspace.surface = WorkspaceSurface::Settings;
+                    workspace.set_settings_section(SettingsSection::Profiles, cx);
+                    workspace.workspace_focus.focus(window, cx);
+                    cx.notify();
+                }
+            }))
+            .into_any_element();
+
+            launcher_with_recents(
+                None,
+                None,
+                vec![connect_action, local_action, profiles_action],
+                window,
+                cx,
+            )
+        };
+
+        let connection_placeholder: Option<gpui_kit::AnyElement> = match tab_state
+            .map(|tab| &tab.target)
+        {
+            None | Some(PaneTarget::Empty) => Some(render_empty_launcher(window, cx)),
+            Some(PaneTarget::Local(_)) => local_error.as_ref().map(|error| {
+                empty_state(error.title.clone(), vec![])
+                    .detail(error.message.clone())
+                    .into_any_element()
+            }),
+            Some(PaneTarget::Remote(remote)) => match &remote.connection {
+                ConnectionState::Empty => Some(render_empty_launcher(window, cx)),
+                ConnectionState::Connecting { .. } | ConnectionState::Reconnecting { .. } => Some(
                     empty_state(
-                        format!("Verify Server Identity · {target_host}"),
+                        format!("Connecting to {target_host}…"),
                         vec![
-                            text_button("cancel-host-key", "Cancel").on_click(cx.listener(
-                                |workspace, _event, window, cx| {
-                                    workspace.cancel_connect(window, cx);
+                            text_button(
+                                SharedString::from(format!("cancel-connect-{slot_tag}")),
+                                "Cancel",
+                            )
+                            .on_click(cx.listener(
+                                move |workspace, _event, window, cx| {
+                                    workspace.state.focused_slot = slot;
+                                    if let Some(tab_id) = active_tab_id {
+                                        workspace.cancel_connect_for_tab(tab_id, window, cx);
+                                    }
                                 },
                             )),
                         ],
                     )
                     .into_any_element(),
                 ),
-                Some(ConnectionState::Disconnected {
+                ConnectionState::AwaitingHostKey { .. } => Some(
+                    empty_state(
+                        format!("Verify Server Identity · {target_host}"),
+                        vec![
+                            text_button(
+                                SharedString::from(format!("cancel-host-key-{slot_tag}")),
+                                "Cancel",
+                            )
+                            .on_click(cx.listener(
+                                move |workspace, _event, window, cx| {
+                                    workspace.state.focused_slot = slot;
+                                    if let Some(tab_id) = active_tab_id {
+                                        workspace.cancel_connect_for_tab(tab_id, window, cx);
+                                    }
+                                },
+                            )),
+                        ],
+                    )
+                    .into_any_element(),
+                ),
+                ConnectionState::Disconnected {
                     reason: macsftp_core::DisconnectReason::Error(error),
-                }) if error.code == macsftp_core::ErrorCode::LocalNetworkPermissionDenied => {
-                    Some({
-                        // The hint about System Settings is the point of this state,
-                        // so it joins the message on the detail line rather than
-                        // crowding the title with an em dash.
-                        let mut detail = error.message.clone();
-                        if let Some(hint) = error.detail.as_deref().filter(|hint| !hint.is_empty())
-                        {
-                            detail.push(' ');
-                            detail.push_str(hint);
-                        }
-                        empty_state(
-                            error.title.clone(),
-                            vec![
-                                open_local_network_settings_button("open-local-network-settings"),
-                                connect_button("retry-connect-remote", "Try Again"),
-                            ],
-                        )
-                        .detail(detail)
-                        .into_any_element()
-                    })
-                }
-                // Mid-session disconnects carry a classified cause (server
-                // hung up vs network went silent vs other transport error);
-                // show it so users know whether reconnecting is likely to
-                // help. Buttons stay identical to the generic disconnect.
-                Some(ConnectionState::Disconnected {
-                    reason: macsftp_core::DisconnectReason::Error(error),
-                }) => Some(remote_empty_with_recents(
-                    Some(error.title.clone().into()),
-                    Some(error.message.clone().into()),
-                    vec![
-                        connect_button("reconnect-remote", "Reconnect (⌘⇧R)").into_any_element(),
-                        edit_connection_button("edit-connection-disconnected").into_any_element(),
-                    ],
-                    window,
-                    cx,
-                )),
-                Some(ConnectionState::Disconnected { .. }) => Some(remote_empty_with_recents(
-                    Some("Disconnected".into()),
-                    None,
-                    vec![
-                        connect_button("reconnect-remote", "Reconnect (⌘⇧R)").into_any_element(),
-                        edit_connection_button("edit-connection-disconnected").into_any_element(),
-                    ],
-                    window,
-                    cx,
-                )),
-                Some(ConnectionState::Failed { error }) => Some(
+                } if error.code == macsftp_core::ErrorCode::LocalNetworkPermissionDenied => Some({
+                    let mut detail = error.message.clone();
+                    if let Some(hint) = error.detail.as_deref().filter(|hint| !hint.is_empty()) {
+                        detail.push(' ');
+                        detail.push_str(hint);
+                    }
                     empty_state(
                         error.title.clone(),
                         vec![
-                            connect_button("retry-connect-remote", "Try Again").primary(true),
-                            edit_connection_button("edit-connection-failed"),
+                            open_local_network_settings_button(format!(
+                                "open-local-network-settings-{slot_tag}"
+                            )),
+                            connect_button(format!("retry-connect-remote-{slot_tag}"), "Try Again"),
+                        ],
+                    )
+                    .detail(detail)
+                    .into_any_element()
+                }),
+                ConnectionState::Disconnected {
+                    reason: macsftp_core::DisconnectReason::Error(error),
+                } => Some(launcher_with_recents(
+                    Some(error.title.clone().into()),
+                    Some(error.message.clone().into()),
+                    vec![
+                        connect_button(format!("reconnect-remote-{slot_tag}"), "Reconnect (⌘⇧R)")
+                            .into_any_element(),
+                        edit_connection_button(format!("edit-connection-disconnected-{slot_tag}"))
+                            .into_any_element(),
+                    ],
+                    window,
+                    cx,
+                )),
+                ConnectionState::Disconnected { .. } => Some(launcher_with_recents(
+                    Some("Disconnected".into()),
+                    None,
+                    vec![
+                        connect_button(format!("reconnect-remote-{slot_tag}"), "Reconnect (⌘⇧R)")
+                            .into_any_element(),
+                        edit_connection_button(format!("edit-connection-disconnected-{slot_tag}"))
+                            .into_any_element(),
+                    ],
+                    window,
+                    cx,
+                )),
+                ConnectionState::Failed { error } => Some(
+                    empty_state(
+                        error.title.clone(),
+                        vec![
+                            connect_button(format!("retry-connect-remote-{slot_tag}"), "Try Again")
+                                .primary(true),
+                            edit_connection_button(format!("edit-connection-failed-{slot_tag}")),
                         ],
                     )
                     .detail(error.message.clone())
                     .into_any_element(),
                 ),
-                Some(ConnectionState::Connected { .. }) => remote_error.as_ref().map(|error| {
+                ConnectionState::Connected { .. } => remote_error.as_ref().map(|error| {
                     empty_state(
                         error.title.clone(),
-                        vec![retry_directory_button("retry-remote-directory")],
+                        vec![retry_directory_button(format!(
+                            "retry-remote-directory-{slot_tag}"
+                        ))],
                     )
                     .detail(error.message.clone())
                     .into_any_element()
                 }),
-                None => None,
-            }
-        } else {
-            local_error.as_ref().map(|error| {
-                empty_state(error.title.clone(), vec![])
-                    .detail(error.message.clone())
-                    .into_any_element()
-            })
+            },
         };
 
         let list: gpui_kit::AnyElement = if let Some(placeholder) = connection_placeholder {
             placeholder
         } else if entry_count == 0 && is_remote_refreshing {
             loading_state("Loading files…", window, cx).into_any_element()
-        } else if entry_count == 0 && !self.filter_query(side).is_empty() {
+        } else if entry_count == 0 && !self.filter_query(slot).is_empty() {
             empty_state("No matching items", vec![]).into_any_element()
         } else if entry_count == 0 {
             empty_state("This folder is empty", vec![]).into_any_element()
         } else {
             let workspace = cx.entity();
+            let row_id_prefix: &'static str = match slot {
+                PaneSlot::Left => "left-file-row",
+                PaneSlot::Right => "right-file-row",
+            };
             let mut list = uniform_list(
-                list_container_id,
+                SharedString::from(list_container_id.clone()),
                 entry_count,
                 move |visible_range, _window, cx| {
                     let workspace_view = workspace.read(cx);
-                    let Some(tab) = workspace_view.state.tabs.active_tab() else {
+                    let Some(tab) = workspace_view.active_tab(slot) else {
                         return Vec::new();
                     };
+                    let Some(source_side) = tab.fs_side() else {
+                        return Vec::new();
+                    };
+                    let tab_id = tab.id;
                     let selected_paths = &tab.selection.selected_paths;
                     let selected_set: HashSet<&str> = selected_paths
                         .iter()
@@ -1300,13 +1554,13 @@ impl crate::workspace::Workspace {
                             EntryPath::Remote(remote_path) => remote_path.as_str(),
                         })
                         .collect();
-                    let show_hidden = workspace_view.show_hidden_files(side, cx);
-                    let query = workspace_view.filter_query(side);
+                    let show_hidden = workspace_view.show_hidden_files(slot);
+                    let query = workspace_view.filter_query(slot);
                     let is_identity = query.is_empty() && show_hidden;
                     let real_indices = if is_identity {
                         Vec::new()
                     } else {
-                        workspace_view.visible_indices(side, cx)
+                        workspace_view.visible_indices(slot)
                     };
 
                     visible_range
@@ -1316,9 +1570,10 @@ impl crate::workspace::Workspace {
                             } else {
                                 *real_indices.get(visible_index)?
                             };
-                            let (model, drag_item) = match side {
-                                PaneSide::Local => {
-                                    let entry = tab.local.entries.get(real_index)?;
+                            let (model, drag_item) = match &tab.target {
+                                PaneTarget::Empty => return None,
+                                PaneTarget::Local(local) => {
+                                    let entry = local.entries.get(real_index)?;
                                     (
                                         FileRowModel {
                                             name: entry.name.clone().into(),
@@ -1332,17 +1587,37 @@ impl crate::workspace::Workspace {
                                         EntryPath::Local(entry.path.clone()),
                                     )
                                 }
-                                PaneSide::Remote => {
-                                    let entry = tab.remote.entries.get(real_index)?;
+                                PaneTarget::Remote(remote) => {
+                                    let entry = remote.pane.entries.get(real_index)?;
                                     let is_dirty =
                                         cx.resources().edit_sessions.sessions().any(|session| {
-                                            session.tab_id == tab.id
+                                            session.tab_id == tab_id
                                                 && (session.remote_path == entry.path
                                                     || session.io_path == entry.path)
                                                 && session.local_modified
                                         });
+                                    let is_editing_in_other_tab = !is_dirty
+                                        && remote.connection_key.as_deref().is_some_and(
+                                            |connection_key| {
+                                                cx.resources()
+                                                    .edit_sessions
+                                                    .find_active_for_connection_remote_path(
+                                                        connection_key,
+                                                        &entry.path,
+                                                    )
+                                                    .is_some_and(|session| {
+                                                        session.tab_id != tab_id
+                                                            && workspace_view.is_tab_alive_anywhere(
+                                                                session.tab_id,
+                                                                cx,
+                                                            )
+                                                    })
+                                            },
+                                        );
                                     let display_name = if is_dirty {
                                         format!("● {}", entry.name)
+                                    } else if is_editing_in_other_tab {
+                                        format!("○ {}", entry.name)
                                     } else {
                                         entry.name.clone()
                                     };
@@ -1362,11 +1637,11 @@ impl crate::workspace::Workspace {
                             let workspace = workspace.clone();
                             let menu_workspace = workspace.clone();
                             Some(
-                                file_row(("file-row", visible_index), model, cx)
+                                file_row((row_id_prefix, visible_index), model, cx)
                                     .on_click(move |event, window, cx| {
                                         workspace.update(cx, |workspace, cx| {
                                             workspace.on_row_clicked(
-                                                side,
+                                                slot,
                                                 visible_index,
                                                 event,
                                                 window,
@@ -1383,7 +1658,7 @@ impl crate::workspace::Workspace {
                                             cx.stop_propagation();
                                             menu_workspace.update(cx, |workspace, cx| {
                                                 workspace.show_file_context_menu(
-                                                    side,
+                                                    slot,
                                                     Some(visible_index),
                                                     event.position,
                                                     window,
@@ -1393,24 +1668,30 @@ impl crate::workspace::Workspace {
                                         },
                                     )
                                     .on_drag(
-                                        DragPayload::new(drag_item.clone(), side, selected_paths),
+                                        DragPayload::new(
+                                            tab_id,
+                                            slot,
+                                            source_side,
+                                            drag_item.clone(),
+                                            selected_paths,
+                                        ),
                                         |value: &DragPayload, _position, _window, cx| {
                                             let label = if value.paths.len() > 1 {
                                                 format!("{} items", value.paths.len())
                                             } else {
                                                 match &value.path {
-                                                    EntryPath::Local(p) => {
-                                                        std::path::Path::new(p.as_str())
+                                                    EntryPath::Local(path) => {
+                                                        std::path::Path::new(path.as_str())
                                                             .file_name()
-                                                            .map(|n| {
-                                                                n.to_string_lossy().to_string()
+                                                            .map(|name| {
+                                                                name.to_string_lossy().to_string()
                                                             })
                                                     }
-                                                    EntryPath::Remote(p) => {
-                                                        std::path::Path::new(p.as_str())
+                                                    EntryPath::Remote(path) => {
+                                                        std::path::Path::new(path.as_str())
                                                             .file_name()
-                                                            .map(|n| {
-                                                                n.to_string_lossy().to_string()
+                                                            .map(|name| {
+                                                                name.to_string_lossy().to_string()
                                                             })
                                                     }
                                                 }
@@ -1427,7 +1708,7 @@ impl crate::workspace::Workspace {
                         .collect()
                 },
             )
-            .track_scroll(self.scroll_handle(side))
+            .track_scroll(self.scroll_handle(slot))
             .h_full()
             .w_full()
             .px(px(4.0));
@@ -1435,99 +1716,145 @@ impl crate::workspace::Workspace {
             list.into_any_element()
         };
 
+        let list_aria_label = match (slot, pane_side) {
+            (PaneSlot::Left, Some(FsSide::Local)) => "Left local files",
+            (PaneSlot::Left, Some(FsSide::Remote)) => "Left remote files",
+            (PaneSlot::Left, None) => "Left empty pane",
+            (PaneSlot::Right, Some(FsSide::Local)) => "Right local files",
+            (PaneSlot::Right, Some(FsSide::Remote)) => "Right remote files",
+            (PaneSlot::Right, None) => "Right empty pane",
+        };
+        let filter_target = match slot {
+            PaneSlot::Left => TextInputTarget::LeftFilter,
+            PaneSlot::Right => TextInputTarget::RightFilter,
+        };
+        let viewport_selector = format!("{list_container_id}-viewport");
+
         // The panes share the content area by flex weight, so the divider's
-        // ratio decides how much each side gets (see `pane_split`). The three
-        // flex properties together are what `flex_1()` does: the grow factor
-        // carries the ratio, and shrink 1 with a zero basis keeps both panes
-        // collapsible instead of letting a long path push the other one out.
+        // ratio decides how much each slot gets (see `pane_split`).
         div()
             .flex()
             .flex_col()
-            .flex_grow(self.pane_split_weight(side, window.viewport_size().width))
+            .flex_grow(self.pane_split_weight(slot, window.viewport_size().width))
             .flex_shrink_1()
             .flex_basis(gpui_kit::relative(0.0))
             .min_w_0()
             .key_context("FilePane")
-            .track_focus(self.pane_focus(side))
+            .track_focus(self.pane_focus(slot))
             .on_key_down(cx.listener(move |workspace, event, window, cx| {
                 if workspace
                     .modal_inputs
                     .inline_edit
                     .as_ref()
-                    .is_some_and(|edit| edit.side == side)
+                    .is_some_and(|edit| edit.slot == slot)
                 {
                     workspace.handle_inline_edit_key(event, window, cx);
                     return;
                 }
-                if workspace.pane_focus(side).is_focused(window) {
-                    workspace.handle_type_select_key(side, event, window, cx);
+                if workspace.pane_focus(slot).is_focused(window) {
+                    workspace.handle_type_select_key(slot, event, window, cx);
                 }
             }))
-            // No right border on the local pane: the divider between the panes
-            // draws the separator now, and both would read as a double rule.
-            .id(if side == PaneSide::Local {
-                "local-file-pane"
-            } else {
-                "remote-file-pane"
-            })
-            .debug_selector(move || {
-                if side == PaneSide::Local {
-                    "local-file-pane".into()
-                } else {
-                    "remote-file-pane".into()
-                }
-            })
+            .id(SharedString::from(format!("{slot_tag}-file-pane")))
+            .debug_selector(move || format!("{slot_tag}-file-pane"))
             .on_mouse_up(
                 gpui_kit::MouseButton::Right,
                 cx.listener(
                     move |workspace, event: &gpui_kit::MouseUpEvent, window, cx| {
                         // Rows consume their own right clicks; anything that
                         // reaches the pane is a blank-area menu.
-                        workspace.show_file_context_menu(side, None, event.position, window, cx);
+                        workspace.show_file_context_menu(slot, None, event.position, window, cx);
                     },
                 ),
             )
-            .on_drop(cx.listener(
-                move |workspace, payload: &DragPayload, _window, cx| match side {
-                    PaneSide::Remote => {
+            .on_drop(cx.listener(move |workspace, payload: &DragPayload, _window, cx| {
+                if payload.source_slot == slot {
+                    return;
+                }
+                let Some(source_tab) = workspace.state.find_tab(payload.source_tab_id) else {
+                    return;
+                };
+                let Some(target_tab) = workspace.active_tab(slot) else {
+                    return;
+                };
+                let source_tab_id = source_tab.id;
+                let target_tab_id = target_tab.id;
+                match (source_tab.fs_side(), target_tab.fs_side()) {
+                    (Some(FsSide::Local), Some(FsSide::Remote)) => {
                         let sources = payload.local_sources();
                         if !sources.is_empty() {
-                            workspace.begin_upload(sources, cx);
+                            workspace.begin_upload_between(
+                                source_tab_id,
+                                target_tab_id,
+                                sources,
+                                cx,
+                            );
                         }
                     }
-                    PaneSide::Local => {
+                    (Some(FsSide::Remote), Some(FsSide::Local)) => {
                         let sources = payload.remote_sources();
                         if !sources.is_empty() {
-                            workspace.begin_download(sources, cx);
+                            workspace.begin_download_between(
+                                source_tab_id,
+                                target_tab_id,
+                                sources,
+                                cx,
+                            );
                         }
                     }
-                },
-            ))
-            .child(path_bar)
-            .child(file_table_header(&sort, cx, {
-                let entity = cx.entity();
-                move |field, _window, cx| {
-                    entity.update(cx, |workspace, cx| {
-                        workspace.apply_sort_field(field, cx);
-                    });
+                    (Some(FsSide::Local), Some(FsSide::Local)) => {
+                        let sources = payload.local_sources();
+                        if !sources.is_empty() {
+                            workspace.begin_local_copy_between(
+                                source_tab_id,
+                                target_tab_id,
+                                sources,
+                                cx,
+                            );
+                        }
+                    }
+                    (Some(FsSide::Remote), Some(FsSide::Remote)) => {
+                        let sources = payload.remote_sources();
+                        if !sources.is_empty() {
+                            workspace.begin_remote_transfer_between(
+                                source_tab_id,
+                                target_tab_id,
+                                sources,
+                                cx,
+                            );
+                        }
+                    }
+                    _ => {
+                        workspace.show_status(
+                            "Open local folders or a server connection in the two panes to transfer files."
+                                .into(),
+                            cx,
+                        );
+                    }
                 }
             }))
-            .when(self.pane_filter(side).is_active(), |pane| {
-                let filter = self.pane_filter(side);
+            .child(self.render_pane_tab_bar(slot, cx))
+            .when(!is_empty_target, |pane| {
+                pane.child(path_bar).child(file_table_header(&sort, cx, {
+                    let entity = cx.entity();
+                    move |field, _window, cx| {
+                        entity.update(cx, |workspace, cx| {
+                            workspace.apply_sort_field_for(slot, field, cx);
+                        });
+                    }
+                }))
+            })
+            .when(self.pane_filter(slot).is_active(), |pane| {
+                let filter = self.pane_filter(slot);
                 let matched = entry_count;
-                let total_after_hidden = self.count_after_hidden(side, cx);
+                let total_after_hidden = self.count_after_hidden(slot);
                 let explicit_focus = filter.explicit_focus;
                 let query_display = filter.query.clone();
-                let filter_field_id = if side == PaneSide::Local {
-                    "local-filter-input"
-                } else {
-                    "remote-filter-input"
+                let filter_field_id = match slot {
+                    PaneSlot::Left => "left-filter-input",
+                    PaneSlot::Right => "right-filter-input",
                 };
-                let clear_id = if side == PaneSide::Local {
-                    "local-filter-clear"
-                } else {
-                    "remote-filter-clear"
-                };
+                let clear_id = SharedString::from(format!("{slot_tag}-filter-clear"));
                 pane.child(
                     div()
                         .flex()
@@ -1551,11 +1878,7 @@ impl crate::workspace::Workspace {
                                 .min_w_0()
                                 .when(explicit_focus, |row| {
                                     row.child(self.render_text_input(
-                                        if side == PaneSide::Local {
-                                            TextInputTarget::LocalFilter
-                                        } else {
-                                            TextInputTarget::RemoteFilter
-                                        },
+                                        filter_target,
                                         filter_field_id,
                                         cx,
                                     ))
@@ -1580,23 +1903,22 @@ impl crate::workspace::Workspace {
                         .child(
                             icon_button(clear_id, IconName::Close, "Clear Filter (Esc)").on_click(
                                 cx.listener(move |workspace, _event, window, cx| {
-                                    workspace.clear_filter(side);
-                                    workspace.focus_pane(side, window, cx);
+                                    workspace.clear_filter(slot);
+                                    workspace.focus_pane(slot, window, cx);
                                     cx.notify();
                                 }),
                             ),
                         ),
                 )
             })
-            .when(inline_edit_active, |pane| {
-                let edit = self
-                    .modal_inputs
-                    .inline_edit
-                    .as_ref()
-                    .expect("checked active");
+            .when_some(inline_edit, |pane, edit| {
                 let label = match &edit.kind {
                     crate::workspace::file_ops::InlineEditKind::Rename { .. } => "Rename",
                     crate::workspace::file_ops::InlineEditKind::NewFolder { .. } => "New Folder",
+                };
+                let inline_input_id = match slot {
+                    PaneSlot::Left => "left-inline-edit",
+                    PaneSlot::Right => "right-inline-edit",
                 };
                 let mut banner = div()
                     .flex()
@@ -1616,42 +1938,26 @@ impl crate::workspace::Workspace {
                     )
                     .child(div().flex_1().min_w_0().child(self.render_text_input(
                         TextInputTarget::InlineEdit,
-                        if side == PaneSide::Local {
-                            "local-inline-edit"
-                        } else {
-                            "remote-inline-edit"
-                        },
+                        inline_input_id,
                         cx,
                     )))
                     .child(
                         text_button(
-                            if side == PaneSide::Local {
-                                "local-inline-ok"
-                            } else {
-                                "remote-inline-ok"
-                            },
+                            SharedString::from(format!("{slot_tag}-inline-ok")),
                             "Confirm",
                         )
-                        .on_click(cx.listener(
-                            |workspace, _event, window, cx| {
-                                workspace.submit_inline_edit(window, cx);
-                            },
-                        )),
+                        .on_click(cx.listener(|workspace, _event, window, cx| {
+                            workspace.submit_inline_edit(window, cx);
+                        })),
                     )
                     .child(
                         text_button(
-                            if side == PaneSide::Local {
-                                "local-inline-cancel"
-                            } else {
-                                "remote-inline-cancel"
-                            },
+                            SharedString::from(format!("{slot_tag}-inline-cancel")),
                             "Cancel",
                         )
-                        .on_click(cx.listener(
-                            |workspace, _event, _window, cx| {
-                                workspace.cancel_inline_edit(cx);
-                            },
-                        )),
+                        .on_click(cx.listener(|workspace, _event, _window, cx| {
+                            workspace.cancel_inline_edit(cx);
+                        })),
                     );
                 if let Some(error) = &edit.error {
                     banner = banner.child(
@@ -1665,38 +1971,27 @@ impl crate::workspace::Workspace {
             })
             .child(
                 div()
-                    .id(if side == PaneSide::Local {
-                        "local-file-list"
-                    } else {
-                        "remote-file-list"
-                    })
+                    .id(SharedString::from(format!("{slot_tag}-file-list")))
                     .role(Role::List)
-                    .aria_label(if side == PaneSide::Local {
-                        "Local files"
-                    } else {
-                        "Remote files"
-                    })
+                    .aria_label(list_aria_label)
                     .test_support()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .debug_selector(move || format!("{list_container_id}-viewport"))
+                    .debug_selector(move || viewport_selector.clone())
                     .child(list)
                     .child(macsftp_ui::Scrollbar::vertical_uniform(
-                        if side == PaneSide::Local {
-                            "local-file-scrollbar"
-                        } else {
-                            "remote-file-scrollbar"
-                        },
-                        self.scroll_handle(side),
-                        self.pane_scrollbar(side),
+                        SharedString::from(format!("{slot_tag}-file-scrollbar")),
+                        self.scroll_handle(slot),
+                        self.pane_scrollbar(slot),
                         window,
                         cx,
                     )),
             )
     }
+
     pub(crate) fn render_about(
         &self,
         window: &mut Window,

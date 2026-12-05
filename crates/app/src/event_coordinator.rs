@@ -161,6 +161,9 @@ fn dispatch_process_event(event: ProcessEvent, cx: &mut App) -> bool {
             false
         }
         ProcessEvent::ResidualTempCleared { transfer_id, path } => {
+            cx.resources_mut()
+                .in_flight_residual_cleanups
+                .remove(&(transfer_id, path.clone()));
             if let Err(error) = cx
                 .resources_mut()
                 .residual_temps
@@ -205,7 +208,7 @@ fn dispatch_transfer_event(event: &TransferEvent, cx: &mut App) {
 /// Feed one event through the same routing path as production. Tests use this
 /// to drive process- and window-owned events without a live runtime.
 #[cfg(test)]
-fn dispatch_event(event: AppEvent, cx: &mut App) {
+pub(crate) fn dispatch_event(event: AppEvent, cx: &mut App) {
     dispatch_events_batch(std::iter::once(event), cx);
 }
 
@@ -272,7 +275,9 @@ fn reload_panes_for_finished_plan(event: &TransferEvent, cx: &mut App) {
         // mean scanning the plan's jobs on every one of thousands of
         // completions — the difference between one directory read at the end of
         // a directory transfer and a quadratic scan per file.
-        TransferEvent::Completed { .. } | TransferEvent::Skipped { .. } => {
+        TransferEvent::Completed { .. }
+        | TransferEvent::Skipped { .. }
+        | TransferEvent::Failed(_) => {
             let Some(plan_id) = cx.transfers().just_finished_plan else {
                 return;
             };
@@ -288,7 +293,7 @@ fn reload_panes_for_finished_plan(event: &TransferEvent, cx: &mut App) {
     // Read the directories out of the store before any window borrow: an
     // upload and a download of the same plan contribute different sides. One
     // pass over the jobs, with the plan's ids in a set, keeps this linear.
-    let (root_job_id, child_ids) = {
+    let (root_job_id, child_ids, remote_connection_key) = {
         let Some(plan) = cx.transfers().find_plan(plan_id) else {
             return;
         };
@@ -298,6 +303,7 @@ fn reload_panes_for_finished_plan(event: &TransferEvent, cx: &mut App) {
                 .iter()
                 .copied()
                 .collect::<std::collections::HashSet<TransferId>>(),
+            plan.remote_connection_key.clone(),
         )
     };
     let mut local_directories = Vec::new();
@@ -326,10 +332,12 @@ fn reload_panes_for_finished_plan(event: &TransferEvent, cx: &mut App) {
     for window in workspace_windows(cx) {
         let local_directories = local_directories.clone();
         let remote_directories = remote_directories.clone();
+        let remote_connection_key = remote_connection_key.clone();
         let _closed = window.update(cx, |workspace, window, cx| {
             workspace.reload_visible_directories(
                 &local_directories,
                 &remote_directories,
+                remote_connection_key.as_ref(),
                 window,
                 cx,
             );
@@ -358,6 +366,12 @@ fn advance_edit_sessions(event: &TransferEvent, cx: &mut App) {
         Some(job) => (job.direction, job.source.clone(), job.destination.clone()),
         None => return,
     };
+    if matches!(
+        direction,
+        TransferDirection::LocalCopy | TransferDirection::RemoteTransfer
+    ) {
+        return;
+    }
     // Exactly one endpoint is local for an edit transfer; that is the temp path.
     let local_facts = match (&source, &destination) {
         (_, TransferEndpoint::Local(path)) => read_local_facts(path),
@@ -853,6 +867,7 @@ mod tests {
         let plan = TransferPlan {
             id: TransferPlanId(job.id.0),
             root_job_id: job.id,
+            remote_connection_key: None,
             source_root: job.source.clone(),
             destination_root: job.destination.clone(),
             state: TransferPlanState::Planning,
@@ -1010,8 +1025,11 @@ mod tests {
             .add_window(|window, cx| Workspace::new(client, WindowSessionId(1), None, window, cx));
         window
             .update(cx, |workspace, _window, _cx| {
-                let tab = workspace.active_tab_mut().expect("window opens with a tab");
-                tab.remote.entries = vec![RemoteEntry {
+                let tab = workspace
+                    .left_tab_mut()
+                    .expect("window opens with TabId(1) on left");
+                tab.switch_to_remote("srv".to_string(), false);
+                tab.remote_mut().expect("remote tab").pane.entries = vec![RemoteEntry {
                     name: "a.txt".to_string(),
                     path: RemotePath::new("/srv/a.txt"),
                     kind: FileKind::File,
@@ -1392,6 +1410,7 @@ mod tests {
         let plan = TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: TransferPlanState::Planning,
@@ -1538,9 +1557,12 @@ mod tests {
             .add_window(|window, cx| Workspace::new(client, WindowSessionId(1), None, window, cx));
         window
             .update(cx, |workspace, _window, _cx| {
-                let tab = workspace.active_tab_mut().expect("window opens with a tab");
+                let tab = workspace
+                    .left_tab_mut()
+                    .expect("window opens with TabId(1) on left");
+                tab.switch_to_remote("srv".to_string(), false);
                 tab.session_epoch = epoch;
-                tab.connection = ConnectionState::Connected {
+                tab.remote_mut().expect("remote tab").connection = ConnectionState::Connected {
                     session_id: SessionId(1),
                     session_epoch: epoch,
                     connected_at: Timestamp::from_secs_since_epoch(1),
@@ -1890,9 +1912,10 @@ mod tests {
         });
         other
             .update(cx, |workspace, _window, _cx| {
-                let tab = workspace.active_tab_mut().expect("window opens with a tab");
+                let tab = workspace.left_tab_mut().expect("window opens with a tab");
+                tab.switch_to_remote("srv".to_string(), false);
                 tab.session_epoch = 1;
-                tab.connection = ConnectionState::Connected {
+                tab.remote_mut().expect("remote tab").connection = ConnectionState::Connected {
                     session_id: SessionId(1),
                     session_epoch: 1,
                     connected_at: Timestamp::from_secs_since_epoch(1),
@@ -2330,6 +2353,7 @@ mod tests {
         let plan = TransferPlan {
             id: plan_id,
             root_job_id: TransferId(44),
+            remote_connection_key: None,
             source_root: TransferEndpoint::Remote(RemotePath::new("/srv/conflict.txt")),
             destination_root: TransferEndpoint::Local(plan_conflict_path),
             state: TransferPlanState::Planning,
@@ -2436,24 +2460,41 @@ mod reload_tests {
             .add_window(|window, cx| Workspace::new(client, WindowSessionId(1), None, window, cx));
         window
             .update(cx, |workspace, _window, _cx| {
-                let tab = workspace.active_tab_mut().expect("window opens with a tab");
-                tab.session_epoch = 1;
-                tab.connection = ConnectionState::Connected {
+                let left = workspace
+                    .left_tab_mut()
+                    .expect("window opens with a left tab");
+                left.local_mut().expect("left tab is local").path =
+                    Some(LocalPath::new("/tmp/dest"));
+                let right = workspace
+                    .right_tab_mut()
+                    .expect("window opens with a right tab");
+                right.switch_to_remote("srv".to_string(), false);
+                right.session_epoch = 1;
+                let remote = right.remote_mut().expect("right tab is remote");
+                remote.connection = ConnectionState::Connected {
                     session_id: SessionId(1),
                     session_epoch: 1,
                     connected_at: Timestamp::from_secs_since_epoch(1),
                 };
-                tab.remote.path = Some(RemotePath::new("/srv"));
-                tab.local.path = Some(LocalPath::new("/tmp/dest"));
+                remote.pane.path = Some(RemotePath::new("/srv"));
             })
             .expect("seed pane paths");
         (window, channels)
     }
 
     fn start_plan(cx: &mut TestAppContext, root_job: TransferJob) {
+        start_plan_with_key(cx, root_job, None);
+    }
+
+    fn start_plan_with_key(
+        cx: &mut TestAppContext,
+        root_job: TransferJob,
+        remote_connection_key: Option<macsftp_core::ConnectionKey>,
+    ) {
         let plan = TransferPlan {
             id: TransferPlanId(root_job.id.0),
             root_job_id: root_job.id,
+            remote_connection_key,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: TransferPlanState::Planning,
@@ -2532,7 +2573,12 @@ mod reload_tests {
         let (window, channels) = connected_window(cx);
         window
             .update(cx, |workspace, _window, _cx| {
-                workspace.active_tab_mut().expect("tab").local.path = Some(destination.clone());
+                workspace
+                    .left_tab_mut()
+                    .expect("left tab")
+                    .local_mut()
+                    .expect("local tab")
+                    .path = Some(destination.clone());
             })
             .expect("point the local pane at the fixture");
         start_plan(
@@ -2559,9 +2605,10 @@ mod reload_tests {
         window
             .read_with(cx, |workspace, _cx| {
                 let names: Vec<&str> = workspace
-                    .active_tab()
-                    .expect("tab")
-                    .local
+                    .left_tab()
+                    .expect("left tab")
+                    .local()
+                    .expect("local tab")
                     .entries
                     .iter()
                     .map(|entry| entry.name.as_str())
@@ -2758,9 +2805,13 @@ mod reload_tests {
         let background_tab = window
             .update(cx, |workspace, _window, cx| {
                 let tab_id = cx.resources().next_tab_id();
-                let mut tab = macsftp_core::TabState::new(tab_id, "background");
-                tab.local.path = Some(destination_dir.clone());
-                workspace.open_tab_for_test(tab);
+                let tab = macsftp_core::PaneTabState::new_local(
+                    tab_id,
+                    "background",
+                    Some(destination_dir.clone()),
+                    false,
+                );
+                workspace.open_tab_in_for_test(macsftp_core::PaneSlot::Left, tab);
                 tab_id
             })
             .expect("add the background tab");
@@ -2798,7 +2849,8 @@ mod reload_tests {
                     .tab_for_test(background_tab)
                     .expect("background tab");
                 assert!(
-                    tab.local
+                    tab.local()
+                        .expect("background local tab")
                         .entries
                         .iter()
                         .any(|entry| entry.name == "landed.txt"),
@@ -2971,6 +3023,180 @@ mod reload_tests {
         assert!(
             channels.command_rx.try_recv().is_err(),
             "the remote pane shows /srv, so /elsewhere is not re-read"
+        );
+    }
+
+    /// When a multi-file transfer finishes because its last child fails, files
+    /// written by earlier completed children are already on disk/server and the
+    /// destination directory must still be re-read.
+    #[gpui_kit::test]
+    fn a_partially_failed_plan_reloads_the_destination_on_final_failure(cx: &mut TestAppContext) {
+        install_globals(cx, "partial-failure");
+        let (_window, channels) = connected_window(cx);
+        let plan_id = TransferPlanId(51);
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(51),
+                direction: TransferDirection::Upload,
+                source: TransferEndpoint::Local(LocalPath::new("/tmp/dest")),
+                destination: TransferEndpoint::Remote(RemotePath::new("/srv")),
+                state: TransferState::Planning,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+        let child_ok = add_child(
+            cx,
+            plan_id,
+            0,
+            TransferDirection::Upload,
+            TransferEndpoint::Local(LocalPath::new("/tmp/dest/ok.txt")),
+            TransferEndpoint::Remote(RemotePath::new("/srv/ok.txt")),
+        );
+        let child_fail = add_child(
+            cx,
+            plan_id,
+            1,
+            TransferDirection::Upload,
+            TransferEndpoint::Local(LocalPath::new("/tmp/dest/fail.txt")),
+            TransferEndpoint::Remote(RemotePath::new("/srv/fail.txt")),
+        );
+        finish_planning(cx, plan_id);
+        while channels.command_rx.try_recv().is_ok() {}
+
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferCompleted {
+                    transfer_id: child_ok,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            channels.command_rx.try_recv().is_err(),
+            "must not reload while the second child is still pending"
+        );
+
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferFailed(macsftp_core::TransferFailure {
+                    transfer_id: child_fail,
+                    error: macsftp_core::UserFacingError::new(
+                        macsftp_core::ErrorCode::PermissionDenied,
+                        "Permission Denied",
+                        "Could not write fail.txt",
+                    ),
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let mut reads = Vec::new();
+        while let Ok(command) = channels.command_rx.try_recv() {
+            if let AppCommand::ReadRemoteDir { path, .. } = command {
+                reads.push(path);
+            }
+        }
+        assert_eq!(
+            reads,
+            vec![RemotePath::new("/srv")],
+            "final TransferFailed terminating the plan must trigger destination reload"
+        );
+    }
+
+    /// Two connected tabs on different servers showing the exact same `/tmp`
+    /// path: completing an upload to Server A must reload only Server A's tab
+    /// and never Server B's tab.
+    #[gpui_kit::test]
+    fn a_finished_upload_only_reloads_tabs_matching_its_remote_connection_key(
+        cx: &mut TestAppContext,
+    ) {
+        install_globals(cx, "scoped-reload");
+        let (window, channels) = connected_window(cx);
+        let key_a = macsftp_core::ConnectionKey {
+            host: "server-a.example.com".to_string(),
+            port: 22,
+            username: "alice".to_string(),
+            identity: macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(1)),
+        };
+        let key_b = macsftp_core::ConnectionKey {
+            host: "server-b.example.com".to_string(),
+            port: 22,
+            username: "bob".to_string(),
+            identity: macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(2)),
+        };
+
+        let (tab_a, tab_b) = window
+            .update(cx, |workspace, _window, cx| {
+                let tab_a_id = {
+                    let tab = workspace
+                        .right_tab_mut()
+                        .expect("window opens with a remote right tab");
+                    let remote = tab.remote_mut().expect("right tab is remote");
+                    remote.pane.path = Some(RemotePath::new("/tmp"));
+                    remote.connection_key = Some(Box::new(key_a.clone()));
+                    tab.id
+                };
+                let tab_b_id = cx.resources().next_tab_id();
+                let mut tab_b = macsftp_core::PaneTabState::new_remote(tab_b_id, "server-b", false);
+                tab_b.session_epoch = 1;
+                let remote_b = tab_b.remote_mut().expect("server-b is remote");
+                remote_b.connection = ConnectionState::Connected {
+                    session_id: SessionId(2),
+                    session_epoch: 1,
+                    connected_at: Timestamp::from_secs_since_epoch(1),
+                };
+                remote_b.connection_key = Some(Box::new(key_b.clone()));
+                remote_b.pane.path = Some(RemotePath::new("/tmp"));
+                workspace.open_tab_in_for_test(macsftp_core::PaneSlot::Right, tab_b);
+                (tab_a_id, tab_b_id)
+            })
+            .expect("seed two server tabs");
+
+        let plan_id = TransferPlanId(61);
+        start_plan_with_key(
+            cx,
+            TransferJob {
+                id: TransferId(61),
+                direction: TransferDirection::Upload,
+                source: TransferEndpoint::Local(LocalPath::new("/tmp/dest")),
+                destination: TransferEndpoint::Remote(RemotePath::new("/tmp")),
+                state: TransferState::Planning,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+            Some(key_a),
+        );
+        let child = add_child(
+            cx,
+            plan_id,
+            0,
+            TransferDirection::Upload,
+            TransferEndpoint::Local(LocalPath::new("/tmp/dest/upload.txt")),
+            TransferEndpoint::Remote(RemotePath::new("/tmp/upload.txt")),
+        );
+        finish_planning(cx, plan_id);
+        while channels.command_rx.try_recv().is_ok() {}
+
+        finished_transfer(cx, child);
+
+        let mut reloaded_tabs = Vec::new();
+        while let Ok(command) = channels.command_rx.try_recv() {
+            if let AppCommand::ReadRemoteDir { tab_id, path } = command {
+                reloaded_tabs.push((tab_id, path));
+            }
+        }
+        assert_eq!(
+            reloaded_tabs,
+            vec![(tab_a, RemotePath::new("/tmp"))],
+            "only Server A's tab may be reloaded; Server B ({tab_b:?}) must stay untouched"
         );
     }
 }

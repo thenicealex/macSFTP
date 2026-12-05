@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -88,6 +88,69 @@ pub fn plan_local_upload(
     Some(planner.child_jobs)
 }
 
+/// Plan a local-to-local copy from a blocking worker thread.
+///
+/// Reuses the same streaming progress batching as [`plan_local_upload`] and
+/// guards against copying a directory onto itself or into any descendant.
+pub fn plan_local_copy(
+    command: StartTransferCommand,
+    plan_id: TransferPlanId,
+    root_job: TransferJob,
+    next_transfer_id: Arc<AtomicU64>,
+    event_tx: flume::Sender<AppEvent>,
+    cancel: CancellationToken,
+) -> Option<Vec<TransferJob>> {
+    let mut planner = LocalUploadPlanner {
+        command,
+        plan_id,
+        next_transfer_id,
+        event_tx,
+        cancel,
+        planned_count: 0,
+        total_bytes: Some(0),
+        created_at: root_job.created_at,
+        child_jobs: Vec::new(),
+        pending_progress: Vec::with_capacity(PLAN_PROGRESS_BATCH_SIZE),
+    };
+
+    let TransferEndpoint::Local(destination_root) = planner.command.destination.clone() else {
+        planner.fail(UserFacingError::new(
+            ErrorCode::Unknown,
+            "Invalid Copy Destination",
+            "Choose a destination folder on your Mac.",
+        ));
+        return None;
+    };
+    if planner.command.sources.is_empty() {
+        planner.fail(UserFacingError::new(
+            ErrorCode::NotFound,
+            "Nothing Selected",
+            "Select at least one file or folder on your Mac and try again.",
+        ));
+        return None;
+    }
+
+    for source in planner.command.sources.clone() {
+        let TransferEndpoint::Local(source_path) = source else {
+            planner.fail(UserFacingError::new(
+                ErrorCode::Unknown,
+                "Invalid Copy Source",
+                "Select files or folders on your Mac to copy.",
+            ));
+            return None;
+        };
+        if let Err(error) = planner.plan_local_copy_source(source_path, &destination_root) {
+            planner.finish_error(error);
+            return None;
+        }
+    }
+
+    if !planner.finish() {
+        return None;
+    }
+    Some(planner.child_jobs)
+}
+
 /// Construct the root plan and root job before moving planning to a
 /// blocking task. The initial state is visible to the UI immediately.
 pub fn new_plan(
@@ -104,6 +167,7 @@ pub fn new_plan(
     let plan = TransferPlan {
         id: plan_id,
         root_job_id,
+        remote_connection_key: command.remote_connection_key.clone(),
         source_root: source_root.clone(),
         destination_root: command.destination.clone(),
         state: TransferPlanState::Planning,
@@ -337,6 +401,166 @@ impl LocalUploadPlanner {
         self.queue_progress(child_job)
     }
 
+    fn plan_local_copy_source(
+        &mut self,
+        source: LocalPath,
+        destination_root: &LocalPath,
+    ) -> Result<(), UserFacingError> {
+        self.ensure_not_cancelled()?;
+        let source_path = PathBuf::from(source.as_str());
+        let metadata = fs::symlink_metadata(&source_path)
+            .map_err(|error| planning_io_error("Copy Item Unavailable", &error))?;
+        if metadata.file_type().is_dir() {
+            let name = source_path.file_name().ok_or_else(|| {
+                UserFacingError::new(
+                    ErrorCode::NotFound,
+                    "Folder Has No Name",
+                    "Choose a folder with a valid name and try again.",
+                )
+            })?;
+            if name.to_string_lossy().chars().any(is_bidi_or_control) {
+                return Err(UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Unsafe Folder Name",
+                    "The folder has an unsafe name that cannot be copied safely.",
+                ));
+            }
+            let directory_destination = join_local_child(destination_root, name);
+            if is_same_or_descendant_path(&source_path, Path::new(directory_destination.as_str())) {
+                return Err(UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Cannot Copy Folder Into Itself",
+                    "The destination folder is the same as or inside the folder you are copying. Choose a different destination folder.",
+                ));
+            }
+            self.emit_local_copy_child(source_path.clone(), directory_destination.clone(), 0)?;
+            self.plan_local_copy_directory(&source_path, &directory_destination)
+        } else {
+            let destination = if self.command.sources.len() == 1 {
+                if let Some(name) = source_path.file_name()
+                    && name.to_string_lossy().chars().any(is_bidi_or_control)
+                {
+                    return Err(UserFacingError::new(
+                        ErrorCode::Unknown,
+                        "Unsafe File Name",
+                        "The file has an unsafe name that cannot be copied safely.",
+                    ));
+                }
+                destination_root.clone()
+            } else {
+                let name = source_path.file_name().ok_or_else(|| {
+                    UserFacingError::new(
+                        ErrorCode::NotFound,
+                        "Item Has No Name",
+                        "Choose a file or folder with a valid name and try again.",
+                    )
+                })?;
+                if name.to_string_lossy().chars().any(is_bidi_or_control) {
+                    return Err(UserFacingError::new(
+                        ErrorCode::Unknown,
+                        "Unsafe Item Name",
+                        "The item has an unsafe name that cannot be copied safely.",
+                    ));
+                }
+                join_local_child(destination_root, name)
+            };
+            let size = if metadata.file_type().is_file() {
+                metadata.len()
+            } else {
+                0
+            };
+            self.emit_local_copy_child(source_path, destination, size)
+        }
+    }
+
+    fn plan_local_copy_directory(
+        &mut self,
+        root_path: &Path,
+        root_destination: &LocalPath,
+    ) -> Result<(), UserFacingError> {
+        let mut dir_stack = vec![(root_path.to_path_buf(), root_destination.clone())];
+
+        while let Some((current_dir, current_destination)) = dir_stack.pop() {
+            self.ensure_not_cancelled()?;
+            let entries = fs::read_dir(&current_dir)
+                .map_err(|error| planning_io_error("Folder Couldn’t Be Read", &error))?;
+
+            let mut subdirectories = Vec::new();
+
+            for entry in entries {
+                self.ensure_not_cancelled()?;
+                let entry =
+                    entry.map_err(|error| planning_io_error("Item Couldn’t Be Read", &error))?;
+                let file_name = entry.file_name();
+                if file_name.to_string_lossy().chars().any(is_bidi_or_control) {
+                    return Err(UserFacingError::new(
+                        ErrorCode::Unknown,
+                        "Unsafe File Name",
+                        "The folder contains an item with an unsafe name that cannot be copied safely.",
+                    ));
+                }
+                let destination = join_local_child(&current_destination, &file_name);
+                let path = entry.path();
+
+                let file_type = match entry.file_type() {
+                    Ok(ft) => Ok(ft),
+                    Err(_) => fs::symlink_metadata(&path).map(|m| m.file_type()),
+                };
+
+                let file_type = file_type
+                    .map_err(|error| planning_io_error("Item Couldn’t Be Checked", &error))?;
+
+                if file_type.is_dir() {
+                    self.emit_local_copy_child(path.clone(), destination.clone(), 0)?;
+                    subdirectories.push((path, destination));
+                } else if file_type.is_symlink() {
+                    self.emit_local_copy_child(path, destination, 0)?;
+                } else if file_type.is_file() {
+                    let metadata = match entry.metadata() {
+                        Ok(m) => m,
+                        Err(_) => fs::symlink_metadata(&path).map_err(|error| {
+                            planning_io_error("Item Couldn’t Be Checked", &error)
+                        })?,
+                    };
+                    self.emit_local_copy_child(path, destination, metadata.len())?;
+                } else {
+                    // Special files (sockets, FIFOs, devices) are handed to the
+                    // job runner so they emit an UnsupportedFileType warning and
+                    // transition cleanly to Skipped.
+                    self.emit_local_copy_child(path, destination, 0)?;
+                }
+            }
+
+            for sub_dir in subdirectories.into_iter().rev() {
+                dir_stack.push(sub_dir);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_local_copy_child(
+        &mut self,
+        source: PathBuf,
+        destination: LocalPath,
+        size: u64,
+    ) -> Result<(), UserFacingError> {
+        self.ensure_not_cancelled()?;
+        self.planned_count += 1;
+        self.total_bytes = self.total_bytes.and_then(|total| total.checked_add(size));
+        let child_job = TransferJob {
+            id: TransferId(self.next_transfer_id.fetch_add(1, Ordering::Relaxed)),
+            direction: TransferDirection::LocalCopy,
+            source: TransferEndpoint::Local(LocalPath::new(source.display().to_string())),
+            destination: TransferEndpoint::Local(destination),
+            state: TransferState::Queued,
+            metadata_policy: self.command.metadata_policy.clone(),
+            conflict_policy: self.command.conflict_policy.clone(),
+            warnings: Vec::new(),
+            created_at: self.created_at,
+        };
+        self.queue_progress(child_job)
+    }
+
     fn queue_progress(&mut self, child_job: TransferJob) -> Result<(), UserFacingError> {
         self.child_jobs.push(child_job.clone());
         self.pending_progress.push(child_job);
@@ -430,6 +654,65 @@ fn join_remote_child(parent: &RemotePath, file_name: &std::ffi::OsStr) -> Remote
     parent.join(&name_str)
 }
 
+fn join_local_child(parent: &LocalPath, file_name: &std::ffi::OsStr) -> LocalPath {
+    LocalPath::new(
+        Path::new(parent.as_str())
+            .join(file_name)
+            .display()
+            .to_string(),
+    )
+}
+
+/// Normalize `path` by canonicalizing its longest existing ancestor prefix and
+/// lexically normalizing any non-existent trailing segments. Resolving the
+/// existing prefix handles macOS `/tmp` -> `/private/tmp` and `/var` ->
+/// `/private/var` symlinks even when the target path itself does not exist yet.
+pub(crate) fn normalize_path_for_containment(path: &Path) -> PathBuf {
+    let mut suffix_components = Vec::new();
+    let mut probe = path.to_path_buf();
+    let base = loop {
+        if let Ok(canonical) = fs::canonicalize(&probe) {
+            break canonical;
+        }
+        match probe.file_name() {
+            Some(name) => {
+                suffix_components.push(name.to_os_string());
+                if !probe.pop() {
+                    break PathBuf::new();
+                }
+            }
+            None => break probe,
+        }
+    };
+
+    let mut combined = base;
+    for segment in suffix_components.into_iter().rev() {
+        combined.push(segment);
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in combined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Returns `true` when `destination` equals `source` or lies inside `source`.
+pub(crate) fn is_same_or_descendant_path(source: &Path, destination: &Path) -> bool {
+    let norm_src = normalize_path_for_containment(source);
+    let norm_dst = normalize_path_for_containment(destination);
+    if norm_src.as_os_str().is_empty() || norm_dst.as_os_str().is_empty() {
+        return false;
+    }
+    norm_dst == norm_src || norm_dst.starts_with(&norm_src)
+}
+
 fn planning_io_error(title: &str, error: &std::io::Error) -> UserFacingError {
     let code = match error.kind() {
         std::io::ErrorKind::NotFound => ErrorCode::NotFound,
@@ -463,6 +746,15 @@ mod tests {
             tab_id: macsftp_core::TabId(1),
             session_epoch: 1,
             profile_id: ProfileId(1),
+            remote_connection_key: Some(macsftp_core::ConnectionKey {
+                host: "planner.example.com".to_string(),
+                port: 22,
+                username: "alice".to_string(),
+                identity: macsftp_core::ConnectionPoolIdentity::Ephemeral(macsftp_core::SessionId(
+                    1,
+                )),
+            }),
+            destination_remote: None,
             direction: TransferDirection::Upload,
             sources: vec![TransferEndpoint::Local(source)],
             destination: TransferEndpoint::Remote(macsftp_core::RemotePath::new(destination)),
@@ -490,6 +782,7 @@ mod tests {
             macsftp_core::Timestamp::from_secs_since_epoch(1),
         );
         assert_eq!(plan.planned_count, 0);
+        assert_eq!(plan.remote_connection_key, command.remote_connection_key);
         let (event_tx, event_rx) = flume::bounded(8);
         let planned = plan_local_upload(
             command,
@@ -687,6 +980,8 @@ mod tests {
             tab_id: macsftp_core::TabId(1),
             session_epoch: 1,
             profile_id: ProfileId(1),
+            remote_connection_key: None,
+            destination_remote: None,
             direction: TransferDirection::Upload,
             sources: vec![
                 TransferEndpoint::Local(LocalPath::new(ok_file.display().to_string())),
@@ -763,6 +1058,8 @@ mod tests {
             tab_id: macsftp_core::TabId(1),
             session_epoch: 1,
             profile_id: ProfileId(1),
+            remote_connection_key: None,
+            destination_remote: None,
             direction: TransferDirection::Upload,
             sources: vec![TransferEndpoint::Local(LocalPath::new(
                 fixture_root.display().to_string(),

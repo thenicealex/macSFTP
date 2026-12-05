@@ -295,25 +295,57 @@ fn join_path_component(parent: &str, name: &str) -> String {
     }
 }
 
-/// Operation target backend for unified file ops (phase 1).
+/// Physical layout slot in the dual-pane workspace, orthogonal to [`FsSide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneSlot {
+    #[default]
+    Left,
+    Right,
+}
+
+impl PaneSlot {
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// Operation target backend for unified file ops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsSide {
     Local,
     Remote,
 }
 
-/// Pins an Fs op/event to a tab; remote also carries `session_epoch` for
-/// the stale-event guard.
+/// Pins an Fs op/event to a tab and its monotonic endpoint generation so stale
+/// completions after reconnect or in-place target switches are rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsScope {
-    Local { tab_id: TabId },
+    Local { tab_id: TabId, read_epoch: u64 },
     Remote { tab_id: TabId, session_epoch: u64 },
 }
 
 impl FsScope {
     pub fn tab_id(&self) -> TabId {
         match self {
-            Self::Local { tab_id } | Self::Remote { tab_id, .. } => *tab_id,
+            Self::Local { tab_id, .. } | Self::Remote { tab_id, .. } => *tab_id,
+        }
+    }
+
+    pub fn read_epoch(&self) -> Option<u64> {
+        match self {
+            Self::Local { read_epoch, .. } => Some(*read_epoch),
+            Self::Remote { .. } => None,
         }
     }
 
@@ -809,7 +841,9 @@ impl RemoteEventScope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AppState {
-    pub tabs: TabStore,
+    pub left: PaneTabStore,
+    pub right: PaneTabStore,
+    pub focused_slot: PaneSlot,
     pub modals: ModalStore,
     // Deliberately no `SessionId` counter: `AppState` is per window, and a
     // `SessionId` also forms a manual connection's pool identity. A
@@ -823,38 +857,249 @@ impl AppState {
         Self::default()
     }
 
+    pub fn pane(&self, slot: PaneSlot) -> &PaneTabStore {
+        match slot {
+            PaneSlot::Left => &self.left,
+            PaneSlot::Right => &self.right,
+        }
+    }
+
+    pub fn pane_mut(&mut self, slot: PaneSlot) -> &mut PaneTabStore {
+        match slot {
+            PaneSlot::Left => &mut self.left,
+            PaneSlot::Right => &mut self.right,
+        }
+    }
+
+    pub fn active_tab(&self, slot: PaneSlot) -> Option<&PaneTabState> {
+        self.pane(slot).active_tab()
+    }
+
+    pub fn active_tab_mut(&mut self, slot: PaneSlot) -> Option<&mut PaneTabState> {
+        self.pane_mut(slot).active_tab_mut()
+    }
+
+    pub fn focused_tab(&self) -> Option<&PaneTabState> {
+        self.active_tab(self.focused_slot)
+    }
+
+    pub fn focused_tab_mut(&mut self) -> Option<&mut PaneTabState> {
+        self.active_tab_mut(self.focused_slot)
+    }
+
+    pub fn opposite_tab(&self) -> Option<&PaneTabState> {
+        self.active_tab(self.focused_slot.opposite())
+    }
+
+    pub fn opposite_tab_mut(&mut self) -> Option<&mut PaneTabState> {
+        self.active_tab_mut(self.focused_slot.opposite())
+    }
+
+    pub fn find_tab(&self, tab_id: TabId) -> Option<&PaneTabState> {
+        self.left
+            .find_tab(tab_id)
+            .or_else(|| self.right.find_tab(tab_id))
+    }
+
+    pub fn find_tab_mut(&mut self, tab_id: TabId) -> Option<&mut PaneTabState> {
+        if self.left.find_tab(tab_id).is_some() {
+            self.left.find_tab_mut(tab_id)
+        } else {
+            self.right.find_tab_mut(tab_id)
+        }
+    }
+
+    pub fn locate_tab(&self, tab_id: TabId) -> Option<(PaneSlot, &PaneTabState)> {
+        if let Some(tab) = self.left.find_tab(tab_id) {
+            Some((PaneSlot::Left, tab))
+        } else {
+            self.right
+                .find_tab(tab_id)
+                .map(|tab| (PaneSlot::Right, tab))
+        }
+    }
+
+    pub fn locate_tab_slot(&self, tab_id: TabId) -> Option<PaneSlot> {
+        if self.left.find_tab(tab_id).is_some() {
+            Some(PaneSlot::Left)
+        } else if self.right.find_tab(tab_id).is_some() {
+            Some(PaneSlot::Right)
+        } else {
+            None
+        }
+    }
+
+    pub fn slot_of_active_tab(&self, tab_id: TabId) -> Option<PaneSlot> {
+        if self.left.active_tab_id() == Some(tab_id) {
+            Some(PaneSlot::Left)
+        } else if self.right.active_tab_id() == Some(tab_id) {
+            Some(PaneSlot::Right)
+        } else {
+            None
+        }
+    }
+
+    pub fn is_visible_active_tab(&self, tab_id: TabId) -> bool {
+        self.slot_of_active_tab(tab_id).is_some()
+    }
+
+    pub fn all_tabs(&self) -> impl Iterator<Item = &PaneTabState> {
+        self.left.tabs().iter().chain(self.right.tabs().iter())
+    }
+
+    pub fn all_tabs_mut(&mut self) -> impl Iterator<Item = &mut PaneTabState> {
+        self.left.tabs_mut().chain(self.right.tabs_mut())
+    }
+
+    /// Close `tab_id` while enforcing the non-empty pane invariant:
+    /// - If `tab_id` is the sole `Empty` tab in its pane, this is a no-op and
+    ///   returns `None`.
+    /// - Otherwise removes `tab_id` and, if that pane became empty, atomically
+    ///   inserts and activates a fresh `Empty` tab with `fallback_tab_id`
+    ///   (never reusing the closed `tab_id`).
+    pub fn close_tab(&mut self, tab_id: TabId, fallback_tab_id: TabId) -> Option<PaneTabState> {
+        let slot = self.locate_tab_slot(tab_id)?;
+        let pane = self.pane_mut(slot);
+        if pane.tabs().len() == 1 && pane.find_tab(tab_id).is_some_and(PaneTabState::is_empty) {
+            return None;
+        }
+        let removed = pane.close_tab(tab_id)?;
+        if pane.is_empty() {
+            debug_assert_ne!(
+                fallback_tab_id, tab_id,
+                "replacement Empty tab must allocate a fresh TabId"
+            );
+            pane.open_and_activate_tab(PaneTabState::new_empty(fallback_tab_id));
+        }
+        Some(removed)
+    }
+
+    /// Move `tab_id` to `target_slot` without changing its `TabId` or session
+    /// state, preserving the non-empty source-pane invariant:
+    /// - Returns `false` (no-op) if `tab_id` does not exist, is already in
+    ///   `target_slot`, or is the sole `Empty` tab in its source pane.
+    /// - Otherwise removes `tab_id` from its source pane, inserts a fresh
+    ///   `Empty` tab (`fallback_tab_id`) if the source pane became empty, and
+    ///   opens + activates the moved tab in `target_slot`.
+    pub fn move_tab_to_slot(
+        &mut self,
+        tab_id: TabId,
+        target_slot: PaneSlot,
+        fallback_tab_id: TabId,
+    ) -> bool {
+        let Some(source_slot) = self.locate_tab_slot(tab_id) else {
+            return false;
+        };
+        if source_slot == target_slot {
+            return false;
+        }
+        let source_pane = self.pane_mut(source_slot);
+        if source_pane.tabs().len() == 1
+            && source_pane
+                .find_tab(tab_id)
+                .is_some_and(PaneTabState::is_empty)
+        {
+            return false;
+        }
+        let Some(moved) = source_pane.close_tab(tab_id) else {
+            return false;
+        };
+        if source_pane.is_empty() {
+            debug_assert_ne!(
+                fallback_tab_id, tab_id,
+                "replacement Empty tab must allocate a fresh TabId"
+            );
+            source_pane.open_and_activate_tab(PaneTabState::new_empty(fallback_tab_id));
+        }
+        self.pane_mut(target_slot).open_and_activate_tab(moved);
+        true
+    }
+
+    /// Swap the currently active left and right `PaneTabState` entries in place,
+    /// keeping each tab's `TabId`, epochs, connection, sort, hidden-file state,
+    /// history, and selection intact while updating both panes' active and MRU
+    /// tracking.
+    pub fn swap_active_tabs(&mut self) -> bool {
+        let (Some(left_active_id), Some(right_active_id)) =
+            (self.left.active_tab_id, self.right.active_tab_id)
+        else {
+            return false;
+        };
+        let Some(left_pos) = self
+            .left
+            .tabs
+            .iter()
+            .position(|tab| tab.id == left_active_id)
+        else {
+            return false;
+        };
+        let Some(right_pos) = self
+            .right
+            .tabs
+            .iter()
+            .position(|tab| tab.id == right_active_id)
+        else {
+            return false;
+        };
+        let (Some(left_tab), Some(right_tab)) = (
+            self.left.tabs.get_mut(left_pos),
+            self.right.tabs.get_mut(right_pos),
+        ) else {
+            return false;
+        };
+        std::mem::swap(left_tab, right_tab);
+
+        self.left.recent_tabs.retain(|id| *id != left_active_id);
+        self.left.active_tab_id = Some(right_active_id);
+        self.left.touch_recent_tab(right_active_id);
+
+        self.right.recent_tabs.retain(|id| *id != right_active_id);
+        self.right.active_tab_id = Some(left_active_id);
+        self.right.touch_recent_tab(left_active_id);
+        true
+    }
+
+    pub fn accepts_remote_event(&self, scope: &RemoteEventScope) -> bool {
+        self.left.accepts_remote_event(scope) || self.right.accepts_remote_event(scope)
+    }
+
     /// Single entry point for the GPUI event drain task to check
     /// whether an event should be processed or dropped as stale.
     ///
     /// Remote-scoped events (directory listings, connection state
-    /// changes, host key prompts) are checked against the live tab
-    /// session. Window events without a remote scope (tab lifecycle,
+    /// changes, host key prompts) are checked against live tabs across
+    /// both panes. Window events without a remote scope (tab lifecycle,
     /// local directory listings) are always accepted.
     pub fn should_accept_event(&self, event: &WindowEvent) -> bool {
         match event.remote_scope() {
-            Some(scope) => self.tabs.accepts_remote_event(&scope),
+            Some(scope) => self.accepts_remote_event(&scope),
             None => true,
         }
     }
 
     /// Remove all modals whose session binding no longer matches a
-    /// live tab session. Should be called after tab close, reconnect,
-    /// or any state change that invalidates pending modal requests.
+    /// live tab session in either pane. Should be called after tab close,
+    /// reconnect, endpoint switch, or any state change that invalidates
+    /// pending modal requests.
     ///
     /// Returns the removed modal requests so the caller can log or
     /// clean up runtime-side resources (e.g. reject trust request
     /// oneshot channels).
     pub fn drain_expired_modals(&mut self) -> Vec<ModalRequest> {
-        let tabs = &self.tabs;
+        let left = &self.left;
+        let right = &self.right;
+        let accepts = |scope: &RemoteEventScope| {
+            left.accepts_remote_event(scope) || right.accepts_remote_event(scope)
+        };
         let mut expired = Vec::new();
         self.modals.active.retain(|request| {
             let is_expired = match request {
-                ModalRequest::HostKey(prompt) => !tabs.accepts_remote_event(
-                    &RemoteEventScope::new(prompt.tab_id, prompt.session_id, prompt.session_epoch),
-                ),
-                ModalRequest::KeyboardInteractive(prompt) => {
-                    !tabs.accepts_remote_event(&prompt.scope)
-                }
+                ModalRequest::HostKey(prompt) => !accepts(&RemoteEventScope::new(
+                    prompt.tab_id,
+                    prompt.session_id,
+                    prompt.session_epoch,
+                )),
+                ModalRequest::KeyboardInteractive(prompt) => !accepts(&prompt.scope),
                 ModalRequest::TransferConflict(_) => false,
             };
             if is_expired {
@@ -869,19 +1114,27 @@ impl AppState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TabStore {
-    tabs: Vec<TabState>,
+pub struct PaneTabStore {
+    tabs: Vec<PaneTabState>,
     active_tab_id: Option<TabId>,
     recent_tabs: Vec<TabId>,
 }
 
-impl TabStore {
-    pub fn tabs(&self) -> &[TabState] {
+impl PaneTabStore {
+    pub fn tabs(&self) -> &[PaneTabState] {
         &self.tabs
     }
 
-    pub fn tabs_mut(&mut self) -> impl Iterator<Item = &mut TabState> {
+    pub fn tabs_mut(&mut self) -> impl Iterator<Item = &mut PaneTabState> {
         self.tabs.iter_mut()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
     }
 
     pub fn active_tab_id(&self) -> Option<TabId> {
@@ -892,29 +1145,29 @@ impl TabStore {
         &self.recent_tabs
     }
 
-    pub fn find_tab(&self, tab_id: TabId) -> Option<&TabState> {
+    pub fn find_tab(&self, tab_id: TabId) -> Option<&PaneTabState> {
         self.tabs.iter().find(|tab| tab.id == tab_id)
     }
 
-    pub fn find_tab_mut(&mut self, tab_id: TabId) -> Option<&mut TabState> {
+    pub fn find_tab_mut(&mut self, tab_id: TabId) -> Option<&mut PaneTabState> {
         self.tabs.iter_mut().find(|tab| tab.id == tab_id)
     }
 
-    pub fn active_tab(&self) -> Option<&TabState> {
+    pub fn active_tab(&self) -> Option<&PaneTabState> {
         self.active_tab_id
             .and_then(|active_tab_id| self.find_tab(active_tab_id))
     }
 
-    /// Centralized stale event guard.
+    pub fn active_tab_mut(&mut self) -> Option<&mut PaneTabState> {
+        let active_tab_id = self.active_tab_id?;
+        self.find_tab_mut(active_tab_id)
+    }
+
+    /// Centralized stale event guard for this pane's tabs.
     ///
-    /// Returns `true` if the event scope matches a live tab session:
-    /// the tab must exist, its `session_epoch` must match, and the
-    /// connection state must reference the same `session_id`.
-    ///
-    /// This is the single entry point the GPUI event drain task should
-    /// call before mutating any tab-scoped state. Putting it here (in
-    /// `core`, not in the view) prevents stale-check logic from
-    /// scattering across view files.
+    /// Returns `true` if the event scope matches a live remote tab session:
+    /// the tab must exist, be in `PaneTarget::Remote`, its `session_epoch`
+    /// must match, and the connection state must reference the same `session_id`.
     pub fn accepts_remote_event(&self, scope: &RemoteEventScope) -> bool {
         match self.find_tab(scope.tab_id) {
             Some(tab) => tab.accepts_remote_event(scope),
@@ -924,12 +1177,20 @@ impl TabStore {
 
     /// Add a tab without changing an existing active tab. The new tab is
     /// placed at the front of the recent order, as when restoring a session.
-    pub fn open_tab(&mut self, tab: TabState) {
+    pub fn open_tab(&mut self, tab: PaneTabState) {
         let tab_id = tab.id;
         if self.active_tab_id.is_none() {
             self.active_tab_id = Some(tab_id);
         }
         self.tabs.push(tab);
+        self.touch_recent_tab(tab_id);
+    }
+
+    /// Add a tab and immediately activate it.
+    pub fn open_and_activate_tab(&mut self, tab: PaneTabState) {
+        let tab_id = tab.id;
+        self.tabs.push(tab);
+        self.active_tab_id = Some(tab_id);
         self.touch_recent_tab(tab_id);
     }
 
@@ -948,13 +1209,14 @@ impl TabStore {
         self.recent_tabs.insert(0, tab_id);
     }
 
-    /// Remove a tab from the store. After this, any late-arriving
+    /// Remove a tab from this pane store. After this, any late-arriving
     /// remote event for this tab is rejected by `accepts_remote_event`
     /// because the tab no longer exists.
     ///
     /// If the closed tab was active, the first remaining tab becomes active.
-    /// Returns the removed tab if it existed.
-    pub fn close_tab(&mut self, tab_id: TabId) -> Option<TabState> {
+    /// Callers enforcing the non-empty dual-pane invariant should use
+    /// [`AppState::close_tab`].
+    pub fn close_tab(&mut self, tab_id: TabId) -> Option<PaneTabState> {
         let position = self.tabs.iter().position(|tab| tab.id == tab_id)?;
         let removed = self.tabs.remove(position);
         self.recent_tabs.retain(|id| *id != tab_id);
@@ -1837,99 +2099,281 @@ impl ModalStore {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TabState {
-    pub id: TabId,
-    pub session_epoch: u64,
-    pub title: String,
-    pub profile_id: Option<ProfileId>,
-    pub local: LocalPaneState,
-    pub remote: RemotePaneState,
+/// Active endpoint hosted by a single [`PaneTabState`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PaneTarget {
+    #[default]
+    Empty,
+    Local(LocalPaneState),
+    Remote(Box<RemoteTabState>),
+}
+
+/// Remote browsing and connection state owned by a [`PaneTabState`] when its
+/// target is [`PaneTarget::Remote`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RemoteTabState {
+    pub pane: RemotePaneState,
     pub connection: ConnectionState,
-    pub sort: FileSort,
-    pub selection: SelectionState,
+    pub profile_id: Option<ProfileId>,
     /// Cached credentials for reconnect-without-retyping. Populated for every
     /// successful connect: for saved profiles this mirrors what was last
     /// resolved from the Keychain, for manual entries it is the only copy and
     /// never persists anywhere. Zeroized on drop; Debug is fully redacted.
     /// MUST stay out of any serialized surface (session snapshots take only
     /// host/port/user).
-    /// Boxed: cold field, keeps the hot `TabState` representation smaller.
     pub connection_settings: Option<Box<ConnectionSettings>>,
     /// Non-secret identity of this tab's current physical connection, built
     /// from `connection_settings` + pool identity at connect time — the same
     /// key the connection pool uses for reuse decisions. Remote editing reads
     /// it so dedup follows the physical connection rather than the profile
     /// record, which may be re-pointed at another host mid-connection.
-    /// Boxed: cold field, keeps the hot `TabState` representation smaller.
     pub connection_key: Option<Box<ConnectionKey>>,
-    pub nav: TabNavState,
     /// Non-secret connection metadata restored from `session.json` or
     /// recents, consumed by reconnect prefill and snapshot building.
-    /// Boxed: cold field, keeps the hot `TabState` representation smaller.
     pub restored_target: Option<Box<RestoredTabTarget>>,
 }
 
-impl TabState {
-    pub fn new(id: TabId, title: impl Into<String>) -> Self {
+/// Single-endpoint tab hosted in either [`PaneSlot::Left`] or [`PaneSlot::Right`].
+///
+/// Both `session_epoch` and `local_read_epoch` live directly on `PaneTabState`
+/// (never inside `PaneTarget`) so in-place switches (`Remote -> Local -> Remote`
+/// or `Local -> Remote -> Local`) never reset an epoch to `0` and never allow
+/// late completions to match a recycled generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneTabState {
+    pub id: TabId,
+    pub title: String,
+    pub session_epoch: u64,
+    pub local_read_epoch: u64,
+    pub target: PaneTarget,
+    pub sort: FileSort,
+    pub show_hidden: bool,
+    pub nav: PaneNavHistory,
+    pub selection: SelectionState,
+}
+
+impl PaneTabState {
+    pub fn new_empty(id: TabId) -> Self {
         Self {
             id,
+            title: "New Tab".to_string(),
             session_epoch: 0,
-            title: title.into(),
-            profile_id: None,
-            local: LocalPaneState::default(),
-            remote: RemotePaneState::default(),
-            connection: ConnectionState::Empty,
+            local_read_epoch: 0,
+            target: PaneTarget::Empty,
             sort: FileSort::default(),
+            show_hidden: false,
+            nav: PaneNavHistory::default(),
             selection: SelectionState::default(),
-            connection_settings: None,
-            connection_key: None,
-            nav: TabNavState::default(),
-            restored_target: None,
         }
     }
 
+    pub fn new_local(
+        id: TabId,
+        title: impl Into<String>,
+        path: Option<LocalPath>,
+        show_hidden: bool,
+    ) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            session_epoch: 0,
+            local_read_epoch: 0,
+            target: PaneTarget::Local(LocalPaneState {
+                path,
+                entries: Vec::new(),
+                error: None,
+            }),
+            sort: FileSort::default(),
+            show_hidden,
+            nav: PaneNavHistory::default(),
+            selection: SelectionState::default(),
+        }
+    }
+
+    pub fn new_remote(id: TabId, title: impl Into<String>, show_hidden: bool) -> Self {
+        Self {
+            id,
+            title: title.into(),
+            session_epoch: 0,
+            local_read_epoch: 0,
+            target: PaneTarget::Remote(Box::default()),
+            sort: FileSort::default(),
+            show_hidden,
+            nav: PaneNavHistory::default(),
+            selection: SelectionState::default(),
+        }
+    }
+
+    pub fn fs_side(&self) -> Option<FsSide> {
+        match self.target {
+            PaneTarget::Empty => None,
+            PaneTarget::Local(_) => Some(FsSide::Local),
+            PaneTarget::Remote(_) => Some(FsSide::Remote),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        matches!(self.target, PaneTarget::Empty)
+    }
+
+    pub fn local(&self) -> Option<&LocalPaneState> {
+        match &self.target {
+            PaneTarget::Local(local) => Some(local),
+            PaneTarget::Empty | PaneTarget::Remote(_) => None,
+        }
+    }
+
+    pub fn local_mut(&mut self) -> Option<&mut LocalPaneState> {
+        match &mut self.target {
+            PaneTarget::Local(local) => Some(local),
+            PaneTarget::Empty | PaneTarget::Remote(_) => None,
+        }
+    }
+
+    pub fn remote(&self) -> Option<&RemoteTabState> {
+        match &self.target {
+            PaneTarget::Remote(remote) => Some(remote),
+            PaneTarget::Empty | PaneTarget::Local(_) => None,
+        }
+    }
+
+    pub fn remote_mut(&mut self) -> Option<&mut RemoteTabState> {
+        match &mut self.target {
+            PaneTarget::Remote(remote) => Some(remote),
+            PaneTarget::Empty | PaneTarget::Local(_) => None,
+        }
+    }
+
+    /// Start a new background local directory read and return its generation.
+    pub fn begin_local_read(&mut self) -> u64 {
+        self.local_read_epoch = self.local_read_epoch.saturating_add(1);
+        self.local_read_epoch
+    }
+
+    /// Whether a local Fs callback for `request_epoch` still applies to this tab.
+    pub fn accepts_local_epoch(&self, request_epoch: u64) -> bool {
+        self.local().is_some() && self.local_read_epoch == request_epoch
+    }
+
+    /// Whether a finished local directory read may still be applied: the tab
+    /// must still be `PaneTarget::Local`, must not have started a newer read,
+    /// and must still be showing `requested_path`.
+    pub fn accepts_local_result(&self, request_epoch: u64, requested_path: &LocalPath) -> bool {
+        let Some(local) = self.local() else {
+            return false;
+        };
+        self.local_read_epoch == request_epoch && local.path.as_ref() == Some(requested_path)
+    }
+
+    fn fence_current_target(&mut self) {
+        match self.target {
+            PaneTarget::Empty => {}
+            PaneTarget::Local(_) => {
+                self.local_read_epoch = self.local_read_epoch.saturating_add(1);
+            }
+            PaneTarget::Remote(_) => {
+                self.session_epoch = self.session_epoch.saturating_add(1);
+            }
+        }
+    }
+
+    /// Switch this tab in place to the `Empty` launcher, monotonically bumping
+    /// the epoch of whichever endpoint is being left.
+    pub fn switch_to_empty(&mut self) {
+        self.fence_current_target();
+        self.target = PaneTarget::Empty;
+        self.title = "New Tab".to_string();
+        self.nav = PaneNavHistory::default();
+        self.selection.selected_paths.clear();
+    }
+
+    /// Switch this tab in place to a `Local` endpoint, monotonically bumping
+    /// the epoch of whichever endpoint is being left.
+    pub fn switch_to_local(
+        &mut self,
+        title: impl Into<String>,
+        path: Option<LocalPath>,
+        show_hidden: bool,
+    ) {
+        self.fence_current_target();
+        self.target = PaneTarget::Local(LocalPaneState {
+            path,
+            entries: Vec::new(),
+            error: None,
+        });
+        self.title = title.into();
+        self.show_hidden = show_hidden;
+        self.nav = PaneNavHistory::default();
+        self.selection.selected_paths.clear();
+    }
+
+    /// Switch this tab in place to a fresh `Remote` endpoint, monotonically
+    /// bumping the epoch of whichever endpoint is being left.
+    pub fn switch_to_remote(&mut self, title: impl Into<String>, show_hidden: bool) {
+        self.fence_current_target();
+        self.target = PaneTarget::Remote(Box::default());
+        self.title = title.into();
+        self.show_hidden = show_hidden;
+        self.nav = PaneNavHistory::default();
+        self.selection.selected_paths.clear();
+    }
+
     pub fn accepts_remote_event(&self, scope: &RemoteEventScope) -> bool {
+        let Some(remote) = self.remote() else {
+            return false;
+        };
         self.id == scope.tab_id
             && self.session_epoch == scope.session_epoch
-            && self
+            && remote
                 .connection
                 .matches_session(scope.session_id, scope.session_epoch)
     }
 
-    /// Begin a new connection attempt.
+    /// Begin a new remote connection attempt.
     ///
-    /// Increments `session_epoch` so all events from any previous
-    /// session immediately become stale. This is the primary mechanism
-    /// that makes the stale event guard work — old sessions' events
-    /// carry the old epoch and are rejected.
+    /// If the tab is currently `Empty` or `Local`, transitions it in place to
+    /// `PaneTarget::Remote` first (bumping `local_read_epoch` if leaving
+    /// `Local`). Always increments `session_epoch` so all events from any
+    /// previous remote session immediately become stale.
     pub fn begin_connect(&mut self, session_id: SessionId) {
-        self.session_epoch += 1;
-        self.connection = ConnectionState::Connecting {
-            session_id,
-            session_epoch: self.session_epoch,
-        };
+        if !matches!(self.target, PaneTarget::Remote(_)) {
+            self.fence_current_target();
+            self.target = PaneTarget::Remote(Box::default());
+            self.nav = PaneNavHistory::default();
+            self.selection.selected_paths.clear();
+        }
+        self.session_epoch = self.session_epoch.saturating_add(1);
+        if let PaneTarget::Remote(remote) = &mut self.target {
+            remote.connection = ConnectionState::Connecting {
+                session_id,
+                session_epoch: self.session_epoch,
+            };
+        }
     }
 
     /// Transition to `AwaitingHostKey`. Called when the SSH handshake
     /// encounters an unknown host key and needs user confirmation.
     /// The `session_epoch` must already be set by `begin_connect`.
     pub fn await_host_key(&mut self, session_id: SessionId, request_id: TrustRequestId) {
-        self.connection = ConnectionState::AwaitingHostKey {
-            session_id,
-            session_epoch: self.session_epoch,
-            request_id,
-        };
+        if let PaneTarget::Remote(remote) = &mut self.target {
+            remote.connection = ConnectionState::AwaitingHostKey {
+                session_id,
+                session_epoch: self.session_epoch,
+                request_id,
+            };
+        }
     }
 
     /// Transition to `Connected`. Called after the SSH handshake and
     /// SFTP subsystem negotiation succeed.
     pub fn complete_connect(&mut self, session_id: SessionId, connected_at: Timestamp) {
-        self.connection = ConnectionState::Connected {
-            session_id,
-            session_epoch: self.session_epoch,
-            connected_at,
-        };
+        if let PaneTarget::Remote(remote) = &mut self.target {
+            remote.connection = ConnectionState::Connected {
+                session_id,
+                session_epoch: self.session_epoch,
+                connected_at,
+            };
+        }
     }
 
     /// Begin a reconnect attempt.
@@ -1938,29 +2382,34 @@ impl TabState {
     /// records the previous session id for diagnostics. Events from
     /// the old session are rejected by the epoch mismatch.
     pub fn begin_reconnect(&mut self, session_id: SessionId) {
-        let previous_session_id = match &self.connection {
-            ConnectionState::Connected { session_id, .. } => *session_id,
-            ConnectionState::Disconnected { .. } => SessionId::default(),
-            _ => SessionId::default(),
-        };
-        self.session_epoch += 1;
-        self.connection = ConnectionState::Reconnecting {
-            session_id,
-            previous_session_id,
-            session_epoch: self.session_epoch,
-        };
+        if let PaneTarget::Remote(remote) = &mut self.target {
+            let previous_session_id = match &remote.connection {
+                ConnectionState::Connected { session_id, .. } => *session_id,
+                _ => SessionId::default(),
+            };
+            self.session_epoch = self.session_epoch.saturating_add(1);
+            remote.connection = ConnectionState::Reconnecting {
+                session_id,
+                previous_session_id,
+                session_epoch: self.session_epoch,
+            };
+        }
     }
 
     /// Transition to `Disconnected`. Called when the user requests
     /// disconnect or the connection is lost.
     pub fn disconnect(&mut self, reason: DisconnectReason) {
-        self.connection = ConnectionState::Disconnected { reason };
+        if let PaneTarget::Remote(remote) = &mut self.target {
+            remote.connection = ConnectionState::Disconnected { reason };
+        }
     }
 
     /// Transition to `Failed`. Called when an unrecoverable error
     /// occurs (auth failure, host key mismatch, etc.).
     pub fn fail(&mut self, error: UserFacingError) {
-        self.connection = ConnectionState::Failed { error };
+        if let PaneTarget::Remote(remote) = &mut self.target {
+            remote.connection = ConnectionState::Failed { error };
+        }
     }
 }
 
@@ -1968,27 +2417,8 @@ impl TabState {
 pub struct LocalPaneState {
     pub path: Option<LocalPath>,
     pub entries: Vec<LocalEntry>,
-    /// Latest recoverable local Fs error for the current path (phase 1).
+    /// Latest recoverable local Fs error for the current path.
     pub error: Option<UserFacingError>,
-    /// Monotonic generation for background local directory reads. Bumped on
-    /// every request; a completed read is applied only when its epoch still
-    /// matches (stale-result guard, same discipline as the remote
-    /// `RemoteEventScope` check). Lives here so it dies with the tab.
-    pub read_epoch: u64,
-}
-
-impl LocalPaneState {
-    /// Start a new background directory read and return its generation.
-    pub fn begin_local_read(&mut self) -> u64 {
-        self.read_epoch = self.read_epoch.saturating_add(1);
-        self.read_epoch
-    }
-
-    /// Whether a finished read may still be applied: the tab must not have
-    /// started a newer read, and must still be showing the requested path.
-    pub fn accepts_local_result(&self, request_epoch: u64, requested_path: &LocalPath) -> bool {
-        self.read_epoch == request_epoch && self.path.as_ref() == Some(requested_path)
-    }
 }
 
 /// How a path change interacts with [`PaneNavHistory`].
@@ -2059,17 +2489,10 @@ impl PaneNavHistory {
     }
 }
 
-/// Local + remote history for one connection tab.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct TabNavState {
-    pub local: PaneNavHistory,
-    pub remote: PaneNavHistory,
-}
-
 /// Non-secret connection metadata restored from `session.json` or the
 /// recents list, used for reconnect prefill and session snapshot building.
 /// Deliberately secret-free: credentials live only in
-/// [`TabState::connection_settings`] (memory, zeroized) and the Keychain.
+/// [`RemoteTabState::connection_settings`] (memory, zeroized) and the Keychain.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RestoredTabTarget {
     pub host: String,
@@ -2168,7 +2591,8 @@ pub enum EntryPath {
     Remote(RemotePath),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FileSort {
     pub field: FileSortField,
     pub direction: SortDirection,
@@ -2185,7 +2609,8 @@ impl Default for FileSort {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileSortField {
     Name,
     Kind,
@@ -2193,7 +2618,8 @@ pub enum FileSortField {
     ModifiedAt,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SortDirection {
     Ascending,
     Descending,
@@ -2530,11 +2956,38 @@ pub struct ConnectCommand {
     pub settings: ConnectionSettings,
 }
 
+/// Destination remote session identity for a `Remote -> Remote` relay transfer.
+///
+/// Field ownership convention on [`StartTransferCommand`] for
+/// [`TransferDirection::RemoteTransfer`]:
+/// - Top-level `tab_id` / `session_epoch` / `profile_id` identify the **source**
+///   remote tab.
+/// - `destination_remote` identifies the **destination** remote tab.
+/// - `remote_connection_key` carries the **destination** remote tab's
+///   [`ConnectionKey`] so post-transfer refreshes reload only tabs connected to
+///   the destination server.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartTransferCommand {
+pub struct RemoteTransferTarget {
     pub tab_id: TabId,
     pub session_epoch: u64,
     pub profile_id: ProfileId,
+    pub connection_key: Option<ConnectionKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartTransferCommand {
+    /// For `Upload`/`Download`, the remote tab; for `LocalCopy`, the source
+    /// local tab; for `RemoteTransfer`, the **source** remote tab.
+    pub tab_id: TabId,
+    pub session_epoch: u64,
+    pub profile_id: ProfileId,
+    /// Connection key of the remote server whose directory should be refreshed
+    /// on completion. For `RemoteTransfer`, this is the **destination** server's
+    /// connection key.
+    pub remote_connection_key: Option<ConnectionKey>,
+    /// Populated only for [`TransferDirection::RemoteTransfer`], identifying the
+    /// **destination** remote tab.
+    pub destination_remote: Option<RemoteTransferTarget>,
     pub direction: TransferDirection,
     pub sources: Vec<TransferEndpoint>,
     pub destination: TransferEndpoint,
@@ -3448,6 +3901,30 @@ impl EditSessionStore {
         })
     }
 
+    /// Find a live session on `connection_key` covering `remote_path`
+    /// (matching either its write-through `io_path` or its original
+    /// `remote_path`, preferring `io_path` just like `find_for_tab_path`),
+    /// regardless of which tab owns it. Used by sibling tabs to show a
+    /// read-only "Editing in another tab" indicator.
+    pub fn find_active_for_connection_remote_path(
+        &self,
+        connection_key: &ConnectionKey,
+        remote_path: &RemotePath,
+    ) -> Option<&EditSession> {
+        self.sessions
+            .iter()
+            .rev()
+            .filter(|session| session.connection_key == *connection_key)
+            .find(|session| &session.io_path == remote_path)
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .rev()
+                    .filter(|session| session.connection_key == *connection_key)
+                    .find(|session| &session.remote_path == remote_path)
+            })
+    }
+
     /// Find an active edit session for `(connection_key, io_path)`, used to
     /// dedup a re-edit of the same file on the same physical connection. Keyed
     /// on the write-through path, so opening a symlink and its target map to
@@ -3716,6 +4193,7 @@ impl TransferJob {
 pub struct TransferPlan {
     pub id: TransferPlanId,
     pub root_job_id: TransferId,
+    pub remote_connection_key: Option<ConnectionKey>,
     pub source_root: TransferEndpoint,
     pub destination_root: TransferEndpoint,
     pub state: TransferPlanState,
@@ -3821,6 +4299,8 @@ pub enum ModalRequestId {
 pub enum TransferDirection {
     Upload,
     Download,
+    LocalCopy,
+    RemoteTransfer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -4018,10 +4498,11 @@ mod tests {
         MetadataPolicy, ModalRequest, ModalRequestId, ProcessEvent, ProfileId,
         RemoteEditSnapshotCheckFailed, RemoteEditSnapshotChecked, RemoteEditSnapshotDispatchFailed,
         RemoteEventScope, RemotePath, RemoteScoped, RoutedEvent, RuntimeBridgeConfig, SecretRef,
-        SessionId, TabId, TabState, Timestamp, TransferDirection, TransferEndpoint, TransferEvent,
+        SessionId, TabId, Timestamp, TransferDirection, TransferEndpoint, TransferEvent,
         TransferId, TransferJob, TransferPlan, TransferPlanId, TransferPlanState, TransferState,
         TransferStore, TrustRequest, TrustRequestId, WindowEvent,
     };
+    use super::{PaneSlot, PaneTabState, PaneTabStore};
 
     #[test]
     fn path_join_and_parent_round_trip() {
@@ -4038,8 +4519,12 @@ mod tests {
 
     #[test]
     fn fs_scope_and_path_side_mapping() {
-        let local_scope = super::FsScope::Local { tab_id: TabId(1) };
+        let local_scope = super::FsScope::Local {
+            tab_id: TabId(1),
+            read_epoch: 5,
+        };
         assert_eq!(local_scope.tab_id(), TabId(1));
+        assert_eq!(local_scope.read_epoch(), Some(5));
         assert_eq!(local_scope.session_epoch(), None);
         assert_eq!(local_scope.side(), super::FsSide::Local);
 
@@ -4047,6 +4532,7 @@ mod tests {
             tab_id: TabId(2),
             session_epoch: 7,
         };
+        assert_eq!(remote_scope.read_epoch(), None);
         assert_eq!(remote_scope.session_epoch(), Some(7));
         assert_eq!(remote_scope.side(), super::FsSide::Remote);
 
@@ -4150,9 +4636,9 @@ mod tests {
 
     #[test]
     fn tab_accepts_only_current_remote_event_scope() {
-        let mut tab = TabState::new(TabId(1), "example.com");
+        let mut tab = PaneTabState::new_remote(TabId(1), "example.com", false);
         tab.session_epoch = 2;
-        tab.connection = ConnectionState::Connected {
+        tab.remote_mut().expect("remote tab").connection = ConnectionState::Connected {
             session_id: SessionId(9),
             session_epoch: 2,
             connected_at: Timestamp::from_secs_since_epoch(1),
@@ -4166,9 +4652,9 @@ mod tests {
 
     #[test]
     fn tab_accepts_current_in_flight_remote_event_scope() {
-        let mut tab = TabState::new(TabId(1), "example.com");
+        let mut tab = PaneTabState::new_remote(TabId(1), "example.com", false);
         tab.session_epoch = 2;
-        tab.connection = ConnectionState::Connecting {
+        tab.remote_mut().expect("remote tab").connection = ConnectionState::Connecting {
             session_id: SessionId(9),
             session_epoch: 2,
         };
@@ -4210,11 +4696,13 @@ mod tests {
     #[test]
     fn app_state_keeps_long_lived_state_in_stores() {
         let mut state = AppState::new();
-        state.tabs.open_tab(TabState::new(TabId(1), "example.com"));
+        state
+            .left
+            .open_tab(PaneTabState::new_remote(TabId(1), "example.com", false));
 
-        let active_tab = match state.tabs.active_tab() {
+        let active_tab = match state.left.active_tab() {
             Some(tab) => tab,
-            None => panic!("active tab should be found in the tab store"),
+            None => panic!("active tab should be found in the left tab store"),
         };
 
         assert_eq!(active_tab.id, TabId(1));
@@ -4272,11 +4760,11 @@ mod tests {
 
     // ── Stale event guard tests ───────────────────────────────────
 
-    /// Helper: create a connected tab with a known session.
-    fn connected_tab(tab_id: u64, session_id: u64, epoch: u64) -> TabState {
-        let mut tab = TabState::new(TabId(tab_id), "example.com");
+    /// Helper: create a connected remote tab with a known session.
+    fn connected_tab(tab_id: u64, session_id: u64, epoch: u64) -> PaneTabState {
+        let mut tab = PaneTabState::new_remote(TabId(tab_id), "example.com", false);
         tab.session_epoch = epoch;
-        tab.connection = ConnectionState::Connected {
+        tab.remote_mut().expect("remote tab").connection = ConnectionState::Connected {
             session_id: SessionId(session_id),
             session_epoch: epoch,
             connected_at: Timestamp::from_secs_since_epoch(100),
@@ -4288,7 +4776,7 @@ mod tests {
     fn tab_store_rejects_event_for_closed_tab() {
         let mut state = AppState::new();
         let tab = connected_tab(1, 10, 1);
-        state.tabs.open_tab(tab);
+        state.right.open_tab(tab);
 
         // While the tab exists, the event is accepted.
         let live_event = WindowEvent::RemoteDirLoaded(RemoteScoped::new(
@@ -4304,7 +4792,7 @@ mod tests {
         );
 
         // Close the tab — the same event must now be rejected.
-        state.tabs.close_tab(TabId(1));
+        state.close_tab(TabId(1), TabId(2));
         assert!(
             !state.should_accept_event(&live_event),
             "event for a closed tab must be rejected"
@@ -4314,20 +4802,18 @@ mod tests {
     #[test]
     fn tab_store_rejects_old_session_event_after_reconnect() {
         let mut state = AppState::new();
-        let mut tab = TabState::new(TabId(1), "example.com");
+        let mut tab = PaneTabState::new_remote(TabId(1), "example.com", false);
         // First connection: epoch 1, session 10.
         tab.begin_connect(SessionId(10));
         tab.complete_connect(SessionId(10), Timestamp::from_secs_since_epoch(100));
-        state.tabs.open_tab(tab);
+        state.right.open_tab(tab);
 
         // Reconnect: epoch becomes 2, new session 11.
         state
-            .tabs
             .find_tab_mut(TabId(1))
             .expect("tab must exist")
             .begin_reconnect(SessionId(11));
         state
-            .tabs
             .find_tab_mut(TabId(1))
             .expect("tab must exist")
             .complete_connect(SessionId(11), Timestamp::from_secs_since_epoch(200));
@@ -4361,10 +4847,10 @@ mod tests {
     #[test]
     fn host_key_modal_expired_after_reconnect() {
         let mut state = AppState::new();
-        let mut tab = TabState::new(TabId(1), "example.com");
+        let mut tab = PaneTabState::new_remote(TabId(1), "example.com", false);
         tab.begin_connect(SessionId(10)); // epoch → 1
         tab.await_host_key(SessionId(10), TrustRequestId(5));
-        state.tabs.open_tab(tab);
+        state.right.open_tab(tab);
 
         // Push a host key modal bound to epoch 1.
         state
@@ -4383,7 +4869,6 @@ mod tests {
 
         // Reconnect: epoch → 2. The old modal is now stale.
         state
-            .tabs
             .find_tab_mut(TabId(1))
             .expect("tab must exist")
             .begin_reconnect(SessionId(11));
@@ -4434,6 +4919,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4506,6 +4992,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4563,6 +5050,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4659,6 +5147,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4729,6 +5218,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Queued,
@@ -4776,6 +5266,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Queued,
@@ -4851,6 +5342,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4947,6 +5439,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -5051,6 +5544,7 @@ mod tests {
                 plan: super::TransferPlan {
                     id: plan_1_id,
                     root_job_id: root_1.id,
+                    remote_connection_key: None,
                     source_root: root_1.source.clone(),
                     destination_root: root_1.destination.clone(),
                     state: super::TransferPlanState::Planning,
@@ -5099,6 +5593,7 @@ mod tests {
                 plan: super::TransferPlan {
                     id: plan_2_id,
                     root_job_id: root_2.id,
+                    remote_connection_key: None,
                     source_root: root_2.source.clone(),
                     destination_root: root_2.destination.clone(),
                     state: super::TransferPlanState::Planning,
@@ -5188,6 +5683,7 @@ mod tests {
                 plan: super::TransferPlan {
                     id: plan_1_id,
                     root_job_id: root_1.id,
+                    remote_connection_key: None,
                     source_root: root_1.source.clone(),
                     destination_root: root_1.destination.clone(),
                     state: super::TransferPlanState::Planning,
@@ -5219,6 +5715,7 @@ mod tests {
                 plan: super::TransferPlan {
                     id: plan_2_id,
                     root_job_id: root_2.id,
+                    remote_connection_key: None,
                     source_root: root_2.source.clone(),
                     destination_root: root_2.destination.clone(),
                     state: super::TransferPlanState::Planning,
@@ -5283,6 +5780,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -5434,16 +5932,16 @@ mod tests {
 
     #[test]
     fn tab_store_open_close_lifecycle() {
-        let mut store = super::TabStore::default();
+        let mut store = PaneTabStore::default();
 
         // Open first tab — becomes active.
-        let tab1 = TabState::new(TabId(1), "host-a");
+        let tab1 = PaneTabState::new_remote(TabId(1), "host-a", false);
         store.open_tab(tab1);
         assert_eq!(store.active_tab_id, Some(TabId(1)));
         assert_eq!(store.tabs.len(), 1);
 
         // Open second tab — first remains active.
-        let tab2 = TabState::new(TabId(2), "host-b");
+        let tab2 = PaneTabState::new_remote(TabId(2), "host-b", false);
         store.open_tab(tab2);
         assert_eq!(store.active_tab_id, Some(TabId(1)));
         assert_eq!(store.tabs.len(), 2);
@@ -5465,9 +5963,9 @@ mod tests {
 
     #[test]
     fn tab_store_remembers_distinct_activation_histories() {
-        let mut first = super::TabStore::default();
+        let mut first = PaneTabStore::default();
         for id in 1..=3 {
-            first.open_tab(TabState::new(TabId(id), "host"));
+            first.open_tab(PaneTabState::new_remote(TabId(id), "host", false));
         }
         let mut second = first.clone();
 
@@ -5483,9 +5981,9 @@ mod tests {
 
     #[test]
     fn tab_store_recency_tracks_open_activate_and_close() {
-        let mut store = super::TabStore::default();
+        let mut store = PaneTabStore::default();
         for id in 1..=3 {
-            store.open_tab(TabState::new(TabId(id), "host"));
+            store.open_tab(PaneTabState::new_remote(TabId(id), "host", false));
         }
         assert_eq!(store.active_tab_id(), Some(TabId(1)));
         assert_eq!(store.recent_tabs(), &[TabId(3), TabId(2), TabId(1)]);
@@ -5510,13 +6008,13 @@ mod tests {
 
     #[test]
     fn begin_connect_increments_session_epoch() {
-        let mut tab = TabState::new(TabId(1), "example.com");
+        let mut tab = PaneTabState::new_remote(TabId(1), "example.com", false);
         assert_eq!(tab.session_epoch, 0);
 
         tab.begin_connect(SessionId(10));
         assert_eq!(tab.session_epoch, 1);
         assert!(matches!(
-            tab.connection,
+            tab.remote().expect("remote tab").connection,
             ConnectionState::Connecting {
                 session_id: SessionId(10),
                 session_epoch: 1,
@@ -5527,7 +6025,7 @@ mod tests {
         tab.begin_reconnect(SessionId(11));
         assert_eq!(tab.session_epoch, 2);
         assert!(matches!(
-            tab.connection,
+            tab.remote().expect("remote tab").connection,
             ConnectionState::Reconnecting {
                 session_id: SessionId(11),
                 session_epoch: 2,
@@ -5539,13 +6037,12 @@ mod tests {
     #[test]
     fn stale_host_key_unknown_event_rejected_after_reconnect() {
         let mut state = AppState::new();
-        let mut tab = TabState::new(TabId(1), "example.com");
+        let mut tab = PaneTabState::new_remote(TabId(1), "example.com", false);
         tab.begin_connect(SessionId(10)); // epoch 1
-        state.tabs.open_tab(tab);
+        state.left.open_tab(tab);
 
         // Reconnect: epoch 2.
         state
-            .tabs
             .find_tab_mut(TabId(1))
             .expect("tab must exist")
             .begin_reconnect(SessionId(11));
@@ -5586,7 +6083,7 @@ mod tests {
     #[test]
     fn app_state_rejects_host_key_mismatch_from_old_session() {
         let mut state = AppState::new();
-        state.tabs.open_tab(connected_tab(1, 11, 2));
+        state.right.open_tab(connected_tab(1, 11, 2));
 
         let event = WindowEvent::HostKeyMismatch(HostKeyMismatch {
             scope: RemoteEventScope::new(TabId(1), SessionId(10), 1),
@@ -5605,7 +6102,7 @@ mod tests {
     #[test]
     fn app_state_accepts_host_key_mismatch_from_current_session() {
         let mut state = AppState::new();
-        state.tabs.open_tab(connected_tab(1, 11, 2));
+        state.right.open_tab(connected_tab(1, 11, 2));
 
         let event = WindowEvent::HostKeyMismatch(HostKeyMismatch {
             scope: RemoteEventScope::new(TabId(1), SessionId(11), 2),
@@ -6426,6 +6923,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(1),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
                 state: TransferPlanState::Completed,
@@ -6483,6 +6981,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(9),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
                 state: TransferPlanState::Queued,
@@ -6523,45 +7022,57 @@ mod tests {
 
     #[test]
     fn local_read_guard_rejects_stale_epochs_and_paths() {
-        let mut tab = TabState::new(TabId(1), "t");
         let path_a = LocalPath::new("/tmp/a");
         let path_b = LocalPath::new("/tmp/b");
+        let mut tab = PaneTabState::new_local(TabId(1), "t", Some(path_a.clone()), false);
 
-        tab.local.path = Some(path_a.clone());
-        let first = tab.local.begin_local_read();
+        let first = tab.begin_local_read();
 
         // Matching epoch + matching path applies.
-        assert!(tab.local.accepts_local_result(first, &path_a));
+        assert!(tab.accepts_local_result(first, &path_a));
+        assert!(tab.accepts_local_epoch(first));
 
         // A newer request invalidates the in-flight result.
-        let second = tab.local.begin_local_read();
-        assert!(!tab.local.accepts_local_result(first, &path_a));
+        let second = tab.begin_local_read();
+        assert!(!tab.accepts_local_result(first, &path_a));
+        assert!(!tab.accepts_local_epoch(first));
 
         // Same epoch but navigated elsewhere does not apply.
-        tab.local.path = Some(path_b.clone());
-        assert!(!tab.local.accepts_local_result(second, &path_a));
+        tab.local_mut().expect("local tab").path = Some(path_b.clone());
+        assert!(!tab.accepts_local_result(second, &path_a));
     }
 
     #[test]
     fn local_read_epoch_dies_with_the_tab() {
-        // The guard lives on TabState, so closing a tab cannot leave a stale
-        // side-table entry behind for a future tab to collide with.
-        let mut store = AppState::default().tabs;
-        store.open_tab(TabState::new(TabId(1), "one"));
-        let tab_id = store.active_tab_id.expect("tab must exist");
-        let epoch = store
+        // The guard lives on PaneTabState, so closing a tab cannot leave a
+        // stale side-table entry behind for a future tab to collide with.
+        let mut state = AppState::default();
+        state.left.open_tab(PaneTabState::new_local(
+            TabId(1),
+            "one",
+            Some(LocalPath::new("/tmp")),
+            false,
+        ));
+        let tab_id = state.left.active_tab_id().expect("tab must exist");
+        let epoch = state
             .find_tab_mut(tab_id)
             .expect("tab must exist")
-            .local
             .begin_local_read();
         assert_eq!(epoch, 1);
 
-        store.close_tab(tab_id);
-        store.open_tab(TabState::new(TabId(2), "two"));
+        state.close_tab(tab_id, TabId(2));
         assert_ne!(
-            store.active_tab_id,
+            state.left.active_tab_id(),
             Some(tab_id),
-            "new tab must not reuse the closed id"
+            "replacement tab must never reuse the closed id"
+        );
+        assert_eq!(state.left.active_tab_id(), Some(TabId(2)));
+        assert!(
+            state
+                .left
+                .active_tab()
+                .expect("replacement tab exists")
+                .is_empty()
         );
     }
 
@@ -6772,6 +7283,7 @@ mod tests {
         store.plans.push(super::TransferPlan {
             id: plan_id,
             root_job_id: TransferId(1),
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
             destination_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
             state: super::TransferPlanState::Queued,
@@ -6845,6 +7357,7 @@ mod tests {
         store.plans.push(super::TransferPlan {
             id: plan_id,
             root_job_id: TransferId(1),
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
             destination_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
             state: super::TransferPlanState::Queued,
@@ -6878,6 +7391,367 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(500),
             "cancelling {CHILDREN} children took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn file_sort_serde_round_trip_and_defaults() {
+        let sort = super::FileSort {
+            field: super::FileSortField::ModifiedAt,
+            direction: super::SortDirection::Descending,
+            directories_first: false,
+        };
+        let json = serde_json::to_string(&sort).expect("FileSort must serialize");
+        assert!(
+            json.contains("\"modified_at\"") && json.contains("\"descending\""),
+            "enum variants must use snake_case: {json}"
+        );
+        let decoded: super::FileSort =
+            serde_json::from_str(&json).expect("FileSort must deserialize");
+        assert_eq!(decoded, sort);
+
+        let from_empty: super::FileSort =
+            serde_json::from_str("{}").expect("empty object must use FileSort::default()");
+        assert_eq!(from_empty, super::FileSort::default());
+
+        let partial: super::FileSort =
+            serde_json::from_str(r#"{"field":"size"}"#).expect("partial object must fill defaults");
+        assert_eq!(
+            partial,
+            super::FileSort {
+                field: super::FileSortField::Size,
+                direction: super::SortDirection::Ascending,
+                directories_first: true,
+            }
+        );
+    }
+
+    #[test]
+    fn transfer_store_preserves_plan_remote_connection_key() {
+        let now = Timestamp::from_secs_since_epoch(100);
+        let plan_id = TransferPlanId(77);
+        let key = sample_connection_key();
+        let root_job = super::TransferJob {
+            id: TransferId(77),
+            direction: super::TransferDirection::Upload,
+            source: TransferEndpoint::Local(LocalPath::new("/tmp/a.txt")),
+            destination: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+            state: super::TransferState::Planning,
+            metadata_policy: super::MetadataPolicy::default(),
+            conflict_policy: super::ConflictPolicy::default(),
+            warnings: Vec::new(),
+            created_at: now,
+        };
+        let plan = super::TransferPlan {
+            id: plan_id,
+            root_job_id: root_job.id,
+            remote_connection_key: Some(key.clone()),
+            source_root: root_job.source.clone(),
+            destination_root: root_job.destination.clone(),
+            state: super::TransferPlanState::Planning,
+            planned_count: 0,
+            total_bytes: None,
+            child_jobs: Vec::new(),
+            conflict_policy: super::ConflictPolicy::default(),
+        };
+        let mut store = super::TransferStore::default();
+        store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(super::TransferPlanSnapshot { plan, root_job })),
+            now,
+        );
+
+        let stored = store.find_plan(plan_id).expect("plan must be stored");
+        assert_eq!(stored.remote_connection_key, Some(key));
+    }
+
+    #[test]
+    fn pane_slot_opposite_str_and_serde() {
+        assert_eq!(PaneSlot::Left.opposite(), PaneSlot::Right);
+        assert_eq!(PaneSlot::Right.opposite(), PaneSlot::Left);
+        assert_eq!(PaneSlot::Left.as_str(), "left");
+        assert_eq!(PaneSlot::Right.as_str(), "right");
+        assert_eq!(
+            serde_json::to_string(&PaneSlot::Left).expect("serialize Left"),
+            "\"left\""
+        );
+        assert_eq!(
+            serde_json::from_str::<PaneSlot>("\"right\"").expect("deserialize Right"),
+            PaneSlot::Right
+        );
+    }
+
+    #[test]
+    fn in_place_target_switches_keep_epochs_monotonic_and_fence_stale_work() {
+        let path = LocalPath::new("/tmp/work");
+        let mut tab = PaneTabState::new_remote(TabId(1), "server-a", false);
+        tab.begin_connect(SessionId(10));
+        let first_remote_epoch = tab.session_epoch;
+        tab.complete_connect(SessionId(10), Timestamp::from_secs_since_epoch(10));
+        let first_remote_scope = RemoteEventScope::new(TabId(1), SessionId(10), first_remote_epoch);
+        assert!(tab.accepts_remote_event(&first_remote_scope));
+
+        // Remote -> Local: bumps session_epoch and rejects late remote events.
+        tab.switch_to_local("work", Some(path.clone()), true);
+        assert_eq!(tab.fs_side(), Some(super::FsSide::Local));
+        assert!(tab.show_hidden);
+        assert!(tab.session_epoch > first_remote_epoch);
+        assert!(!tab.accepts_remote_event(&first_remote_scope));
+
+        let first_local_epoch = tab.begin_local_read();
+        assert!(tab.accepts_local_result(first_local_epoch, &path));
+
+        // Local -> Remote: bumps local_read_epoch and rejects late local reads.
+        tab.switch_to_remote("server-b", false);
+        assert_eq!(tab.fs_side(), Some(super::FsSide::Remote));
+        assert!(!tab.accepts_local_result(first_local_epoch, &path));
+        assert!(!tab.accepts_local_epoch(first_local_epoch));
+        assert!(tab.local_read_epoch > first_local_epoch);
+
+        // Connecting again never resets session_epoch to 0 or reuses first_remote_epoch.
+        tab.begin_connect(SessionId(10));
+        assert!(tab.session_epoch > first_remote_epoch);
+        assert!(!tab.accepts_remote_event(&first_remote_scope));
+        assert!(tab.accepts_remote_event(&RemoteEventScope::new(
+            TabId(1),
+            SessionId(10),
+            tab.session_epoch
+        )));
+
+        // Remote -> Local again: next local_read_epoch never collides with first_local_epoch.
+        let second_remote_epoch = tab.session_epoch;
+        tab.switch_to_local("work", Some(path.clone()), false);
+        assert!(tab.session_epoch > second_remote_epoch);
+        let second_local_epoch = tab.begin_local_read();
+        assert!(second_local_epoch > first_local_epoch);
+        assert!(!tab.accepts_local_result(first_local_epoch, &path));
+        assert!(tab.accepts_local_result(second_local_epoch, &path));
+
+        // Local -> Empty fences local reads too.
+        tab.switch_to_empty();
+        assert!(tab.is_empty());
+        assert_eq!(tab.fs_side(), None);
+        assert!(!tab.accepts_local_epoch(second_local_epoch));
+    }
+
+    #[test]
+    fn app_state_close_tab_enforces_non_empty_pane_and_fresh_tab_id() {
+        let mut state = AppState::new();
+        state.left.open_tab(PaneTabState::new_local(
+            TabId(1),
+            "Home",
+            Some(LocalPath::new("/Users/alex")),
+            false,
+        ));
+        state.right.open_tab(PaneTabState::new_empty(TabId(2)));
+
+        // Closing the sole Empty tab on the right is a no-op.
+        assert!(state.close_tab(TabId(2), TabId(99)).is_none());
+        assert_eq!(state.right.tabs().len(), 1);
+        assert_eq!(state.right.active_tab_id(), Some(TabId(2)));
+
+        // Closing the sole Local tab on the left replaces it with a fresh Empty tab.
+        let removed = state
+            .close_tab(TabId(1), TabId(3))
+            .expect("sole content tab should close");
+        assert_eq!(removed.id, TabId(1));
+        assert_eq!(state.left.tabs().len(), 1);
+        assert_eq!(state.left.active_tab_id(), Some(TabId(3)));
+        assert!(
+            state
+                .left
+                .active_tab()
+                .expect("replacement exists")
+                .is_empty()
+        );
+        assert!(state.find_tab(TabId(1)).is_none());
+
+        // Closing the replacement sole Empty tab is now also a no-op.
+        assert!(state.close_tab(TabId(3), TabId(4)).is_none());
+        assert_eq!(state.left.active_tab_id(), Some(TabId(3)));
+    }
+
+    #[test]
+    fn app_state_move_tab_to_slot_preserves_session_and_keeps_source_non_empty() {
+        let mut state = AppState::new();
+        let mut remote = PaneTabState::new_remote(TabId(10), "prod", true);
+        remote.sort = super::FileSort {
+            field: super::FileSortField::Size,
+            direction: super::SortDirection::Descending,
+            directories_first: false,
+        };
+        remote.begin_connect(SessionId(5));
+        remote.complete_connect(SessionId(5), Timestamp::from_secs_since_epoch(42));
+        let scope = RemoteEventScope::new(TabId(10), SessionId(5), remote.session_epoch);
+
+        state.right.open_tab(remote);
+        state.left.open_tab(PaneTabState::new_empty(TabId(1)));
+
+        // Moving to same slot is a no-op.
+        assert!(!state.move_tab_to_slot(TabId(10), PaneSlot::Right, TabId(99)));
+        // Moving sole Empty tab is a no-op.
+        assert!(!state.move_tab_to_slot(TabId(1), PaneSlot::Right, TabId(99)));
+
+        // Move remote tab from Right -> Left: Right gets fresh Empty TabId(20).
+        assert!(state.move_tab_to_slot(TabId(10), PaneSlot::Left, TabId(20)));
+        assert_eq!(state.locate_tab_slot(TabId(10)), Some(PaneSlot::Left));
+        assert_eq!(state.left.active_tab_id(), Some(TabId(10)));
+        assert_eq!(state.right.tabs().len(), 1);
+        assert_eq!(state.right.active_tab_id(), Some(TabId(20)));
+        assert!(
+            state
+                .right
+                .active_tab()
+                .expect("fallback exists")
+                .is_empty()
+        );
+
+        // Live session, sort, and hidden state survive the move untouched.
+        assert!(state.accepts_remote_event(&scope));
+        let moved = state.find_tab(TabId(10)).expect("moved tab exists");
+        assert!(moved.show_hidden);
+        assert_eq!(moved.sort.field, super::FileSortField::Size);
+        assert_eq!(state.slot_of_active_tab(TabId(10)), Some(PaneSlot::Left));
+        assert!(state.is_visible_active_tab(TabId(10)));
+        assert!(!state.is_visible_active_tab(TabId(1)));
+    }
+
+    #[test]
+    fn app_state_swap_active_tabs_preserves_identity_state_and_mru() {
+        let mut state = AppState::new();
+        let left_bg =
+            PaneTabState::new_local(TabId(1), "bg-left", Some(LocalPath::new("/a")), false);
+        let mut left_active =
+            PaneTabState::new_local(TabId(2), "active-left", Some(LocalPath::new("/b")), true);
+        left_active.sort.field = super::FileSortField::Size;
+        left_active.begin_local_read();
+
+        let mut right_active = PaneTabState::new_remote(TabId(3), "prod", false);
+        right_active.sort.direction = super::SortDirection::Descending;
+        right_active.begin_connect(SessionId(7));
+        right_active.complete_connect(SessionId(7), Timestamp::from_secs_since_epoch(55));
+        let remote_scope =
+            RemoteEventScope::new(TabId(3), SessionId(7), right_active.session_epoch);
+        let right_bg = PaneTabState::new_empty(TabId(4));
+
+        state.left.open_tab(left_bg);
+        state.left.open_and_activate_tab(left_active);
+        state.right.open_tab(right_bg);
+        state.right.open_and_activate_tab(right_active);
+
+        assert!(state.swap_active_tabs());
+
+        // Active tabs swapped in place without changing TabId or state.
+        assert_eq!(state.left.active_tab_id(), Some(TabId(3)));
+        assert_eq!(state.right.active_tab_id(), Some(TabId(2)));
+        assert_eq!(state.left.recent_tabs(), &[TabId(3), TabId(1)]);
+        assert_eq!(state.right.recent_tabs(), &[TabId(2), TabId(4)]);
+        assert!(state.accepts_remote_event(&remote_scope));
+        assert_eq!(
+            state.left.active_tab().expect("left active").sort.direction,
+            super::SortDirection::Descending
+        );
+        assert_eq!(
+            state
+                .right
+                .active_tab()
+                .expect("right active")
+                .local_read_epoch,
+            1
+        );
+        assert!(state.right.active_tab().expect("right active").show_hidden);
+        assert_eq!(
+            state.right.active_tab().expect("right active").sort.field,
+            super::FileSortField::Size
+        );
+    }
+
+    #[test]
+    fn drain_expired_modals_checks_both_panes_and_in_place_switches() {
+        let mut state = AppState::new();
+        let mut left_remote = PaneTabState::new_remote(TabId(1), "left-host", false);
+        left_remote.begin_connect(SessionId(1));
+        left_remote.await_host_key(SessionId(1), TrustRequestId(1));
+        state.left.open_tab(left_remote);
+
+        let mut right_remote = PaneTabState::new_remote(TabId(2), "right-host", false);
+        right_remote.begin_connect(SessionId(2));
+        right_remote.await_host_key(SessionId(2), TrustRequestId(2));
+        state.right.open_tab(right_remote);
+
+        for (req_id, tab_id, sess_id, host) in [(1, 1, 1, "left-host"), (2, 2, 2, "right-host")] {
+            state
+                .modals
+                .active
+                .push(ModalRequest::HostKey(HostKeyPrompt {
+                    request_id: TrustRequestId(req_id),
+                    tab_id: TabId(tab_id),
+                    session_id: SessionId(sess_id),
+                    session_epoch: 1,
+                    host: host.to_string(),
+                    port: 22,
+                    algorithm: "ssh-ed25519".to_string(),
+                    fingerprint_sha256: "SHA256:abc".to_string(),
+                }));
+        }
+
+        // Both modals are live across left & right panes.
+        assert!(state.drain_expired_modals().is_empty());
+
+        // Switching left tab to Local invalidates its modal while keeping right's modal.
+        state
+            .find_tab_mut(TabId(1))
+            .expect("left tab exists")
+            .switch_to_local("Local", Some(LocalPath::new("/tmp")), false);
+        let expired = state.drain_expired_modals();
+        assert_eq!(expired.len(), 1);
+        assert_eq!(state.modals.active.len(), 1);
+        assert!(matches!(
+            &state.modals.active[0],
+            ModalRequest::HostKey(prompt) if prompt.tab_id == TabId(2)
+        ));
+    }
+
+    #[test]
+    fn edit_session_store_finds_active_session_across_tabs_by_connection_and_path() {
+        let mut store = EditSessionStore::new();
+        let key = sample_connection_key();
+        let id = store.next_id();
+        store.register(super::EditSession {
+            id,
+            tab_id: TabId(1),
+            session_epoch: 1,
+            profile_id: ProfileId(1),
+            connection_key: key.clone(),
+            remote_path: RemotePath::new("/srv/link.txt"),
+            io_path: RemotePath::new("/srv/target.txt"),
+            local_temp_path: LocalPath::new("/tmp/edit/target.txt"),
+            remote_snapshot: super::RemoteSnapshot {
+                size: Some(10),
+                modified_at: None,
+            },
+            phase: EditPhase::Editing,
+            pending_check_id: None,
+            checking_local_mtime: None,
+            local_modified: false,
+            local_baseline: None,
+        });
+
+        assert_eq!(
+            store
+                .find_active_for_connection_remote_path(&key, &RemotePath::new("/srv/target.txt"))
+                .map(|s| s.id),
+            Some(id)
+        );
+        assert_eq!(
+            store
+                .find_active_for_connection_remote_path(&key, &RemotePath::new("/srv/link.txt"))
+                .map(|s| s.id),
+            Some(id)
+        );
+        assert!(
+            store
+                .find_active_for_connection_remote_path(&key, &RemotePath::new("/srv/other.txt"))
+                .is_none()
         );
     }
 }

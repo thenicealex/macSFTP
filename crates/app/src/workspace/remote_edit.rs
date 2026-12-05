@@ -111,11 +111,25 @@ impl EditEffectHost for WorkspaceEditHost<'_, '_> {
 }
 
 impl Workspace {
+    /// Whether `tab_id` is currently live in this workspace or any other open
+    /// window, used to avoid showing stale sibling-edit indicators for closed tabs.
+    pub(crate) fn is_tab_alive_anywhere(&self, tab_id: TabId, cx: &gpui_kit::App) -> bool {
+        if self.owns_tab(tab_id) {
+            return true;
+        }
+        workspace_windows(cx).into_iter().any(|window| {
+            window
+                .read(cx)
+                .is_ok_and(|workspace| workspace.owns_tab(tab_id))
+        })
+    }
+
     pub(crate) fn selected_edit_session(
         &self,
         cx: &gpui_kit::App,
     ) -> Option<(EditSessionId, EditPhase)> {
-        let tab = self.active_tab()?;
+        let tab = self.focused_tab()?;
+        tab.remote()?;
         let remote_path = tab
             .selection
             .selected_paths
@@ -130,10 +144,47 @@ impl Workspace {
             .map(|session| (session.id, session.phase.clone()))
     }
 
+    /// Whether the focused remote tab has selected a file that is actively open
+    /// for editing in a different live tab on the same server connection.
+    pub(crate) fn selected_sibling_edit_session(&self, cx: &gpui_kit::App) -> bool {
+        let Some(tab) = self.focused_tab() else {
+            return false;
+        };
+        let Some(connection_key) = tab
+            .remote()
+            .and_then(|remote| remote.connection_key.as_deref())
+        else {
+            return false;
+        };
+        let Some(remote_path) = tab
+            .selection
+            .selected_paths
+            .iter()
+            .find_map(|path| match path {
+                EntryPath::Remote(path) => Some(path),
+                EntryPath::Local(_) => None,
+            })
+        else {
+            return false;
+        };
+        let Some(session) = cx
+            .resources()
+            .edit_sessions
+            .find_active_for_connection_remote_path(connection_key, remote_path)
+        else {
+            return false;
+        };
+        session.tab_id != tab.id && self.is_tab_alive_anywhere(session.tab_id, cx)
+    }
+
     pub(crate) fn upload_selected_edit(&mut self, cx: &mut Context<Self>) {
         let Some((session_id, phase)) = self.selected_edit_session(cx) else {
-            self.status_message =
-                Some("Select a server file you’ve already opened for editing.".into());
+            let message = if self.selected_sibling_edit_session(cx) {
+                "This file is being edited in another tab. Switch to that tab to upload changes."
+            } else {
+                "Select a server file you’ve already opened for editing."
+            };
+            self.status_message = Some(message.into());
             cx.notify();
             return;
         };
@@ -146,7 +197,7 @@ impl Workspace {
         let Some(session) = cx.resources().edit_sessions.session(session_id) else {
             return;
         };
-        let Some(tab) = self.state.tabs.find_tab(session.tab_id) else {
+        let Some(tab) = self.state.find_tab(session.tab_id) else {
             return;
         };
         let Some((session_epoch, connection_key)) = connected_edit_session(tab) else {
@@ -187,30 +238,36 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn begin_edit(
+    pub(crate) fn begin_edit_for_tab(
         &mut self,
+        tab_id: TabId,
         remote_path: RemotePath,
         size: Option<u64>,
         modified_at: Option<Timestamp>,
         cx: &mut Context<Self>,
     ) {
-        // Plain entries (and local files) write straight to the listed path;
-        // a remote symlink overrides this with its resolved target.
-        self.begin_edit_resolved(remote_path.clone(), remote_path, size, modified_at, cx);
+        self.begin_edit_resolved_for_tab(
+            tab_id,
+            remote_path.clone(),
+            remote_path,
+            size,
+            modified_at,
+            cx,
+        );
     }
 
-    /// Start (or reopen) an edit session for `remote_path`, writing through to
-    /// `io_path`. `io_path` differs from `remote_path` only for a file symlink:
-    /// keeping the link intact while editing the file it points at.
-    pub(crate) fn begin_edit_resolved(
+    /// Start (or reopen) an edit session for `remote_path` in `tab_id`, writing
+    /// through to `io_path`.
+    pub(crate) fn begin_edit_resolved_for_tab(
         &mut self,
+        tab_id: TabId,
         remote_path: RemotePath,
         io_path: RemotePath,
         size: Option<u64>,
         modified_at: Option<Timestamp>,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.active_tab() else {
+        let Some(tab) = self.state.find_tab(tab_id) else {
             return;
         };
         let Some((session_epoch, connection_key)) = connected_edit_session(tab) else {
@@ -218,7 +275,10 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let tab_id = tab.id;
+        let profile_id = tab
+            .remote()
+            .and_then(|remote| remote.profile_id)
+            .unwrap_or_default();
         let Some(file_name) = std::path::Path::new(remote_path.as_str())
             .file_name()
             .and_then(|name| name.to_str())
@@ -253,7 +313,6 @@ impl Workspace {
                 return;
             }
         }
-        let profile_id = tab.profile_id.unwrap_or_default();
         let mut live_tabs: HashSet<TabId> = self.tab_ids().into_iter().collect();
         for window in workspace_windows(cx) {
             if let Ok(workspace) = window.read(cx) {
@@ -292,13 +351,12 @@ impl Workspace {
     }
 
     pub(crate) fn start_edit_download(&mut self, mut pending: PendingEdit, cx: &mut Context<Self>) {
-        // StartTransferCommand carries the profile id as metadata only —
-        // runtime routing keys transfers by (tab_id, session_epoch); only
-        // edit dedup uses `connection_key`. Read it from the live tab so a
-        // reconnect between arming and confirming the large-file modal
-        // refreshes both values.
-        if let Some(tab) = self.state.tabs.find_tab(pending.tab_id) {
-            pending.profile_id = tab.profile_id.unwrap_or_default();
+        if let Some(remote) = self
+            .state
+            .find_tab(pending.tab_id)
+            .and_then(|tab| tab.remote())
+        {
+            pending.profile_id = remote.profile_id.unwrap_or_default();
         }
         let started = match cx.resources_mut().edit_sessions.start_download(pending) {
             Ok(started) => started,
@@ -333,7 +391,7 @@ impl Workspace {
         let Some(mut pending) = self.modal_inputs.large_edit_confirm.take() else {
             return;
         };
-        let Some(tab) = self.state.tabs.find_tab(pending.tab_id) else {
+        let Some(tab) = self.state.find_tab(pending.tab_id) else {
             // The tab closed while the modal was open; nothing to edit into.
             self.show_status("Connect to the server before editing.".into(), cx);
             cx.notify();
@@ -344,11 +402,12 @@ impl Workspace {
             cx.notify();
             return;
         };
-        // Adopt the live epoch/connection identity; the captured ones may
-        // predate a reconnect.
         pending.session_epoch = session_epoch;
         pending.connection_key = connection_key;
-        pending.profile_id = tab.profile_id.unwrap_or_default();
+        pending.profile_id = tab
+            .remote()
+            .and_then(|remote| remote.profile_id)
+            .unwrap_or_default();
         self.start_edit_download(pending, cx);
     }
 
@@ -418,9 +477,9 @@ impl Workspace {
 
         let live_profile_id = self
             .state
-            .tabs
             .find_tab(tab_id)
-            .map(|tab| tab.profile_id.unwrap_or_default())
+            .and_then(|tab| tab.remote())
+            .and_then(|remote| remote.profile_id)
             .unwrap_or(profile_id);
 
         let Some(command) = cx
@@ -456,6 +515,24 @@ impl Workspace {
         execute_edit_effects(&mut host, effects);
     }
 
+    /// Active edit-conflict session owned by the focused pane's active tab, or
+    /// falling back to the opposite pane's active tab. Single source of truth
+    /// shared by `OverlayKind::EditConflict`, `CancelActiveModal`, and
+    /// `render_edit_conflict_modal`.
+    pub(crate) fn active_edit_conflict_session(&self, cx: &gpui_kit::App) -> Option<EditSessionId> {
+        for tab_id in self.visible_tab_ids_by_priority().into_iter().flatten() {
+            if let Some(session) = cx
+                .resources()
+                .edit_sessions
+                .conflict_sessions()
+                .find(|session| session.tab_id == tab_id)
+            {
+                return Some(session.id);
+            }
+        }
+        None
+    }
+
     pub(crate) fn render_large_edit_modal(
         &self,
         window: &mut Window,
@@ -474,6 +551,8 @@ impl Workspace {
         };
 
         let card = div()
+            .key_context("EditConflictModal")
+            .track_focus(&self.modal_focus)
             .flex()
             .flex_col()
             .gap_3()
@@ -504,16 +583,18 @@ impl Workspace {
                     .gap_2()
                     .child(
                         text_button("large-edit-cancel", "Cancel").on_click(cx.listener(
-                            |workspace, _event, _window, cx| {
+                            |workspace, _event, window, cx| {
                                 workspace.cancel_large_edit(cx);
+                                workspace.restore_focus_after_modal(window, cx);
                             },
                         )),
                     )
                     .child(
                         text_button("large-edit-confirm", "Open for Editing")
                             .primary(true)
-                            .on_click(cx.listener(|workspace, _event, _window, cx| {
+                            .on_click(cx.listener(|workspace, _event, window, cx| {
                                 workspace.confirm_large_edit(cx);
+                                workspace.restore_focus_after_modal(window, cx);
                             })),
                     ),
             );
@@ -541,13 +622,7 @@ impl Workspace {
     ) -> Option<gpui_kit::AnyElement> {
         // One lookup feeds both the fade and the body, so the two can never
         // disagree about whether a conflict is up.
-        let conflict = self.active_tab().and_then(|tab| {
-            cx.resources()
-                .edit_sessions
-                .conflict_sessions()
-                .find(|session| session.tab_id == tab.id)
-                .map(|session| session.id)
-        });
+        let conflict = self.active_edit_conflict_session(cx);
         let fade = OverlayFade::sample("edit-conflict", conflict.is_some(), window, cx);
         let id = conflict?;
         let theme = cx.theme().clone();
@@ -567,7 +642,14 @@ impl Workspace {
             .conflict_compare_for(id)
             .unwrap_or((false, None));
 
+        let target_label = cx
+            .resources()
+            .edit_sessions
+            .session(id)
+            .and_then(|session| self.modal_target_context(session.tab_id));
         let card = div()
+            .key_context("EditConflictModal")
+            .track_focus(&self.modal_focus)
             .flex()
             .flex_col()
             .gap_3()
@@ -584,6 +666,14 @@ impl Workspace {
                     .text_color(theme.colors.text)
                     .child("Server File Changed"),
             )
+            .when_some(target_label, |card, context| {
+                card.child(
+                    div()
+                        .text_role(&theme, theme.typography.label)
+                        .text_color(theme.colors.text_muted)
+                        .child(context),
+                )
+            })
             .child(
                 div()
                     .text_role(&theme, theme.typography.secondary)
@@ -640,34 +730,37 @@ impl Workspace {
                             .gap_2()
                             .child(
                                 text_button("edit-conflict-later", "Decide Later").on_click(
-                                    cx.listener(move |workspace, _event, _window, cx| {
+                                    cx.listener(move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::Later,
                                             cx,
                                         );
+                                        workspace.restore_focus_after_modal(window, cx);
                                     }),
                                 ),
                             )
                             .child(
                                 text_button("edit-conflict-discard", "Discard My Changes")
-                                    .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                                    .on_click(cx.listener(move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::DiscardLocal,
                                             cx,
                                         );
+                                        workspace.restore_focus_after_modal(window, cx);
                                     })),
                             )
                             .child(
                                 text_button("edit-conflict-overwrite", "Replace Server File")
                                     .danger(true)
-                                    .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                                    .on_click(cx.listener(move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::Overwrite,
                                             cx,
                                         );
+                                        workspace.restore_focus_after_modal(window, cx);
                                     })),
                             ),
                     ),

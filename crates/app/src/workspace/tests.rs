@@ -9,21 +9,23 @@ use macsftp_core::{
     AppCommand, AuthCredential, AuthMethod, AuthMethodKind, ConflictDecision, ConflictPolicy,
     ConflictRequestId, ConnectionKey, ConnectionPoolIdentity, ConnectionProfile,
     ConnectionSettings, ConnectionState, DisconnectReason, EditPhase, EntryPath, ErrorCode,
-    FileKind, FileSortField, HostKeyPrompt, KeyboardInteractivePrompt,
+    FileKind, FileSortField, FsSide, HostKeyPrompt, KeyboardInteractivePrompt,
     KeyboardInteractivePromptField, KeyboardInteractiveRequestId, LocalPath, MetadataPolicy,
-    ProfileId, RemoteDirSnapshot, RemoteEntry, RemoteEntryResolution, RemoteEventScope,
-    RemoteOperationFailure, RemotePath, RemoteScoped, RestoredTabTarget, RuntimeBridgeConfig,
-    SessionId, SortDirection, TabConnected, TabDisconnected, TabId, TabState, Timestamp,
-    TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferEvent, TransferId,
-    TransferJob, TransferPlanId, TransferPlanProgress, TransferPlanSnapshot, TransferPlanState,
-    TransferState, TrustRequestId, UserFacingError, WindowEvent, WindowSessionId,
+    PaneSlot, PaneTabState, PaneTarget, ProfileId, RemoteDirSnapshot, RemoteEntry,
+    RemoteEntryResolution, RemoteEventScope, RemoteOperationFailure, RemotePath, RemoteScoped,
+    RestoredTabTarget, RuntimeBridgeConfig, SessionId, SortDirection, TabConnected,
+    TabDisconnected, TabId, Timestamp, TransferConflictPrompt, TransferDirection, TransferEndpoint,
+    TransferEvent, TransferId, TransferJob, TransferPlanId, TransferPlanProgress,
+    TransferPlanSnapshot, TransferPlanState, TransferState, TrustRequestId, UserFacingError,
+    WindowEvent, WindowSessionId,
 };
 use macsftp_core::{EditSession, EditSessionId, RemoteSnapshot};
 use macsftp_platform::AppPaths;
 use macsftp_sftp::{BridgeChannels, RuntimeClient};
 use macsftp_storage::{
     AppearancePreference, ConfigError, PrivateKeyPassphraseUpdate, ProfileAuthUpdate,
-    ProfileSaveRequest, SessionFile, SessionStore, SessionTabSnapshot, SessionWindowSnapshot,
+    ProfileSaveRequest, SessionFile, SessionPaneGroupSnapshot, SessionStore, SessionTabKind,
+    SessionTabSnapshot, SessionWindowSnapshot,
 };
 use macsftp_ui::{ActiveTheme as _, Appearance, Theme};
 
@@ -33,8 +35,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{
-    PaneSide, STATUS_BUSY_TRY_AGAIN, STATUS_CONNECTION_SERVICE_UNAVAILABLE, Workspace,
-    WorkspaceSurface,
+    STATUS_BUSY_TRY_AGAIN, STATUS_CONNECTION_SERVICE_UNAVAILABLE, Workspace, WorkspaceSurface,
 };
 use crate::app_actions::{
     self, ActivateNextTab, ActivatePrevTab, CancelActiveModal, CloseTab, CopyPath, FilterPane,
@@ -57,6 +58,10 @@ use macsftp_core::HistoryOp;
 use macsftp_ui::InputState;
 
 const TEST_REMOTE_ROOT: &str = "/home/tester";
+/// In a fresh dual-pane window, Left opens as Local (`TabId(1)`) and Right opens
+/// as Empty (`TabId(2)`), which becomes the default remote tab in legacy tests.
+const DEFAULT_LOCAL_TAB_ID: TabId = TabId(1);
+const DEFAULT_REMOTE_TAB_ID: TabId = TabId(2);
 
 fn save_profile_fixture(cx: &mut App, profile: ConnectionProfile) -> ConnectionProfile {
     let auth = match &profile.auth {
@@ -161,7 +166,7 @@ fn edit_session_fixture(
         id,
         io_path: remote_path.clone(),
         remote_path,
-        tab_id: TabId(1),
+        tab_id: DEFAULT_REMOTE_TAB_ID,
         session_epoch: 1,
         profile_id: ProfileId(0),
         connection_key: manual_connection_key(),
@@ -257,13 +262,109 @@ fn fill_command_channel(channels: &BridgeChannels) {
     );
 }
 
+fn set_left_local_path(
+    workspace: &mut Workspace,
+    path: LocalPath,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let tab_id = workspace.left_tab().expect("left tab must exist").id;
+    if workspace
+        .state
+        .find_tab(tab_id)
+        .is_some_and(|tab| tab.local().is_some())
+    {
+        workspace.navigate_tab_local(tab_id, path, HistoryOp::Replace, window, cx);
+    } else {
+        workspace.switch_tab_to_local(tab_id, path, window, cx);
+    }
+}
+
+fn connect_right_with(
+    workspace: &mut Workspace,
+    settings: ConnectionSettings,
+    profile_id: Option<ProfileId>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let tab_id = workspace.right_tab().expect("right tab must exist").id;
+    workspace.connect_tab_with(tab_id, settings, profile_id, window, cx);
+}
+
+impl Workspace {
+    fn begin_edit(
+        &mut self,
+        remote_path: RemotePath,
+        size: Option<u64>,
+        modified_at: Option<Timestamp>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab_id) = self.right_tab().map(|tab| tab.id) {
+            self.begin_edit_for_tab(tab_id, remote_path, size, modified_at, cx);
+        }
+    }
+
+    fn begin_edit_resolved(
+        &mut self,
+        remote_path: RemotePath,
+        io_path: RemotePath,
+        size: Option<u64>,
+        modified_at: Option<Timestamp>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab_id) = self.right_tab().map(|tab| tab.id) {
+            self.begin_edit_resolved_for_tab(tab_id, remote_path, io_path, size, modified_at, cx);
+        }
+    }
+
+    fn navigate_pane_local(
+        &mut self,
+        path: LocalPath,
+        op: HistoryOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab_id) = self.left_tab().map(|tab| tab.id) {
+            self.navigate_tab_local(tab_id, path, op, window, cx);
+        }
+    }
+
+    fn navigate_pane_remote(&mut self, path: RemotePath, op: HistoryOp, cx: &mut Context<Self>) {
+        if let Some(tab_id) = self.right_tab().map(|tab| tab.id) {
+            self.navigate_tab_remote(tab_id, path, op, cx);
+        }
+    }
+
+    fn begin_upload(&mut self, sources: Vec<LocalPath>, cx: &mut Context<Self>) {
+        if let (Some(local_id), Some(remote_id)) = (
+            self.left_tab().map(|tab| tab.id),
+            self.right_tab().map(|tab| tab.id),
+        ) {
+            self.begin_upload_between(local_id, remote_id, sources, cx);
+        }
+    }
+
+    fn begin_download(&mut self, sources: Vec<RemotePath>, cx: &mut Context<Self>) {
+        if let (Some(local_id), Some(remote_id)) = (
+            self.left_tab().map(|tab| tab.id),
+            self.right_tab().map(|tab| tab.id),
+        ) {
+            self.begin_download_between(remote_id, local_id, sources, cx);
+        }
+    }
+
+    fn apply_sort_field(&mut self, field: FileSortField, cx: &mut Context<Self>) {
+        self.apply_sort_field_for(self.state.focused_slot, field, cx);
+    }
+}
+
 fn set_local_path_and_wait(
     workspace: &Entity<Workspace>,
     cx: &mut VisualTestContext,
     path: LocalPath,
 ) {
     workspace.update_in(cx, |workspace, window, cx| {
-        workspace.set_local_path(path, window, cx);
+        set_left_local_path(workspace, path, window, cx);
     });
     cx.run_until_parked();
     cx.run_until_parked();
@@ -370,14 +471,16 @@ fn local_network_recovery_opens_the_macos_privacy_pane(cx: &mut TestAppContext) 
 }
 
 /// Drive the mock connect flow up to the host key prompt: send the
-/// connect command and inject the actor's `HostKeyUnknown` event.
+/// connect command on the Right tab and inject the actor's `HostKeyUnknown` event.
 fn connect_and_prompt(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> HostKeyPrompt {
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+    let tab_id = workspace.update_in(cx, |workspace, window, cx| {
+        let tab_id = workspace.right_tab().expect("right tab").id;
+        workspace.connect_tab_with(tab_id, test_settings(), None, window, cx);
+        tab_id
     });
     let prompt = HostKeyPrompt {
         request_id: TrustRequestId(1),
-        tab_id: TabId(1),
+        tab_id,
         session_id: SessionId(1),
         session_epoch: 1,
         host: "mock.example.com".to_string(),
@@ -396,31 +499,39 @@ fn new_tab_and_close_tab_actions_manage_tab_store(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
 
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.state.tabs.tabs().len(), 1, "starts with one tab");
-        assert_eq!(workspace.state.tabs.active_tab_id(), Some(TabId(1)));
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
         assert_eq!(
-            tab.connection,
-            ConnectionState::Empty,
-            "new tabs start disconnected"
+            workspace.state.left.tabs().len(),
+            1,
+            "left starts with one local tab"
         );
+        assert_eq!(workspace.state.left.active_tab_id(), Some(TabId(1)));
+        assert_eq!(
+            workspace.state.right.tabs().len(),
+            1,
+            "right starts with one empty tab"
+        );
+        assert_eq!(workspace.state.right.active_tab_id(), Some(TabId(2)));
+        assert!(matches!(
+            workspace.right_tab().expect("right tab").target,
+            PaneTarget::Empty
+        ));
     });
 
     cx.dispatch_action(NewTab);
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.state.tabs.tabs().len(), 2);
+        assert_eq!(workspace.state.left.tabs().len(), 2);
         assert_eq!(
-            workspace.state.tabs.active_tab_id(),
-            Some(TabId(2)),
-            "new tab becomes active"
+            workspace.state.left.active_tab_id(),
+            Some(TabId(3)),
+            "new tab becomes active in focused pane"
         );
     });
 
     cx.dispatch_action(CloseTab);
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.state.tabs.tabs().len(), 1);
+        assert_eq!(workspace.state.left.tabs().len(), 1);
         assert_eq!(
-            workspace.state.tabs.active_tab_id(),
+            workspace.state.left.active_tab_id(),
             Some(TabId(1)),
             "closing the active tab activates the remaining tab"
         );
@@ -428,24 +539,34 @@ fn new_tab_and_close_tab_actions_manage_tab_store(cx: &mut TestAppContext) {
 
     cx.dispatch_action(CloseTab);
     workspace.read_with(&cx, |workspace, _| {
-        assert!(workspace.state.tabs.tabs().is_empty());
-        assert_eq!(workspace.state.tabs.active_tab_id(), None);
+        assert_eq!(
+            workspace.state.left.tabs().len(),
+            1,
+            "closing the last tab replaces it with a fresh Empty tab"
+        );
+        let replacement = workspace.left_tab().expect("replacement empty tab");
+        assert_ne!(
+            replacement.id,
+            TabId(1),
+            "replacement must allocate fresh TabId"
+        );
+        assert!(matches!(replacement.target, PaneTarget::Empty));
     });
 }
 
 #[gpui_kit::test]
 fn tab_switching_cycles_through_tabs(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
-    cx.dispatch_action(NewTab); // tabs: 1, 2 — active 2
+    cx.dispatch_action(NewTab); // left tabs: 1, 3 — active 3
 
     cx.dispatch_action(ActivateNextTab);
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.state.tabs.active_tab_id(), Some(TabId(1)));
+        assert_eq!(workspace.state.left.active_tab_id(), Some(TabId(1)));
     });
 
     cx.dispatch_action(ActivatePrevTab);
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.state.tabs.active_tab_id(), Some(TabId(2)));
+        assert_eq!(workspace.state.left.active_tab_id(), Some(TabId(3)));
     });
 }
 
@@ -456,7 +577,7 @@ fn keyboard_shortcut_opens_new_tab(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-t");
     workspace.read_with(&cx, |workspace, _| {
         assert_eq!(
-            workspace.state.tabs.tabs().len(),
+            workspace.state.left.tabs().len(),
             2,
             "cmd-t must dispatch NewTab via the Workspace key context"
         );
@@ -481,24 +602,16 @@ fn keyboard_selection_moves_through_local_entries(cx: &mut TestAppContext) {
     cx.dispatch_action(SelectNextEntry);
     cx.dispatch_action(SelectNextEntry);
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.focused_side, PaneSide::Local);
-        let tab = workspace
-            .state
-            .tabs
-            .active_tab()
-            .expect("active tab must exist");
-        let expected = EntryPath::Local(tab.local.entries[1].path.clone());
+        assert_eq!(workspace.state.focused_slot, PaneSlot::Left);
+        let tab = workspace.left_tab().expect("active left tab must exist");
+        let expected = EntryPath::Local(tab.local().expect("local").entries[1].path.clone());
         assert_eq!(tab.selection.selected_paths, vec![expected]);
     });
 
     cx.dispatch_action(SelectPrevEntry);
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace
-            .state
-            .tabs
-            .active_tab()
-            .expect("active tab must exist");
-        let expected = EntryPath::Local(tab.local.entries[0].path.clone());
+        let tab = workspace.left_tab().expect("active left tab must exist");
+        let expected = EntryPath::Local(tab.local().expect("local").entries[0].path.clone());
         assert_eq!(tab.selection.selected_paths, vec![expected]);
     });
 
@@ -516,21 +629,21 @@ fn page_down_moves_by_ten_on_visible_list(cx: &mut TestAppContext) {
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, _window, cx| {
         assert_eq!(
-            workspace.entry_count(PaneSide::Local, cx),
+            workspace.entry_count(PaneSlot::Left),
             15,
             "fixture has 15 plain files"
         );
-        workspace.select_index(PaneSide::Local, 0, cx);
+        workspace.select_index(PaneSlot::Left, 0, cx);
     });
 
     cx.dispatch_action(PageDown);
-    workspace.read_with(&cx, |workspace, cx| {
+    workspace.read_with(&cx, |workspace, _cx| {
         assert_eq!(
-            workspace.selected_index(PaneSide::Local, cx),
+            workspace.selected_index(PaneSlot::Left),
             Some(10),
             "page down steps PAGE_SIZE=10 on the visible list"
         );
-        let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.left_tab().expect("active tab");
         assert_eq!(
             tab.selection.selected_paths.len(),
             1,
@@ -551,11 +664,11 @@ fn shift_down_extends_selection_range(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        assert_eq!(workspace.entry_count(PaneSide::Local, cx), 5);
+        assert_eq!(workspace.entry_count(PaneSlot::Left), 5);
         // Anchor at visible index 1, then extend to 3.
-        workspace.select_index(PaneSide::Local, 1, cx);
-        workspace.extend_selection_to(PaneSide::Local, 3, cx);
-        let tab = workspace.active_tab().expect("active tab");
+        workspace.select_index(PaneSlot::Left, 1, cx);
+        workspace.extend_selection_to(PaneSlot::Left, 3, cx);
+        let tab = workspace.left_tab().expect("active tab");
         assert_eq!(
             tab.selection.selected_paths.len(),
             3,
@@ -566,7 +679,7 @@ fn shift_down_extends_selection_range(cx: &mut TestAppContext) {
     // Shift-down from the active edge continues the range.
     cx.dispatch_action(SelectNextEntryExtend);
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.left_tab().expect("active tab");
         assert_eq!(
             tab.selection.selected_paths.len(),
             4,
@@ -587,7 +700,7 @@ fn mouse_click_supports_cmd_toggle_and_shift_range(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        assert_eq!(workspace.entry_count(PaneSide::Local, cx), 5);
+        assert_eq!(workspace.entry_count(PaneSlot::Left), 5);
 
         let make_click = |modifiers: gpui_kit::Modifiers| {
             gpui_kit::ClickEvent::Mouse(gpui_kit::MouseClickEvent {
@@ -609,10 +722,10 @@ fn mouse_click_supports_cmd_toggle_and_shift_range(cx: &mut TestAppContext) {
 
         // Plain click on index 1 selects only index 1.
         let plain_click = make_click(Default::default());
-        workspace.on_row_clicked(PaneSide::Local, 1, &plain_click, window, cx);
+        workspace.on_row_clicked(PaneSlot::Left, 1, &plain_click, window, cx);
         assert_eq!(
             workspace
-                .active_tab()
+                .left_tab()
                 .expect("tab")
                 .selection
                 .selected_paths
@@ -625,10 +738,10 @@ fn mouse_click_supports_cmd_toggle_and_shift_range(cx: &mut TestAppContext) {
             platform: true,
             ..Default::default()
         });
-        workspace.on_row_clicked(PaneSide::Local, 3, &cmd_click, window, cx);
+        workspace.on_row_clicked(PaneSlot::Left, 3, &cmd_click, window, cx);
         assert_eq!(
             workspace
-                .active_tab()
+                .left_tab()
                 .expect("tab")
                 .selection
                 .selected_paths
@@ -638,12 +751,8 @@ fn mouse_click_supports_cmd_toggle_and_shift_range(cx: &mut TestAppContext) {
         );
 
         // ⌘-click on index 1 again deselects it (leaving only index 3).
-        workspace.on_row_clicked(PaneSide::Local, 1, &cmd_click, window, cx);
-        let selected = &workspace
-            .active_tab()
-            .expect("tab")
-            .selection
-            .selected_paths;
+        workspace.on_row_clicked(PaneSlot::Left, 1, &cmd_click, window, cx);
+        let selected = &workspace.left_tab().expect("tab").selection.selected_paths;
         assert_eq!(
             selected.len(),
             1,
@@ -651,16 +760,14 @@ fn mouse_click_supports_cmd_toggle_and_shift_range(cx: &mut TestAppContext) {
         );
         assert_eq!(
             selected[0],
-            workspace
-                .entry_path_at(PaneSide::Local, 3, cx)
-                .expect("path")
+            workspace.entry_path_at(PaneSlot::Left, 3).expect("path")
         );
 
         // Plain click on index 0 resets selection to only index 0.
-        workspace.on_row_clicked(PaneSide::Local, 0, &plain_click, window, cx);
+        workspace.on_row_clicked(PaneSlot::Left, 0, &plain_click, window, cx);
         assert_eq!(
             workspace
-                .active_tab()
+                .left_tab()
                 .expect("tab")
                 .selection
                 .selected_paths
@@ -673,10 +780,10 @@ fn mouse_click_supports_cmd_toggle_and_shift_range(cx: &mut TestAppContext) {
             shift: true,
             ..Default::default()
         });
-        workspace.on_row_clicked(PaneSide::Local, 3, &shift_click, window, cx);
+        workspace.on_row_clicked(PaneSlot::Left, 3, &shift_click, window, cx);
         assert_eq!(
             workspace
-                .active_tab()
+                .left_tab()
                 .expect("tab")
                 .selection
                 .selected_paths
@@ -694,9 +801,9 @@ fn shift_selection_replaces_filtered_out_anchor(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, _window, cx| {
         let tab = workspace
-            .active_tab_mut()
-            .expect("workspace has an active tab");
-        tab.local.entries = ["a.txt", "b.txt", "c.txt", "d.txt"]
+            .left_tab_mut()
+            .expect("workspace has an active left tab");
+        tab.local_mut().expect("local").entries = ["a.txt", "b.txt", "c.txt", "d.txt"]
             .into_iter()
             .map(|name| macsftp_core::LocalEntry {
                 name: name.into(),
@@ -709,13 +816,13 @@ fn shift_selection_replaces_filtered_out_anchor(cx: &mut TestAppContext) {
                 is_hidden: false,
             })
             .collect();
-        workspace.select_index(PaneSide::Local, 0, cx);
-        workspace.local.filter.query = "b".into();
-        workspace.extend_selection_to(PaneSide::Local, 0, cx);
-        workspace.local.filter.query.clear();
-        workspace.move_selection_extend(PaneSide::Local, 1, cx);
+        workspace.select_index(PaneSlot::Left, 0, cx);
+        workspace.left.filter.query = "b".into();
+        workspace.extend_selection_to(PaneSlot::Left, 0, cx);
+        workspace.left.filter.query.clear();
+        workspace.move_selection_extend(PaneSlot::Left, 1, cx);
         let selected = &workspace
-            .active_tab()
+            .left_tab()
             .expect("active tab survives selection")
             .selection
             .selected_paths;
@@ -735,9 +842,9 @@ fn shift_selection_preserves_visible_range_when_anchor_is_filtered(cx: &mut Test
     let (workspace, mut cx, _channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, _window, cx| {
         let tab = workspace
-            .active_tab_mut()
-            .expect("workspace has an active tab");
-        tab.local.entries = ["a.txt", "b-match.txt", "c-match.txt"]
+            .left_tab_mut()
+            .expect("workspace has an active left tab");
+        tab.local_mut().expect("local").entries = ["a.txt", "b-match.txt", "c-match.txt"]
             .into_iter()
             .map(|name| macsftp_core::LocalEntry {
                 name: name.into(),
@@ -750,13 +857,13 @@ fn shift_selection_preserves_visible_range_when_anchor_is_filtered(cx: &mut Test
                 is_hidden: false,
             })
             .collect();
-        workspace.select_index(PaneSide::Local, 0, cx);
-        workspace.extend_selection_to(PaneSide::Local, 2, cx);
-        workspace.local.filter.query = "match".into();
-        workspace.move_selection_extend(PaneSide::Local, 1, cx);
+        workspace.select_index(PaneSlot::Left, 0, cx);
+        workspace.extend_selection_to(PaneSlot::Left, 2, cx);
+        workspace.left.filter.query = "match".into();
+        workspace.move_selection_extend(PaneSlot::Left, 1, cx);
         assert_eq!(
             workspace
-                .active_tab()
+                .left_tab()
                 .expect("active tab survives filtering")
                 .selection
                 .selected_paths,
@@ -773,20 +880,21 @@ fn shift_selection_preserves_visible_range_when_anchor_is_filtered(cx: &mut Test
 fn large_directory_selection_smoke(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-            let tab = workspace.active_tab_mut().expect("workspace has an active tab");
-            tab.local.entries = (0..10_000)
-                .map(|index| macsftp_core::LocalEntry {
-                    name: format!("entry-{index:05}.txt"),
-                    path: LocalPath::new(format!("/selection/entry-{index:05}.txt")),
-                    kind: FileKind::File,
-                    size: None,
-                    permissions: None,
-                    modified_at: None,
-                    link_target: None,
-                    is_hidden: false,
-                })
-                .collect();
-            tab.remote.entries = tab.local.entries.iter().map(|entry| RemoteEntry {
+        let local_entries: Vec<macsftp_core::LocalEntry> = (0..10_000)
+            .map(|index| macsftp_core::LocalEntry {
+                name: format!("entry-{index:05}.txt"),
+                path: LocalPath::new(format!("/selection/entry-{index:05}.txt")),
+                kind: FileKind::File,
+                size: None,
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            })
+            .collect();
+        let remote_entries: Vec<RemoteEntry> = local_entries
+            .iter()
+            .map(|entry| RemoteEntry {
                 name: entry.name.clone(),
                 path: RemotePath::new(entry.path.as_str()),
                 kind: entry.kind,
@@ -794,36 +902,81 @@ fn large_directory_selection_smoke(cx: &mut TestAppContext) {
                 permissions: None,
                 modified_at: None,
                 link_target: None,
-            }).collect();
-            for side in [PaneSide::Local, PaneSide::Remote] {
-                workspace.pane_filter_mut(side).query = "ENTRY".into();
-                let started = std::time::Instant::now();
-                workspace.select_all_visible(side, cx);
-                assert_eq!(workspace.active_tab().expect("active tab").selection.selected_paths.len(), 10_000);
-                let select_all_elapsed = started.elapsed();
-                workspace.select_index(side, 0, cx);
-                let started = std::time::Instant::now();
-                workspace.extend_selection_to(side, 9_999, cx);
-                assert_eq!(workspace.active_tab().expect("active tab").selection.selected_paths.len(), 10_000);
-                let range_elapsed = started.elapsed();
-                let started = std::time::Instant::now();
-                workspace.move_selection_extend(side, -1, cx);
-                assert_eq!(workspace.active_tab().expect("active tab").selection.selected_paths.len(), 9_999);
-                eprintln!("10k {side:?}: select-all={select_all_elapsed:?}, range={range_elapsed:?}, shrink={:?}", started.elapsed());
-                let started = std::time::Instant::now();
-                workspace.extend_type_select(side, "entry-09999", std::time::Instant::now(), cx);
-                let type_select_elapsed = started.elapsed();
-                assert_eq!(
-                    workspace.selected_index(side, cx),
-                    Some(9_999),
-                    "a typed prefix selects its entry in a 10k listing"
-                );
-                eprintln!("10k {side:?}: type-select={type_select_elapsed:?}");
-                workspace.pane_filter_mut(side).query = "absent".into();
-                workspace.select_all_visible(side, cx);
-                assert!(workspace.active_tab().expect("active tab").selection.selected_paths.is_empty());
-            }
-        });
+            })
+            .collect();
+        workspace
+            .left_tab_mut()
+            .expect("left tab")
+            .local_mut()
+            .expect("local")
+            .entries = local_entries;
+        let right = workspace.right_tab_mut().expect("right tab");
+        right.switch_to_remote("srv", false);
+        right.remote_mut().expect("remote").pane.entries = remote_entries;
+
+        for side in [PaneSlot::Left, PaneSlot::Right] {
+            workspace.pane_filter_mut(side).query = "ENTRY".into();
+            let started = std::time::Instant::now();
+            workspace.select_all_visible(side, cx);
+            assert_eq!(
+                workspace
+                    .active_tab(side)
+                    .expect("active tab")
+                    .selection
+                    .selected_paths
+                    .len(),
+                10_000
+            );
+            let select_all_elapsed = started.elapsed();
+            workspace.select_index(side, 0, cx);
+            let started = std::time::Instant::now();
+            workspace.extend_selection_to(side, 9_999, cx);
+            assert_eq!(
+                workspace
+                    .active_tab(side)
+                    .expect("active tab")
+                    .selection
+                    .selected_paths
+                    .len(),
+                10_000
+            );
+            let range_elapsed = started.elapsed();
+            let started = std::time::Instant::now();
+            workspace.move_selection_extend(side, -1, cx);
+            assert_eq!(
+                workspace
+                    .active_tab(side)
+                    .expect("active tab")
+                    .selection
+                    .selected_paths
+                    .len(),
+                9_999
+            );
+            eprintln!(
+                "10k {side:?}: select-all={select_all_elapsed:?}, range={range_elapsed:?}, shrink={:?}",
+                started.elapsed()
+            );
+            let started = std::time::Instant::now();
+            workspace.extend_type_select(side, "entry-09999", std::time::Instant::now(), cx);
+            let type_select_elapsed = started.elapsed();
+            assert_eq!(
+                workspace.selected_index(side),
+                Some(9_999),
+                "a typed prefix selects its entry in a 10k listing"
+            );
+            eprintln!("10k {side:?}: type-select={type_select_elapsed:?}");
+            workspace.pane_filter_mut(side).query = "absent".into();
+            workspace.select_all_visible(side, cx);
+            assert!(
+                workspace
+                    .active_tab(side)
+                    .expect("active tab")
+                    .selection
+                    .selected_paths
+                    .is_empty()
+            );
+        }
+    });
 }
 
 #[gpui_kit::test]
@@ -836,9 +989,9 @@ fn select_all_selects_all_visible(cx: &mut TestAppContext) {
     }
 
     set_local_path_and_wait(&workspace, &mut cx, base);
-    workspace.update_in(&mut cx, |workspace, _window, cx| {
+    workspace.update_in(&mut cx, |workspace, _window, _cx| {
         assert_eq!(
-            workspace.entry_count(PaneSide::Local, cx),
+            workspace.entry_count(PaneSlot::Left),
             3,
             "dotfile hidden by default"
         );
@@ -846,7 +999,7 @@ fn select_all_selects_all_visible(cx: &mut TestAppContext) {
 
     cx.dispatch_action(SelectAllEntries);
     workspace.read_with(&cx, |workspace, _| {
-            let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.left_tab().expect("active tab");
             assert_eq!(
                 tab.selection.selected_paths.len(),
                 3,
@@ -871,13 +1024,13 @@ fn connection_entry_preserves_geometry_and_keyboard_activation(cx: &mut TestAppC
         cx.simulate_resize(size(px(720.0), px(480.0)));
         cx.run_until_parked();
         assert_eq!(
-            cx.debug_bounds("connect-remote")
+            cx.debug_bounds("connect-remote-right")
                 .expect("connection entry is visible")
                 .size,
             size(px(160.0), px(34.0))
         );
         let entry = cx
-            .debug_bounds("connect-remote")
+            .debug_bounds("connect-remote-right")
             .expect("connection entry is visible");
         cx.simulate_event(gpui_kit::MouseDownEvent {
             position: entry.center(),
@@ -905,7 +1058,7 @@ fn connection_entry_preserves_geometry_and_keyboard_activation(cx: &mut TestAppC
         cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
         workspace.read_with(&cx, |workspace, _| {
             assert!(
-                workspace.pane_filter(PaneSide::Remote).query.is_empty(),
+                workspace.pane_filter(PaneSlot::Right).query.is_empty(),
                 "button activation must not start a file filter"
             );
             assert!(
@@ -921,11 +1074,13 @@ fn compact_workspace_centers_empty_content(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
     cx.run_until_parked();
     workspace.update(&mut cx, |workspace, cx| {
-        let tab = workspace
-            .active_tab_mut()
-            .expect("fixture has an active tab");
-        tab.local.entries.clear();
-        tab.local.error = None;
+        let local = workspace
+            .left_tab_mut()
+            .expect("fixture has an active left tab")
+            .local_mut()
+            .expect("left tab is local");
+        local.entries.clear();
+        local.error = None;
         cx.notify();
     });
     for appearance in [AppearancePreference::Light, AppearancePreference::Dark] {
@@ -936,8 +1091,8 @@ fn compact_workspace_centers_empty_content(cx: &mut TestAppContext) {
             cx.simulate_resize(dimensions);
             cx.run_until_parked();
             for (content, viewport) in [
-                ("empty-state-message", "local-list-container-viewport"),
-                ("remote-empty-card", "remote-list-container-viewport"),
+                ("empty-state-message", "left-list-container-viewport"),
+                ("pane-empty-card-right", "right-list-container-viewport"),
             ] {
                 let content = cx.debug_bounds(content).expect("empty content is visible");
                 let viewport = cx.debug_bounds(viewport).expect("pane viewport is visible");
@@ -959,25 +1114,25 @@ fn compact_workspace_centers_empty_content(cx: &mut TestAppContext) {
 fn path_bar_rules_keep_the_clusters_apart(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.set_local_path(LocalPath::new("/tmp/test"), window, cx);
+        set_left_local_path(workspace, LocalPath::new("/tmp/test"), window, cx);
     });
     cx.simulate_resize(size(px(720.0), px(480.0)));
     cx.run_until_parked();
 
     let navigation_rule = cx
-        .debug_bounds("path-bar-separator-local-navigation-breadcrumb")
+        .debug_bounds("path-bar-separator-left-navigation-breadcrumb")
         .expect("rule after the navigation cluster");
     let first_segment = cx
-        .debug_bounds("breadcrumb-segment-local-0")
+        .debug_bounds("breadcrumb-segment-left-0")
         .expect("first breadcrumb segment");
     let last_segment = cx
-        .debug_bounds("breadcrumb-segment-local-2")
+        .debug_bounds("breadcrumb-segment-left-2")
         .expect("last breadcrumb segment");
     let actions_rule = cx
-        .debug_bounds("path-bar-separator-local-breadcrumb-file-actions")
+        .debug_bounds("path-bar-separator-left-breadcrumb-file-actions")
         .expect("rule after the breadcrumb");
     let transfer_rule = cx
-        .debug_bounds("path-bar-separator-local-file-actions-transfer")
+        .debug_bounds("path-bar-separator-left-file-actions-transfer")
         .expect("rule before the transfer cluster");
 
     // The rules are hairlines, not filler: one pixel wide and shorter than the
@@ -1000,7 +1155,7 @@ fn path_bar_rules_keep_the_clusters_apart(cx: &mut TestAppContext) {
          {navigation_rule:?} {first_segment:?}"
     );
     let trail = cx
-        .debug_bounds("path-breadcrumb-local")
+        .debug_bounds("path-breadcrumb-left")
         .expect("the breadcrumb trail is laid out");
     assert!(
         trail.left() >= navigation_rule.right() && trail.right() <= actions_rule.left(),
@@ -1013,8 +1168,8 @@ fn path_bar_rules_keep_the_clusters_apart(cx: &mut TestAppContext) {
         "the trail keeps its order: {first_segment:?} {last_segment:?}"
     );
     let viewport = cx
-        .debug_bounds("local-list-container-viewport")
-        .expect("local pane viewport");
+        .debug_bounds("left-list-container-viewport")
+        .expect("left pane viewport");
     assert!(
         first_segment.left() >= viewport.left() && first_segment.right() <= viewport.right(),
         "the breadcrumb starts inside the pane: {first_segment:?} in {viewport:?}"
@@ -1023,7 +1178,8 @@ fn path_bar_rules_keep_the_clusters_apart(cx: &mut TestAppContext) {
     // A trail longer than its slot must not push the rules around: the trail is
     // the flexible element, the clusters and their rules keep their places.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.set_local_path(
+        set_left_local_path(
+            workspace,
             LocalPath::new("/tmp/macsftp-path-bar-test-is-longer-than-its-slot"),
             window,
             cx,
@@ -1032,11 +1188,11 @@ fn path_bar_rules_keep_the_clusters_apart(cx: &mut TestAppContext) {
     cx.run_until_parked();
     for (selector, before) in [
         (
-            "path-bar-separator-local-navigation-breadcrumb",
+            "path-bar-separator-left-navigation-breadcrumb",
             navigation_rule.left(),
         ),
         (
-            "path-bar-separator-local-file-actions-transfer",
+            "path-bar-separator-left-file-actions-transfer",
             transfer_rule.left(),
         ),
     ] {
@@ -1050,7 +1206,7 @@ fn path_bar_rules_keep_the_clusters_apart(cx: &mut TestAppContext) {
         );
     }
     assert!(
-        cx.debug_bounds("breadcrumb-segment-local-2").is_some(),
+        cx.debug_bounds("breadcrumb-segment-left-2").is_some(),
         "the last path component stays in the trail, however long the path is"
     );
 }
@@ -1082,9 +1238,10 @@ fn error_state_splits_title_and_message_onto_two_lines(cx: &mut TestAppContext) 
     let (workspace, mut cx, _channels) = init_workspace(cx);
     workspace.update(&mut cx, |workspace, cx| {
         let tab = workspace
-            .active_tab_mut()
-            .expect("fixture has an active tab");
-        tab.connection = ConnectionState::Failed {
+            .right_tab_mut()
+            .expect("fixture has an active right tab");
+        tab.switch_to_remote("srv", false);
+        tab.remote_mut().expect("remote").connection = ConnectionState::Failed {
             error: macsftp_core::UserFacingError::new(
                 macsftp_core::ErrorCode::PermissionDenied,
                 "Can’t open this folder",
@@ -1105,8 +1262,8 @@ fn error_state_splits_title_and_message_onto_two_lines(cx: &mut TestAppContext) 
         "the message sits under the title: {title:?} {detail:?}"
     );
     let viewport = cx
-        .debug_bounds("remote-list-container-viewport")
-        .expect("remote pane viewport");
+        .debug_bounds("right-list-container-viewport")
+        .expect("right pane viewport");
     assert!(
         title.left() >= viewport.left() && detail.right() <= viewport.right(),
         "both lines stay inside the pane: {title:?} {detail:?} in {viewport:?}"
@@ -1136,15 +1293,15 @@ fn compact_workspace_scrolls_recent_connections(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(720.0), px(480.0)));
     cx.run_until_parked();
     assert!(
-        cx.debug_bounds("remote-connection-empty-scrollbar-thumb")
+        cx.debug_bounds("pane-empty-right-scrollbar-thumb")
             .is_some(),
         "short windows expose a scrollbar for all recent connections"
     );
     let viewport = cx
-        .debug_bounds("remote-list-container-viewport")
-        .expect("remote viewport exists");
+        .debug_bounds("right-list-container-viewport")
+        .expect("right viewport exists");
     let card = cx
-        .debug_bounds("remote-empty-card")
+        .debug_bounds("pane-empty-card-right")
         .expect("recent connection card is visible");
     // Overflowing content starts at the top edge (inside the card's own
     // vertical padding): centering it would push the first row above the
@@ -1160,7 +1317,7 @@ fn compact_workspace_scrolls_recent_connections(cx: &mut TestAppContext) {
         ..Default::default()
     });
     workspace.read_with(&cx, |workspace, _| {
-        assert!(workspace.remote_empty_scroll.offset().y < px(0.0))
+        assert!(workspace.right.empty_scroll.offset().y < px(0.0))
     });
 }
 
@@ -1188,10 +1345,10 @@ fn compact_workspace_centers_recent_connections_that_fit(cx: &mut TestAppContext
         cx.simulate_resize(dimensions);
         cx.run_until_parked();
         let viewport = cx
-            .debug_bounds("remote-list-container-viewport")
-            .expect("remote viewport exists");
+            .debug_bounds("right-list-container-viewport")
+            .expect("right viewport exists");
         let card = cx
-            .debug_bounds("remote-empty-card")
+            .debug_bounds("pane-empty-card-right")
             .expect("recent connection card is visible");
         assert!(
             card.size.height < viewport.size.height,
@@ -2336,9 +2493,11 @@ fn deleting_profile_decouples_recents_and_live_tabs(cx: &mut TestAppContext) {
         }
 
         {
-            let tab = ws.active_tab_mut().expect("default tab");
-            tab.profile_id = Some(profile_id);
-            tab.restored_target = Some(Box::new(RestoredTabTarget {
+            let tab = ws.right_tab_mut().expect("default right tab");
+            tab.switch_to_remote("rec.example.com", false);
+            let remote = tab.remote_mut().expect("remote");
+            remote.profile_id = Some(profile_id);
+            remote.restored_target = Some(Box::new(RestoredTabTarget {
                 host: "rec.example.com".into(),
                 port: 22,
                 username: "alex".into(),
@@ -2356,10 +2515,14 @@ fn deleting_profile_decouples_recents_and_live_tabs(cx: &mut TestAppContext) {
         assert_eq!(entries[0].profile_id, None, "stale link must be dropped");
         assert_eq!(entries[0].display_name.as_deref(), Some("Prod"));
 
-        let tab = ws.active_tab_mut().expect("tab kept after delete");
-        assert_eq!(tab.profile_id, None, "live tab must lose the dead link");
+        let tab = ws.right_tab().expect("tab kept after delete");
+        let remote = tab.remote().expect("remote");
+        assert_eq!(remote.profile_id, None, "live tab must lose the dead link");
         assert_eq!(
-            tab.restored_target.as_ref().map(|target| target.profile_id),
+            remote
+                .restored_target
+                .as_ref()
+                .map(|target| target.profile_id),
             Some(None),
             "restored target must lose the dead link"
         );
@@ -2458,7 +2621,7 @@ fn about_escape_restores_pane_focus(cx: &mut TestAppContext) {
         ws.modal_inputs.about_open = true;
         ws.cancel_active_modal(window, cx);
         assert!(!ws.modal_inputs.about_open, "Esc must close About");
-        let pane = ws.pane_focus(ws.focused_side).clone();
+        let pane = ws.pane_focus(ws.state.focused_slot).clone();
         assert!(
             pane.is_focused(window),
             "Esc from About must restore pane focus"
@@ -2474,7 +2637,7 @@ fn about_close_button_restores_pane_focus(cx: &mut TestAppContext) {
         ws.modal_inputs.about_open = true;
         ws.close_about(window, cx);
         assert!(!ws.modal_inputs.about_open, "Close must dismiss About");
-        let pane = ws.pane_focus(ws.focused_side).clone();
+        let pane = ws.pane_focus(ws.state.focused_slot).clone();
         assert!(
             pane.is_focused(window),
             "About Close button must restore pane focus"
@@ -2494,7 +2657,7 @@ fn go_to_path_escape_restores_pane_focus(cx: &mut TestAppContext) {
         );
         ws.cancel_active_modal(window, cx);
         assert!(!ws.go_to_path.open);
-        let pane = ws.pane_focus(ws.focused_side).clone();
+        let pane = ws.pane_focus(ws.state.focused_slot).clone();
         assert!(
             pane.is_focused(window),
             "Esc from Go to Path restores pane focus"
@@ -2509,7 +2672,7 @@ fn connect_sends_command_with_ui_allocated_session(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
 
     // The command carries the identity the tab now exposes.
@@ -2519,7 +2682,7 @@ fn connect_sends_command_with_ui_allocated_session(cx: &mut TestAppContext) {
         .expect("connect command must be enqueued");
     match command {
         AppCommand::ConnectTab(connect) => {
-            assert_eq!(connect.tab_id, TabId(1));
+            assert_eq!(connect.tab_id, DEFAULT_REMOTE_TAB_ID);
             assert_eq!(connect.session_id, SessionId(1));
             assert_eq!(connect.session_epoch, 1);
             assert_eq!(
@@ -2531,10 +2694,10 @@ fn connect_sends_command_with_ui_allocated_session(cx: &mut TestAppContext) {
     }
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(tab.session_epoch, 1);
         assert_eq!(
-            tab.connection,
+            tab.remote().expect("remote").connection,
             ConnectionState::Connecting {
                 session_id: SessionId(1),
                 session_epoch: 1,
@@ -2544,7 +2707,7 @@ fn connect_sends_command_with_ui_allocated_session(cx: &mut TestAppContext) {
 
     // A second connect while in flight must be a no-op.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     assert!(
         channels.command_rx.try_recv().is_err(),
@@ -2560,9 +2723,9 @@ fn host_key_prompt_opens_modal_and_accept_returns_to_connecting(cx: &mut TestApp
 
     workspace.read_with(&cx, |workspace, _| {
         assert_eq!(workspace.state.modals.active.len(), 1, "modal is open");
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(
-            tab.connection,
+            tab.remote().expect("remote").connection,
             ConnectionState::AwaitingHostKey {
                 session_id: SessionId(1),
                 session_epoch: 1,
@@ -2585,9 +2748,9 @@ fn host_key_prompt_opens_modal_and_accept_returns_to_connecting(cx: &mut TestApp
     );
     workspace.read_with(&cx, |workspace, _| {
         assert!(workspace.state.modals.active.is_empty(), "modal is closed");
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(
-            tab.connection,
+            tab.remote().expect("remote").connection,
             ConnectionState::Connecting {
                 session_id: SessionId(1),
                 session_epoch: 1,
@@ -2600,13 +2763,13 @@ fn host_key_prompt_opens_modal_and_accept_returns_to_connecting(cx: &mut TestApp
 fn keyboard_interactive_prompt_submits_redacted_responses(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
     let request_id = KeyboardInteractiveRequestId(7);
     let prompt = KeyboardInteractivePrompt {
         request_id,
-        scope: RemoteEventScope::new(TabId(1), SessionId(1), 1),
+        scope: RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
         name: "Verification".into(),
         instruction: "Enter the code".into(),
         prompts: vec![KeyboardInteractivePromptField {
@@ -2658,13 +2821,13 @@ fn keyboard_interactive_prompt_submits_redacted_responses(cx: &mut TestAppContex
 fn keyboard_interactive_prompt_supports_clipboard_paste(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
     let request_id = KeyboardInteractiveRequestId(8);
     let prompt = KeyboardInteractivePrompt {
         request_id,
-        scope: RemoteEventScope::new(TabId(1), SessionId(1), 1),
+        scope: RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
         name: "Verification".into(),
         instruction: "Enter the code".into(),
         prompts: vec![KeyboardInteractivePromptField {
@@ -2717,7 +2880,7 @@ fn keyboard_interactive_prompt_supports_clipboard_paste(cx: &mut TestAppContext)
 fn stale_keyboard_interactive_prompt_is_dropped(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
     workspace.update_in(&mut cx, |workspace, window, cx| {
@@ -2753,12 +2916,12 @@ fn keyboard_interactive_inputs_are_isolated_per_tab(cx: &mut TestAppContext) {
         }],
     };
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.present_keyboard_interactive(prompt(1, 1), window, cx);
+        workspace.present_keyboard_interactive(prompt(1, DEFAULT_REMOTE_TAB_ID.0), window, cx);
         workspace
             .state
-            .tabs
-            .open_tab(TabState::new(TabId(2), "second"));
-        workspace.present_keyboard_interactive(prompt(2, 2), window, cx);
+            .right
+            .open_tab(PaneTabState::new_remote(TabId(3), "second", false));
+        workspace.present_keyboard_interactive(prompt(2, 3), window, cx);
         assert_eq!(workspace.modal_inputs.keyboard_interactive.len(), 2);
         workspace.cancel_keyboard_interactive(KeyboardInteractiveRequestId(2), window, cx);
         assert!(
@@ -2795,7 +2958,7 @@ fn full_command_channel_keeps_host_key_prompt_actionable(cx: &mut TestAppContext
     workspace.read_with(&cx, |workspace, _| {
         assert!(workspace.active_host_key_prompt().is_some());
         assert!(matches!(
-            workspace.active_tab().expect("tab").connection,
+            workspace.right_tab().expect("tab").remote().expect("remote").connection,
             ConnectionState::AwaitingHostKey { request_id, .. }
                 if request_id == prompt.request_id
         ));
@@ -2829,9 +2992,9 @@ fn reject_host_key_disconnects_tab(cx: &mut TestAppContext) {
     ));
     workspace.read_with(&cx, |workspace, _| {
         assert!(workspace.state.modals.active.is_empty());
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(
-            tab.connection,
+            tab.remote().expect("remote").connection,
             ConnectionState::Disconnected {
                 reason: DisconnectReason::UserRequested,
             }
@@ -2844,23 +3007,30 @@ fn cancel_connect_sends_disconnect_and_clears_connecting(cx: &mut TestAppContext
     let (workspace, mut cx, channels) = init_workspace(cx);
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
+        let right_id = workspace.right_tab().expect("right tab").id;
         assert!(matches!(
-            workspace.active_tab().expect("tab").connection,
+            workspace
+                .right_tab()
+                .expect("tab")
+                .remote()
+                .expect("remote")
+                .connection,
             ConnectionState::Connecting { .. }
         ));
-        workspace.cancel_connect(window, cx);
+        workspace.cancel_connect_for_tab(right_id, window, cx);
+        let tab = workspace.right_tab().expect("tab");
+        let remote = tab.remote().expect("remote");
         assert_eq!(
-            workspace.active_tab().expect("tab").connection,
+            remote.connection,
             ConnectionState::Disconnected {
                 reason: DisconnectReason::UserRequested,
             }
         );
-        let tab = workspace.active_tab().expect("tab");
-        assert!(tab.remote.entries.is_empty());
-        assert!(tab.remote.path.is_none());
-        assert!(!tab.remote.is_refreshing);
-        assert!(tab.remote.error.is_none());
+        assert!(remote.pane.entries.is_empty());
+        assert!(remote.pane.path.is_none());
+        assert!(!remote.pane.is_refreshing);
+        assert!(remote.pane.error.is_none());
     });
 
     let mut saw_disconnect = false;
@@ -2875,18 +3045,24 @@ fn cancel_connect_sends_disconnect_and_clears_connecting(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn full_command_channel_does_not_fake_cancel_connect(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
-    workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+    let right_id = workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+        workspace.right_tab().expect("right tab").id
     });
     fill_command_channel(&channels);
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.cancel_connect(window, cx);
+        workspace.cancel_connect_for_tab(right_id, window, cx);
     });
 
     workspace.read_with(&cx, |workspace, _| {
         assert!(matches!(
-            workspace.active_tab().expect("tab").connection,
+            workspace
+                .right_tab()
+                .expect("tab")
+                .remote()
+                .expect("remote")
+                .connection,
             ConnectionState::Connecting { .. }
         ));
     });
@@ -3008,14 +3184,14 @@ fn full_command_channel_keeps_transfer_conflict_modal(cx: &mut TestAppContext) {
 fn stale_host_key_prompt_is_dropped(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
     // A prompt from a previous epoch (0) must not open a modal.
     let stale_prompt = HostKeyPrompt {
         request_id: TrustRequestId(99),
-        tab_id: TabId(1),
+        tab_id: DEFAULT_REMOTE_TAB_ID,
         session_id: SessionId(9),
         session_epoch: 0,
         host: "mock.example.com".to_string(),
@@ -3032,9 +3208,12 @@ fn stale_host_key_prompt_is_dropped(cx: &mut TestAppContext) {
             workspace.state.modals.active.is_empty(),
             "stale prompt must not open a modal"
         );
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert!(
-            matches!(tab.connection, ConnectionState::Connecting { .. }),
+            matches!(
+                tab.remote().expect("remote").connection,
+                ConnectionState::Connecting { .. }
+            ),
             "connection state must be untouched"
         );
     });
@@ -3044,11 +3223,11 @@ fn stale_host_key_prompt_is_dropped(cx: &mut TestAppContext) {
 fn tab_connected_event_requests_the_real_remote_root(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3063,17 +3242,21 @@ fn tab_connected_event_requests_the_real_remote_root(cx: &mut TestAppContext) {
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
-        assert!(matches!(tab.connection, ConnectionState::Connected { .. }));
-        assert!(tab.remote.entries.is_empty());
-        assert_eq!(tab.remote.path, Some(RemotePath::new(TEST_REMOTE_ROOT)));
-        assert!(tab.remote.is_refreshing);
+        let tab = workspace.right_tab().expect("tab must exist");
+        let remote = tab.remote().expect("remote");
+        assert!(matches!(
+            remote.connection,
+            ConnectionState::Connected { .. }
+        ));
+        assert!(remote.pane.entries.is_empty());
+        assert_eq!(remote.pane.path, Some(RemotePath::new(TEST_REMOTE_ROOT)));
+        assert!(remote.pane.is_refreshing);
     });
 
     assert!(matches!(
         channels.command_rx.try_recv(),
-        Ok(AppCommand::ReadRemoteDir { tab_id: TabId(1), path })
-            if path == RemotePath::new(TEST_REMOTE_ROOT)
+        Ok(AppCommand::ReadRemoteDir { tab_id, path })
+            if tab_id == DEFAULT_REMOTE_TAB_ID && path == RemotePath::new(TEST_REMOTE_ROOT)
     ));
 }
 
@@ -3082,22 +3265,21 @@ fn session_snapshot_never_contains_cached_credentials(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         let tab = workspace
-            .state
-            .tabs
-            .find_tab_mut(TabId(1))
-            .expect("initial tab must exist");
-        tab.restored_target = Some(Box::new(RestoredTabTarget {
+            .right_tab_mut()
+            .expect("initial right tab must exist");
+        tab.switch_to_remote("mock.example.com", false);
+        tab.remote_mut().expect("remote").restored_target = Some(Box::new(RestoredTabTarget {
             host: "mock.example.com".into(),
             port: 22,
             username: "tester".into(),
             profile_id: None,
             remote_path: Some(RemotePath::new("/home/restored")),
         }));
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3112,18 +3294,17 @@ fn session_snapshot_never_contains_cached_credentials(cx: &mut TestAppContext) {
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
+        let remote = tab.remote().expect("remote");
         assert_eq!(
-            tab.remote.path,
+            remote.pane.path,
             Some(RemotePath::new("/home/restored")),
             "TabConnected must navigate to the restored path, not remote_root"
         );
         assert!(
-            workspace
-                .state
-                .tabs
-                .find_tab(TabId(1))
-                .and_then(|tab| tab.restored_target.as_ref())
+            remote
+                .restored_target
+                .as_ref()
                 .and_then(|target| target.remote_path.as_ref())
                 .is_none(),
             "restored path preference must be cleared after first connect"
@@ -3132,24 +3313,20 @@ fn session_snapshot_never_contains_cached_credentials(cx: &mut TestAppContext) {
 
     assert!(matches!(
         channels.command_rx.try_recv(),
-        Ok(AppCommand::ReadRemoteDir { tab_id: TabId(1), path })
-            if path == RemotePath::new("/home/restored")
+        Ok(AppCommand::ReadRemoteDir { tab_id, path })
+            if tab_id == DEFAULT_REMOTE_TAB_ID && path == RemotePath::new("/home/restored")
     ));
 }
 
 #[gpui_kit::test]
 fn classified_disconnect_reasons_reach_the_connection_state(cx: &mut TestAppContext) {
-    // Mid-session drops now arrive with a classified UserFacingError so
-    // the remote pane can say WHY the connection dropped instead of a
-    // generic "Disconnected". The stale-event guard must keep treating
-    // them like any other scoped TabDisconnected.
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3180,20 +3357,21 @@ fn classified_disconnect_reasons_reach_the_connection_state(cx: &mut TestAppCont
             window,
             cx,
         );
-        let tab = workspace.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
+        let remote = tab.remote().expect("remote");
         let macsftp_core::ConnectionState::Disconnected {
             reason: DisconnectReason::Error(error),
-        } = &tab.connection
+        } = &remote.connection
         else {
-            panic!("expected Disconnected(Error), got {:?}", tab.connection);
+            panic!("expected Disconnected(Error), got {:?}", remote.connection);
         };
         assert_eq!(error.code, macsftp_core::ErrorCode::NetworkTimeout);
-        assert!(tab.remote.entries.is_empty());
+        assert!(remote.pane.entries.is_empty());
     });
 
     // A stale-epoch repeat of the same event must not resurrect state.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let stale_scope = RemoteEventScope::new(TabId(1), SessionId(1), 0);
+        let stale_scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 0);
         workspace.handle_window_event(
             WindowEvent::TabDisconnected(RemoteScoped::new(
                 stale_scope,
@@ -3204,9 +3382,9 @@ fn classified_disconnect_reasons_reach_the_connection_state(cx: &mut TestAppCont
             window,
             cx,
         );
-        let tab = workspace.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert!(matches!(
-            &tab.connection,
+            &tab.remote().expect("remote").connection,
             macsftp_core::ConnectionState::Disconnected {
                 reason: DisconnectReason::Error(error),
             } if error.code == macsftp_core::ErrorCode::NetworkTimeout
@@ -3218,14 +3396,14 @@ fn classified_disconnect_reasons_reach_the_connection_state(cx: &mut TestAppCont
 fn disconnect_preserves_last_remote_path_for_session_restore(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
-                RemoteEventScope::new(TabId(1), SessionId(1), 1),
+                RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
                 TabConnected {
                     remote_root: RemotePath::new(TEST_REMOTE_ROOT),
                 },
@@ -3238,11 +3416,16 @@ fn disconnect_preserves_last_remote_path_for_session_restore(cx: &mut TestAppCon
 
     // User navigated deeper while connected.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab_mut().expect("tab must exist");
-        tab.remote.path = Some(RemotePath::new("/home/tester/projects"));
+        workspace
+            .right_tab_mut()
+            .expect("tab must exist")
+            .remote_mut()
+            .expect("remote")
+            .pane
+            .path = Some(RemotePath::new("/home/tester/projects"));
         workspace.handle_window_event(
             WindowEvent::TabDisconnected(RemoteScoped::new(
-                RemoteEventScope::new(TabId(1), SessionId(1), 1),
+                RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
                 TabDisconnected {
                     reason: DisconnectReason::UserRequested,
                 },
@@ -3250,14 +3433,14 @@ fn disconnect_preserves_last_remote_path_for_session_restore(cx: &mut TestAppCon
             window,
             cx,
         );
-        let tab = workspace.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert!(
-            tab.remote.path.is_none(),
+            tab.remote().expect("remote").pane.path.is_none(),
             "live remote path is cleared on disconnect"
         );
         let snapshot = workspace.build_session_snapshot();
         assert_eq!(
-            snapshot.tabs[0].remote_path.as_deref(),
+            snapshot.right_pane.tabs[0].path.as_deref(),
             Some("/home/tester/projects"),
             "session snapshot must keep the last remote path after disconnect"
         );
@@ -3268,11 +3451,11 @@ fn disconnect_preserves_last_remote_path_for_session_restore(cx: &mut TestAppCon
 fn tab_connected_upserts_recents(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3312,10 +3495,10 @@ fn tab_connected_dedupes_recents(cx: &mut TestAppContext) {
 
     // First successful connect.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3333,11 +3516,16 @@ fn tab_connected_dedupes_recents(cx: &mut TestAppContext) {
     // Navigate, disconnect, then connect again with the same host/user/port.
     // Disconnect stashes the last live remote path for reconnect/recents.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab_mut().expect("tab must exist");
-        tab.remote.path = Some(RemotePath::new("/tmp"));
+        workspace
+            .right_tab_mut()
+            .expect("tab must exist")
+            .remote_mut()
+            .expect("remote")
+            .pane
+            .path = Some(RemotePath::new("/tmp"));
         workspace.handle_window_event(
             WindowEvent::TabDisconnected(RemoteScoped::new(
-                RemoteEventScope::new(TabId(1), SessionId(1), 1),
+                RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
                 TabDisconnected {
                     reason: DisconnectReason::UserRequested,
                 },
@@ -3345,11 +3533,11 @@ fn tab_connected_dedupes_recents(cx: &mut TestAppContext) {
             window,
             cx,
         );
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
     // begin_connect bumps session_epoch to 2.
-    let scope = RemoteEventScope::new(TabId(1), SessionId(2), 2);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(2), 2);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3381,11 +3569,11 @@ fn tab_connected_dedupes_recents(cx: &mut TestAppContext) {
 fn remote_dir_loaded_updates_recent_last_remote_path(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3451,11 +3639,11 @@ fn tab_connected_uses_profile_default_remote_path_when_no_restored_target(cx: &m
     });
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), Some(profile_id), window, cx);
+        connect_right_with(workspace, test_settings(), Some(profile_id), window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3470,9 +3658,14 @@ fn tab_connected_uses_profile_default_remote_path_when_no_restored_target(cx: &m
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(
-            tab.remote.path.as_ref().map(|path| path.as_str()),
+            tab.remote()
+                .expect("remote")
+                .pane
+                .path
+                .as_ref()
+                .map(|path| path.as_str()),
             Some("/srv/szbl"),
             "TabConnected must use profile default_remote_path when no restored_target exists"
         );
@@ -3483,19 +3676,20 @@ fn tab_connected_uses_profile_default_remote_path_when_no_restored_target(cx: &m
 fn connect_with_clears_mismatched_restored_target(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab_mut().expect("tab must exist");
-        tab.restored_target = Some(Box::new(RestoredTabTarget {
+        let tab = workspace.right_tab_mut().expect("tab must exist");
+        tab.switch_to_remote("old.example.com", false);
+        tab.remote_mut().expect("remote").restored_target = Some(Box::new(RestoredTabTarget {
             host: "old.example.com".into(),
             port: 22,
             username: "olduser".into(),
             profile_id: None,
             remote_path: Some(RemotePath::new("/stale/old/path")),
         }));
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3510,9 +3704,14 @@ fn connect_with_clears_mismatched_restored_target(cx: &mut TestAppContext) {
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(
-            tab.remote.path.as_ref().map(|path| path.as_str()),
+            tab.remote()
+                .expect("remote")
+                .pane
+                .path
+                .as_ref()
+                .map(|path| path.as_str()),
             Some(TEST_REMOTE_ROOT),
             "connecting to a different endpoint must not inherit stale restored_target path"
         );
@@ -3573,6 +3772,7 @@ fn open_recent_without_profile_prefills_form(cx: &mut TestAppContext) {
     });
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Right, window, cx);
         workspace.open_recent_connection(recent_id, window, cx);
     });
 
@@ -3586,13 +3786,14 @@ fn open_recent_without_profile_prefills_form(cx: &mut TestAppContext) {
         assert_eq!(form.port.value(), "2222");
         assert_eq!(form.username.value(), "alex");
         assert!(form.source_profile_id.is_none());
-        let tab = workspace.state.tabs.active_tab().expect("tab exists");
+        let tab = workspace.right_tab().expect("tab exists");
+        let remote = tab.remote().expect("remote");
         assert!(
-            !matches!(tab.connection, ConnectionState::Connecting { .. }),
+            !matches!(remote.connection, ConnectionState::Connecting { .. }),
             "must not auto-connect without a profile/secret"
         );
         assert_eq!(
-            tab.remote.path.as_ref().map(|path| path.as_str()),
+            remote.pane.path.as_ref().map(|path| path.as_str()),
             Some("/var/www"),
             "last_remote_path must seed tab.remote.path for post-connect nav"
         );
@@ -3645,6 +3846,7 @@ fn open_recent_with_profile_and_keychain_connects(cx: &mut TestAppContext) {
     });
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Right, window, cx);
         // Close any leftover form so open_recent owns the path.
         workspace.connect_form_ui.form = None;
         workspace.open_recent_connection(recent_id, window, cx);
@@ -3668,15 +3870,16 @@ fn open_recent_with_profile_and_keychain_connects(cx: &mut TestAppContext) {
             workspace.connect_form_ui.form.is_none(),
             "form closes when auto-connect succeeds"
         );
-        let tab = workspace.state.tabs.active_tab().expect("tab exists");
+        let tab = workspace.right_tab().expect("tab exists");
+        let remote = tab.remote().expect("remote");
         assert_eq!(tab.title, "profile.example.com");
-        assert_eq!(tab.profile_id, Some(saved_id));
+        assert_eq!(remote.profile_id, Some(saved_id));
         assert!(
-            matches!(tab.connection, ConnectionState::Connecting { .. }),
+            matches!(remote.connection, ConnectionState::Connecting { .. }),
             "tab must enter Connecting after open recent"
         );
         assert_eq!(
-            tab.remote.path.as_ref().map(|path| path.as_str()),
+            remote.pane.path.as_ref().map(|path| path.as_str()),
             Some("/home/deploy"),
             "last_remote_path must seed tab.remote.path on auto-connect"
         );
@@ -3735,6 +3938,7 @@ fn open_recent_with_missing_keychain_password_keeps_form_open(cx: &mut TestAppCo
     });
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Right, window, cx);
         workspace.connect_form_ui.form = None;
         workspace.open_recent_connection(recent_id, window, cx);
     });
@@ -3755,9 +3959,12 @@ fn open_recent_with_missing_keychain_password_keeps_form_open(cx: &mut TestAppCo
             form.password.value().is_empty(),
             "password field empty when Keychain secret missing"
         );
-        let tab = workspace.state.tabs.active_tab().expect("tab exists");
+        let tab = workspace.right_tab().expect("tab exists");
         assert!(
-            !matches!(tab.connection, ConnectionState::Connecting { .. }),
+            !matches!(
+                tab.remote().expect("remote").connection,
+                ConnectionState::Connecting { .. }
+            ),
             "must not enter Connecting with empty password"
         );
     });
@@ -3767,10 +3974,10 @@ fn open_recent_with_missing_keychain_password_keeps_form_open(cx: &mut TestAppCo
 fn drag_local_file_onto_remote_pane_begins_upload(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3818,10 +4025,10 @@ fn drag_local_file_onto_remote_pane_begins_upload(cx: &mut TestAppContext) {
 fn drag_remote_file_onto_local_pane_begins_download(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3868,10 +4075,10 @@ fn drag_remote_file_onto_local_pane_begins_download(cx: &mut TestAppContext) {
 fn transfers_use_the_configured_metadata_policy(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3931,11 +4138,11 @@ fn transfers_use_the_configured_metadata_policy(cx: &mut TestAppContext) {
 fn directory_selection_starts_a_download_plan(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -3952,9 +4159,14 @@ fn directory_selection_starts_a_download_plan(cx: &mut TestAppContext) {
 
     let source = RemotePath::new("/home/tester/project");
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab should exist");
-        tab.local.path = Some(LocalPath::new("/tmp/downloads"));
-        tab.remote.entries = vec![RemoteEntry {
+        workspace
+            .left_tab_mut()
+            .expect("left tab")
+            .local_mut()
+            .expect("local")
+            .path = Some(LocalPath::new("/tmp/downloads"));
+        let right = workspace.right_tab_mut().expect("right tab should exist");
+        right.remote_mut().expect("remote").pane.entries = vec![RemoteEntry {
             name: "project".to_string(),
             path: source.clone(),
             kind: FileKind::Directory,
@@ -3963,7 +4175,7 @@ fn directory_selection_starts_a_download_plan(cx: &mut TestAppContext) {
             modified_at: None,
             link_target: None,
         }];
-        tab.selection.selected_paths = vec![EntryPath::Remote(source.clone())];
+        right.selection.selected_paths = vec![EntryPath::Remote(source.clone())];
         workspace.download_selection(cx);
     });
 
@@ -4007,11 +4219,13 @@ fn connect_and_drain_with(
     settings: ConnectionSettings,
     profile_id: Option<ProfileId>,
 ) {
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.connect_with(settings, profile_id, window, cx);
+    let tab_id = workspace.update_in(cx, |workspace, window, cx| {
+        let tab_id = workspace.right_tab().expect("right tab").id;
+        workspace.connect_tab_with(tab_id, settings, profile_id, window, cx);
+        tab_id
     });
     let _ = channels.command_rx.try_recv();
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(tab_id, SessionId(1), 1);
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -4027,7 +4241,7 @@ fn connect_and_drain_with(
     while channels.command_rx.try_recv().is_ok() {}
 }
 
-/// Complete a pending (re)connect handshake on TabId(1) with the given
+/// Complete a pending (re)connect handshake on the active Right tab with the given
 /// session id/epoch and drain the resulting command.
 fn complete_connect(
     workspace: &Entity<Workspace>,
@@ -4036,7 +4250,10 @@ fn complete_connect(
     session_id: SessionId,
     epoch: u64,
 ) {
-    let scope = RemoteEventScope::new(TabId(1), session_id, epoch);
+    let tab_id = workspace.read_with(cx, |workspace, _| {
+        workspace.right_tab().expect("right tab").id
+    });
+    let scope = RemoteEventScope::new(tab_id, session_id, epoch);
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -4058,9 +4275,9 @@ fn complete_connect(
 fn tab_connection_key_in_cx(workspace: &Workspace, _cx: &App, tab_id: TabId) -> ConnectionKey {
     workspace
         .state
-        .tabs
         .find_tab(tab_id)
-        .and_then(|tab| tab.connection_key.as_deref().cloned())
+        .and_then(|tab| tab.remote())
+        .and_then(|remote| remote.connection_key.as_deref().cloned())
         .expect("tab must hold a captured connection key")
 }
 
@@ -4215,8 +4432,9 @@ fn symlink_edit_uploads_through_to_the_resolved_target(cx: &mut TestAppContext) 
             },
             ..edit_session_fixture(session_id, link_path.clone(), temp_path.clone())
         });
-        let tab = workspace.active_tab_mut().expect("active tab");
+        let tab = workspace.right_tab_mut().expect("right tab");
         tab.selection.selected_paths = vec![EntryPath::Remote(link_path.clone())];
+        workspace.state.focused_slot = PaneSlot::Right;
         cx.refresh_windows();
         (session_id, temp_path)
     });
@@ -4265,8 +4483,9 @@ fn upload_modified_file_is_explicit_and_checks_remote_first(cx: &mut TestAppCont
             },
             ..edit_session_fixture(session_id, remote_path.clone(), temp_path)
         });
-        let tab = workspace.active_tab_mut().expect("active tab");
+        let tab = workspace.right_tab_mut().expect("right tab");
         tab.selection.selected_paths = vec![EntryPath::Remote(remote_path.clone())];
+        workspace.state.focused_slot = PaneSlot::Right;
         cx.refresh_windows();
         session_id
     });
@@ -4331,10 +4550,11 @@ fn edit_metadata_failure_preserves_session_and_temp_directory(cx: &mut TestAppCo
             ..edit_session_fixture(session_id, remote_path.clone(), invalid_temp_path)
         });
         workspace
-            .active_tab_mut()
-            .expect("active tab")
+            .right_tab_mut()
+            .expect("right tab")
             .selection
             .selected_paths = vec![EntryPath::Remote(remote_path)];
+        workspace.state.focused_slot = PaneSlot::Right;
         workspace.upload_selected_edit(cx);
         session_id
     });
@@ -4476,7 +4696,7 @@ fn closing_tab_clears_its_large_edit_confirmation(cx: &mut TestAppContext) {
         );
     });
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.close_tab_by_id(TabId(1), window, cx);
+        workspace.close_tab_by_id(DEFAULT_REMOTE_TAB_ID, window, cx);
     });
 
     workspace.read_with(&cx, |workspace, _| {
@@ -4502,7 +4722,8 @@ fn closing_another_tab_preserves_large_edit_confirmation(cx: &mut TestAppContext
     });
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.open_new_tab(window, cx);
-        workspace.close_tab_by_id(TabId(2), window, cx);
+        let new_tab_id = workspace.left_tab().expect("new tab").id;
+        workspace.close_tab_by_id(new_tab_id, window, cx);
     });
 
     workspace.read_with(&cx, |workspace, _| {
@@ -4511,7 +4732,7 @@ fn closing_another_tab_preserves_large_edit_confirmation(cx: &mut TestAppContext
             .large_edit_confirm
             .as_ref()
             .expect("closing another tab must preserve the confirmation");
-        assert_eq!(pending.tab_id, TabId(1));
+        assert_eq!(pending.tab_id, DEFAULT_REMOTE_TAB_ID);
     });
 }
 
@@ -4603,10 +4824,10 @@ fn confirm_large_edit_uses_refreshed_epoch_after_reconnect(cx: &mut TestAppConte
     // would correctly defer the edit; here we test the refreshed-epoch
     // dispatch once reconnected).
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
-    let reconnect_scope = RemoteEventScope::new(TabId(1), SessionId(2), 2);
+    let reconnect_scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(2), 2);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -4623,8 +4844,7 @@ fn confirm_large_edit_uses_refreshed_epoch_after_reconnect(cx: &mut TestAppConte
     let live_epoch = workspace.read_with(&cx, |workspace, _| {
         workspace
             .state
-            .tabs
-            .find_tab(TabId(1))
+            .find_tab(DEFAULT_REMOTE_TAB_ID)
             .expect("tab exists")
             .session_epoch
     });
@@ -4657,8 +4877,8 @@ fn open_remote_file_starts_edit(cx: &mut TestAppContext) {
 
     let file_path = RemotePath::new("/home/tester/notes.txt");
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab");
-        tab.remote.entries = vec![RemoteEntry {
+        let tab = workspace.right_tab_mut().expect("right tab");
+        tab.remote_mut().expect("remote").pane.entries = vec![RemoteEntry {
             name: "notes.txt".to_string(),
             path: file_path.clone(),
             kind: FileKind::File,
@@ -4670,7 +4890,7 @@ fn open_remote_file_starts_edit(cx: &mut TestAppContext) {
         tab.selection.selected_paths = vec![EntryPath::Remote(file_path.clone())];
         // Opening a remote file (Enter, double-click or the pane context menu)
         // resolves through the focused pane's selection.
-        workspace.focus_pane(PaneSide::Remote, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
         workspace.open_selected_entry(window, cx);
     });
 
@@ -4707,8 +4927,8 @@ fn open_remote_directory_navigates_instead_of_editing(cx: &mut TestAppContext) {
 
     let dir_path = RemotePath::new("/home/tester/project");
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab");
-        tab.remote.entries = vec![RemoteEntry {
+        let tab = workspace.right_tab_mut().expect("right tab");
+        tab.remote_mut().expect("remote").pane.entries = vec![RemoteEntry {
             name: "project".to_string(),
             path: dir_path.clone(),
             kind: FileKind::Directory,
@@ -4718,7 +4938,7 @@ fn open_remote_directory_navigates_instead_of_editing(cx: &mut TestAppContext) {
             link_target: None,
         }];
         tab.selection.selected_paths = vec![EntryPath::Remote(dir_path.clone())];
-        workspace.focus_pane(PaneSide::Remote, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
         workspace.open_selected_entry(window, cx);
     });
 
@@ -4735,9 +4955,9 @@ fn open_remote_directory_navigates_instead_of_editing(cx: &mut TestAppContext) {
                 .is_none(),
             "opening a directory must not register an edit session"
         );
-        let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.right_tab().expect("right tab");
         assert_eq!(
-            tab.remote.path.as_ref(),
+            tab.remote().expect("remote").pane.path.as_ref(),
             Some(&dir_path),
             "opening a directory navigates into it"
         );
@@ -5145,7 +5365,7 @@ fn saved_profile_host_change_does_not_hit_old_connections_edit(cx: &mut TestAppC
     // A live edit from the old-host connection.
     let remote_path = RemotePath::new("/srv/config.json");
     let old_key = workspace.update(&mut cx, |workspace, cx| {
-        let key = tab_connection_key_in_cx(workspace, cx, TabId(1));
+        let key = tab_connection_key_in_cx(workspace, cx, DEFAULT_REMOTE_TAB_ID);
         assert!(
             matches!(key.identity, ConnectionPoolIdentity::Saved(_)),
             "a saved-profile connection must capture a Saved identity"
@@ -5177,7 +5397,8 @@ fn saved_profile_host_change_does_not_hit_old_connections_edit(cx: &mut TestAppC
             route: macsftp_core::ResolvedConnectionRoute::Direct,
         };
         save_settings_fixture(cx, ProfileId(1), "Prod", &updated_profile_settings);
-        workspace.connect_with(
+        connect_right_with(
+            workspace,
             ConnectionSettings {
                 host: "new.example.com".into(),
                 port: 22,
@@ -5208,7 +5429,7 @@ fn saved_profile_host_change_does_not_hit_old_connections_edit(cx: &mut TestAppC
         let store = &cx.resources().edit_sessions;
         let reconnected = store
             .find_active(
-                &tab_connection_key_in_cx(workspace, cx, TabId(1)),
+                &tab_connection_key_in_cx(workspace, cx, DEFAULT_REMOTE_TAB_ID),
                 &remote_path,
             )
             .expect("the reconnected tab must open a fresh edit");
@@ -5235,7 +5456,7 @@ fn reconnect_same_target_reuses_edit_session_for_upload(cx: &mut TestAppContext)
     // Reconnect without changing host/user/auth: the epoch bumps but the
     // captured ConnectionKey is identical.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     while channels.command_rx.try_recv().is_ok() {}
     complete_connect(&workspace, &mut cx, &channels, SessionId(2), 2);
@@ -5283,7 +5504,7 @@ fn reconnect_same_target_reuses_edit_session_for_upload(cx: &mut TestAppContext)
 fn older_directory_result_does_not_replace_a_newer_requested_path(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
@@ -5305,8 +5526,8 @@ fn older_directory_result_does_not_replace_a_newer_requested_path(cx: &mut TestA
     let older_path = RemotePath::new("/home/tester/older");
     let newer_path = RemotePath::new("/home/tester/newer");
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        workspace.request_remote_directory(TabId(1), older_path.clone(), cx);
-        workspace.request_remote_directory(TabId(1), newer_path.clone(), cx);
+        workspace.request_remote_directory(DEFAULT_REMOTE_TAB_ID, older_path.clone(), cx);
+        workspace.request_remote_directory(DEFAULT_REMOTE_TAB_ID, newer_path.clone(), cx);
     });
     let _ = channels.command_rx.try_recv();
     let _ = channels.command_rx.try_recv();
@@ -5334,13 +5555,14 @@ fn older_directory_result_does_not_replace_a_newer_requested_path(cx: &mut TestA
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
-        assert_eq!(tab.remote.path.as_ref(), Some(&newer_path));
+        let tab = workspace.right_tab().expect("tab must exist");
+        let remote = tab.remote().expect("remote");
+        assert_eq!(remote.pane.path.as_ref(), Some(&newer_path));
         assert!(
-            tab.remote.entries.is_empty(),
+            remote.pane.entries.is_empty(),
             "stale listing must be ignored"
         );
-        assert!(tab.remote.is_refreshing, "newer request is still loading");
+        assert!(remote.pane.is_refreshing, "newer request is still loading");
     });
 }
 
@@ -5348,11 +5570,11 @@ fn older_directory_result_does_not_replace_a_newer_requested_path(cx: &mut TestA
 fn current_directory_failure_shows_recoverable_pane_error(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -5369,7 +5591,7 @@ fn current_directory_failure_shows_recoverable_pane_error(cx: &mut TestAppContex
 
     let missing_path = RemotePath::new("/home/tester/missing");
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        workspace.request_remote_directory(TabId(1), missing_path.clone(), cx);
+        workspace.request_remote_directory(DEFAULT_REMOTE_TAB_ID, missing_path.clone(), cx);
     });
     let _ = channels.command_rx.try_recv();
 
@@ -5394,27 +5616,30 @@ fn current_directory_failure_shows_recoverable_pane_error(cx: &mut TestAppContex
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
-        assert_eq!(tab.remote.path.as_ref(), Some(&missing_path));
-        assert!(!tab.remote.is_refreshing);
+        let tab = workspace.right_tab().expect("tab must exist");
+        let remote = tab.remote().expect("remote");
+        assert_eq!(remote.pane.path.as_ref(), Some(&missing_path));
+        assert!(!remote.pane.is_refreshing);
         assert_eq!(
-            tab.remote.error.as_ref().map(|error| error.code),
+            remote.pane.error.as_ref().map(|error| error.code),
             Some(ErrorCode::NotFound)
         );
     });
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focused_side = PaneSide::Remote;
+        workspace.state.focused_slot = PaneSlot::Right;
         workspace.refresh_focused_pane(window, cx);
     });
     assert!(matches!(
         channels.command_rx.try_recv(),
-        Ok(AppCommand::ReadRemoteDir { tab_id: TabId(1), path }) if path == missing_path
+        Ok(AppCommand::ReadRemoteDir { tab_id, path })
+            if tab_id == DEFAULT_REMOTE_TAB_ID && path == missing_path
     ));
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
-        assert!(tab.remote.is_refreshing);
-        assert!(tab.remote.error.is_none(), "retry clears the pane error");
+        let tab = workspace.right_tab().expect("tab must exist");
+        let remote = tab.remote().expect("remote");
+        assert!(remote.pane.is_refreshing);
+        assert!(remote.pane.error.is_none(), "retry clears the pane error");
     });
 }
 
@@ -5422,11 +5647,11 @@ fn current_directory_failure_shows_recoverable_pane_error(cx: &mut TestAppContex
 fn remote_listing_applies_the_tab_sort(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -5484,9 +5709,11 @@ fn remote_listing_applies_the_tab_sort(cx: &mut TestAppContext) {
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         let names: Vec<&str> = tab
-            .remote
+            .remote()
+            .expect("remote")
+            .pane
             .entries
             .iter()
             .map(|entry| entry.name.as_str())
@@ -5503,11 +5730,13 @@ fn connect_and_land_on_root(
     cx: &mut VisualTestContext,
     channels: &BridgeChannels,
 ) -> RemoteEventScope {
-    workspace.update_in(cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+    let tab_id = workspace.update_in(cx, |workspace, window, cx| {
+        let tab_id = workspace.right_tab().expect("right tab").id;
+        workspace.connect_tab_with(tab_id, test_settings(), None, window, cx);
+        tab_id
     });
     let _ = channels.command_rx.try_recv();
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(tab_id, SessionId(1), 1);
     workspace.update_in(cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -5711,11 +5940,12 @@ fn navigate_back_restores_previous_local_path(cx: &mut TestAppContext) {
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
         // Seed current path without history (same as open_new_tab / refresh).
-        workspace.set_local_path(parent.clone(), window, cx);
+        set_left_local_path(workspace, parent.clone(), window, cx);
         assert_eq!(
             workspace
-                .active_tab()
-                .and_then(|tab| tab.local.path.clone())
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .and_then(|local| local.path.clone())
                 .as_ref()
                 .map(LocalPath::as_str),
             Some(parent.as_str())
@@ -5724,33 +5954,35 @@ fn navigate_back_restores_previous_local_path(cx: &mut TestAppContext) {
         workspace.navigate_pane_local(child.clone(), HistoryOp::Push, window, cx);
         assert_eq!(
             workspace
-                .active_tab()
-                .and_then(|tab| tab.local.path.clone())
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .and_then(|local| local.path.clone())
                 .as_ref()
                 .map(LocalPath::as_str),
             Some(child.as_str())
         );
         assert!(
-            workspace.pane_can_navigate_back(PaneSide::Local),
+            workspace.pane_can_navigate_back(PaneSlot::Left),
             "push must enable back"
         );
         assert!(
-            !workspace.pane_can_navigate_forward(PaneSide::Local),
+            !workspace.pane_can_navigate_forward(PaneSlot::Left),
             "push clears forward"
         );
 
         workspace.navigate_pane_local(LocalPath::new(String::new()), HistoryOp::Back, window, cx);
         assert_eq!(
             workspace
-                .active_tab()
-                .and_then(|tab| tab.local.path.clone())
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .and_then(|local| local.path.clone())
                 .as_ref()
                 .map(LocalPath::as_str),
             Some(parent.as_str()),
             "back restores parent"
         );
         assert!(
-            workspace.pane_can_navigate_forward(PaneSide::Local),
+            workspace.pane_can_navigate_forward(PaneSlot::Left),
             "back enables forward"
         );
 
@@ -5762,8 +5994,9 @@ fn navigate_back_restores_previous_local_path(cx: &mut TestAppContext) {
         );
         assert_eq!(
             workspace
-                .active_tab()
-                .and_then(|tab| tab.local.path.clone())
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .and_then(|local| local.path.clone())
                 .as_ref()
                 .map(LocalPath::as_str),
             Some(child.as_str()),
@@ -5773,15 +6006,16 @@ fn navigate_back_restores_previous_local_path(cx: &mut TestAppContext) {
 
     // Keyboard action path (cmd-[).
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focused_side = PaneSide::Local;
+        workspace.state.focused_slot = PaneSlot::Left;
         workspace.navigate_pane_local(child.clone(), HistoryOp::Push, window, cx);
     });
     cx.dispatch_action(NavigateBack);
     workspace.read_with(&cx, |workspace, _| {
         assert_eq!(
             workspace
-                .active_tab()
-                .and_then(|tab| tab.local.path.as_ref().map(LocalPath::as_str)),
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .and_then(|local| local.path.as_ref().map(LocalPath::as_str)),
             Some(parent.as_str()),
             "NavigateBack action restores previous local path"
         );
@@ -5789,10 +6023,10 @@ fn navigate_back_restores_previous_local_path(cx: &mut TestAppContext) {
 
     // Refresh must not push history.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focused_side = PaneSide::Local;
-        let back_len_before = workspace.active_tab().expect("tab").nav.local.back.len();
+        workspace.state.focused_slot = PaneSlot::Left;
+        let back_len_before = workspace.left_tab().expect("tab").nav.back.len();
         workspace.refresh_focused_pane(window, cx);
-        let back_len_after = workspace.active_tab().expect("tab").nav.local.back.len();
+        let back_len_after = workspace.left_tab().expect("tab").nav.back.len();
         assert_eq!(
             back_len_before, back_len_after,
             "refresh must not push history"
@@ -5801,11 +6035,11 @@ fn navigate_back_restores_previous_local_path(cx: &mut TestAppContext) {
 
     // Closing the tab drops its nav state with it (no side table left).
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab_id = workspace.active_tab().expect("tab").id;
-        assert!(workspace.state.tabs.find_tab(tab_id).is_some());
+        let tab_id = workspace.left_tab().expect("tab").id;
+        assert!(workspace.state.find_tab(tab_id).is_some());
         workspace.close_tab_by_id(tab_id, window, cx);
         assert!(
-            workspace.state.tabs.find_tab(tab_id).is_none(),
+            workspace.state.find_tab(tab_id).is_none(),
             "close_tab must remove the tab owning the nav state"
         );
     });
@@ -5822,8 +6056,8 @@ fn go_to_path_navigates_local_with_push_history(cx: &mut TestAppContext) {
     let child = LocalPath::new(child_dir.to_string_lossy().into_owned());
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.set_local_path(parent.clone(), window, cx);
-        workspace.focused_side = PaneSide::Local;
+        set_left_local_path(workspace, parent.clone(), window, cx);
+        workspace.state.focused_slot = PaneSlot::Left;
         workspace.open_go_to_path(window, cx);
         assert!(workspace.go_to_path.open);
         workspace.go_to_path.input.set_value(child.as_str());
@@ -5831,13 +6065,14 @@ fn go_to_path_navigates_local_with_push_history(cx: &mut TestAppContext) {
         assert!(!workspace.go_to_path.open);
         assert_eq!(
             workspace
-                .active_tab()
-                .and_then(|tab| tab.local.path.as_ref().map(LocalPath::as_str)),
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .and_then(|local| local.path.as_ref().map(LocalPath::as_str)),
             Some(child.as_str()),
             "submit_go_to_path must navigate to entered local path"
         );
         assert!(
-            workspace.pane_can_navigate_back(PaneSide::Local),
+            workspace.pane_can_navigate_back(PaneSlot::Left),
             "go to path must push history"
         );
     });
@@ -5860,8 +6095,9 @@ fn go_to_path_navigates_local_with_push_history(cx: &mut TestAppContext) {
         );
         assert_eq!(
             workspace
-                .active_tab()
-                .and_then(|tab| tab.local.path.as_ref().map(LocalPath::as_str)),
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .and_then(|local| local.path.as_ref().map(LocalPath::as_str)),
             Some(child.as_str()),
             "failed go to path must not change current path"
         );
@@ -5913,8 +6149,9 @@ fn go_to_path_navigates_local_with_push_history(cx: &mut TestAppContext) {
         );
         assert_eq!(
             workspace
-                .active_tab()
-                .and_then(|tab| tab.local.path.as_ref().map(LocalPath::as_str)),
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .and_then(|local| local.path.as_ref().map(LocalPath::as_str)),
             Some(child.as_str()),
             "file path must not navigate"
         );
@@ -5935,17 +6172,17 @@ fn navigate_clears_type_to_filter_query(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, parent);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focused_side = PaneSide::Local;
-        workspace.local.filter.query = "alpha".into();
-        workspace.local.filter.explicit_focus = true;
-        assert_eq!(workspace.entry_count(PaneSide::Local, cx), 1);
+        workspace.state.focused_slot = PaneSlot::Left;
+        workspace.left.filter.query = "alpha".into();
+        workspace.left.filter.explicit_focus = true;
+        assert_eq!(workspace.entry_count(PaneSlot::Left), 1);
         workspace.navigate_pane_local(child, HistoryOp::Push, window, cx);
         assert!(
-            workspace.local.filter.query.is_empty(),
+            workspace.left.filter.query.is_empty(),
             "navigate must clear filter query"
         );
         assert!(
-            !workspace.local.filter.explicit_focus,
+            !workspace.left.filter.explicit_focus,
             "navigate must clear filter focus"
         );
     });
@@ -5957,11 +6194,11 @@ fn navigate_clears_type_to_filter_query(cx: &mut TestAppContext) {
 fn go_to_path_remote_requests_directory_with_push(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -5990,7 +6227,7 @@ fn go_to_path_remote_requests_directory_with_push(cx: &mut TestAppContext) {
             cx,
         );
 
-        workspace.focused_side = PaneSide::Remote;
+        workspace.state.focused_slot = PaneSlot::Right;
         workspace.open_go_to_path(window, cx);
         workspace
             .go_to_path
@@ -5999,15 +6236,15 @@ fn go_to_path_remote_requests_directory_with_push(cx: &mut TestAppContext) {
         workspace.submit_go_to_path(window, cx);
         assert!(!workspace.go_to_path.open);
         assert!(
-            workspace.pane_can_navigate_back(PaneSide::Remote),
+            workspace.pane_can_navigate_back(PaneSlot::Right),
             "remote go to path must push history"
         );
     });
 
     assert!(matches!(
         channels.command_rx.try_recv(),
-        Ok(AppCommand::ReadRemoteDir { tab_id: TabId(1), path })
-            if path.as_str() == format!("{TEST_REMOTE_ROOT}/docs")
+        Ok(AppCommand::ReadRemoteDir { tab_id, path })
+            if tab_id == DEFAULT_REMOTE_TAB_ID && path.as_str() == format!("{TEST_REMOTE_ROOT}/docs")
     ));
 }
 
@@ -6015,11 +6252,11 @@ fn go_to_path_remote_requests_directory_with_push(cx: &mut TestAppContext) {
 fn remote_navigation_and_refresh_keep_the_previous_listing_visible(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -6055,18 +6292,20 @@ fn remote_navigation_and_refresh_keep_the_previous_listing_visible(cx: &mut Test
             window,
             cx,
         );
-        workspace.focused_side = PaneSide::Remote;
-        workspace.open_entry_at(PaneSide::Remote, 0, window, cx);
+        workspace.state.focused_slot = PaneSlot::Right;
+        workspace.open_entry_at(PaneSlot::Right, 0, window, cx);
     });
     assert!(matches!(
         channels.command_rx.try_recv(),
-        Ok(AppCommand::ReadRemoteDir { tab_id: TabId(1), path }) if path == child_path
+        Ok(AppCommand::ReadRemoteDir { tab_id, path })
+            if tab_id == DEFAULT_REMOTE_TAB_ID && path == child_path
     ));
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
-        assert_eq!(tab.remote.path.as_ref(), Some(&child_path));
-        assert_eq!(tab.remote.entries.len(), 1);
-        assert!(tab.remote.is_refreshing);
+        let tab = workspace.right_tab().expect("tab must exist");
+        let remote = tab.remote().expect("remote");
+        assert_eq!(remote.pane.path.as_ref(), Some(&child_path));
+        assert_eq!(remote.pane.entries.len(), 1);
+        assert!(remote.pane.is_refreshing);
     });
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
@@ -6074,8 +6313,8 @@ fn remote_navigation_and_refresh_keep_the_previous_listing_visible(cx: &mut Test
     });
     assert!(matches!(
         channels.command_rx.try_recv(),
-        Ok(AppCommand::ReadRemoteDir { tab_id: TabId(1), path })
-            if path == RemotePath::new(TEST_REMOTE_ROOT)
+        Ok(AppCommand::ReadRemoteDir { tab_id, path })
+            if tab_id == DEFAULT_REMOTE_TAB_ID && path == RemotePath::new(TEST_REMOTE_ROOT)
     ));
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
@@ -6083,8 +6322,8 @@ fn remote_navigation_and_refresh_keep_the_previous_listing_visible(cx: &mut Test
     });
     assert!(matches!(
         channels.command_rx.try_recv(),
-        Ok(AppCommand::ReadRemoteDir { tab_id: TabId(1), path })
-            if path == RemotePath::new(TEST_REMOTE_ROOT)
+        Ok(AppCommand::ReadRemoteDir { tab_id, path })
+            if tab_id == DEFAULT_REMOTE_TAB_ID && path == RemotePath::new(TEST_REMOTE_ROOT)
     ));
 }
 
@@ -6095,8 +6334,8 @@ fn remote_symlink_entry_is_resolved_on_open_instead_of_edited(cx: &mut TestAppCo
 
     let link_path = RemotePath::new("/home/tester/latest");
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab");
-        tab.remote.entries = vec![RemoteEntry {
+        let tab = workspace.right_tab_mut().expect("right tab");
+        tab.remote_mut().expect("remote").pane.entries = vec![RemoteEntry {
             name: "latest".to_string(),
             path: link_path.clone(),
             kind: FileKind::Symlink,
@@ -6106,7 +6345,7 @@ fn remote_symlink_entry_is_resolved_on_open_instead_of_edited(cx: &mut TestAppCo
             link_target: None,
         }];
         tab.selection.selected_paths = vec![EntryPath::Remote(link_path.clone())];
-        workspace.focus_pane(PaneSide::Remote, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
         workspace.open_selected_entry(window, cx);
     });
 
@@ -6114,10 +6353,10 @@ fn remote_symlink_entry_is_resolved_on_open_instead_of_edited(cx: &mut TestAppCo
         matches!(
             channels.command_rx.try_recv(),
             Ok(AppCommand::ResolveRemoteEntry {
-                tab_id: TabId(1),
+                tab_id,
                 session_epoch: 1,
                 path,
-            }) if path == link_path
+            }) if tab_id == DEFAULT_REMOTE_TAB_ID && path == link_path
         ),
         "a link must be resolved by the actor, not guessed from the listing"
     );
@@ -6138,7 +6377,7 @@ fn resolved_remote_directory_link_navigates_by_its_listed_path(cx: &mut TestAppC
     connect_and_drain(&workspace, &mut cx, &channels);
 
     let link_path = RemotePath::new("/home/tester/latest");
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::RemoteEntryResolved(RemoteScoped::new(
@@ -6159,11 +6398,15 @@ fn resolved_remote_directory_link_navigates_by_its_listed_path(cx: &mut TestAppC
 
     assert!(matches!(
         channels.command_rx.try_recv(),
-        Ok(AppCommand::ReadRemoteDir { tab_id: TabId(1), path }) if path == link_path
+        Ok(AppCommand::ReadRemoteDir { tab_id, path })
+            if tab_id == DEFAULT_REMOTE_TAB_ID && path == link_path
     ));
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
-        assert_eq!(tab.remote.path.as_ref(), Some(&link_path));
+        let tab = workspace.right_tab().expect("tab must exist");
+        assert_eq!(
+            tab.remote().expect("remote").pane.path.as_ref(),
+            Some(&link_path)
+        );
     });
 }
 
@@ -6174,7 +6417,7 @@ fn resolved_remote_file_link_edits_the_write_through_target(cx: &mut TestAppCont
 
     let link_path = RemotePath::new("/home/tester/latest.txt");
     let target_path = RemotePath::new("/home/tester/releases/2.txt");
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::RemoteEntryResolved(RemoteScoped::new(
@@ -6223,11 +6466,16 @@ fn remote_entry_resolution_is_dropped_when_the_pane_moved_on(cx: &mut TestAppCon
     connect_and_drain(&workspace, &mut cx, &channels);
 
     let link_path = RemotePath::new("/home/tester/latest");
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         // The pane has navigated into a different directory since the request.
-        workspace.active_tab_mut().expect("active tab").remote.path =
-            Some(RemotePath::new("/home/tester/archive"));
+        workspace
+            .right_tab_mut()
+            .expect("right tab")
+            .remote_mut()
+            .expect("remote")
+            .pane
+            .path = Some(RemotePath::new("/home/tester/archive"));
         workspace.handle_window_event(
             WindowEvent::RemoteEntryResolved(RemoteScoped::new(
                 scope,
@@ -6249,9 +6497,9 @@ fn remote_entry_resolution_is_dropped_when_the_pane_moved_on(cx: &mut TestAppCon
         "a resolution for a directory the pane left must not navigate"
     );
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(
-            tab.remote.path.as_ref(),
+            tab.remote().expect("remote").pane.path.as_ref(),
             Some(&RemotePath::new("/home/tester/archive")),
             "the newer navigation wins"
         );
@@ -6263,29 +6511,31 @@ fn remote_entry_resolution_for_a_non_active_tab_is_ignored(cx: &mut TestAppConte
     let (workspace, mut cx, channels) = init_workspace(cx);
     connect_and_drain(&workspace, &mut cx, &channels);
 
+    let second_id = TabId(99);
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        // A second, genuinely connected tab that is not the active one. Both
+        // A second, genuinely connected tab in Right that is not active. Both
         // tabs pass the core scope guard, so this exercises the app's
-        // active-tab check rather than the stale-event guard.
-        let mut second = TabState::new(TabId(2), "second");
+        // visible-active-tab check rather than the stale-event guard.
+        let mut second = PaneTabState::new_remote(second_id, "second", false);
         second.session_epoch = 1;
-        second.connection = ConnectionState::Connected {
+        let remote = second.remote_mut().expect("remote");
+        remote.connection = ConnectionState::Connected {
             session_id: SessionId(2),
             session_epoch: 1,
             connected_at: Timestamp::from_secs_since_epoch(1),
         };
-        second.remote.path = Some(RemotePath::new("/srv/other"));
-        workspace.state.tabs.open_tab(second);
-        assert!(workspace.state.tabs.activate_tab(TabId(1)));
+        remote.pane.path = Some(RemotePath::new("/srv/other"));
+        workspace.state.right.open_tab(second);
+        assert!(workspace.state.right.activate_tab(DEFAULT_REMOTE_TAB_ID));
         workspace.begin_link_check(
-            TabId(2),
+            second_id,
             EntryPath::Remote(RemotePath::new("/srv/other/latest")),
             Some(1),
             cx,
         );
     });
 
-    let scope = RemoteEventScope::new(TabId(2), SessionId(2), 1);
+    let scope = RemoteEventScope::new(second_id, SessionId(2), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::RemoteEntryResolved(RemoteScoped::new(
@@ -6308,14 +6558,14 @@ fn remote_entry_resolution_for_a_non_active_tab_is_ignored(cx: &mut TestAppConte
         "the active tab must not navigate for another tab's resolution"
     );
     workspace.read_with(&cx, |workspace, _| {
-        let active = workspace.state.tabs.active_tab().expect("active tab");
+        let active = workspace.right_tab().expect("active tab");
         assert_eq!(
-            active.remote.path.as_ref(),
+            active.remote().expect("remote").pane.path.as_ref(),
             Some(&RemotePath::new(TEST_REMOTE_ROOT))
         );
-        let second = workspace.state.tabs.find_tab(TabId(2)).expect("second tab");
+        let second = workspace.state.find_tab(second_id).expect("second tab");
         assert_eq!(
-            second.remote.path.as_ref(),
+            second.remote().expect("remote").pane.path.as_ref(),
             Some(&RemotePath::new("/srv/other")),
             "the other tab keeps its own path"
         );
@@ -6334,16 +6584,26 @@ fn dropped_entry_resolution_clears_the_pending_check_status(cx: &mut TestAppCont
 
     let link_path = RemotePath::new("/home/tester/latest");
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        workspace.begin_link_check(TabId(1), EntryPath::Remote(link_path.clone()), Some(1), cx);
+        workspace.begin_link_check(
+            DEFAULT_REMOTE_TAB_ID,
+            EntryPath::Remote(link_path.clone()),
+            Some(1),
+            cx,
+        );
     });
 
     // The pane left while the actor was still resolving.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.active_tab_mut().expect("active tab").remote.path =
-            Some(RemotePath::new("/home/tester/archive"));
+        workspace
+            .right_tab_mut()
+            .expect("right tab")
+            .remote_mut()
+            .expect("remote")
+            .pane
+            .path = Some(RemotePath::new("/home/tester/archive"));
         workspace.handle_window_event(
             WindowEvent::RemoteEntryResolved(RemoteScoped::new(
-                RemoteEventScope::new(TabId(1), SessionId(1), 1),
+                RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
                 RemoteEntryResolution {
                     path: link_path,
                     kind: FileKind::Directory,
@@ -6419,16 +6679,18 @@ fn cancelled_local_link_check_clears_its_status(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, base.clone());
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.left_tab().expect("left tab");
         let index = tab
-            .local
+            .local()
+            .expect("local")
             .entries
             .iter()
             .position(|entry| entry.path.as_str() == link.to_string_lossy())
             .expect("link is listed");
-        workspace.open_entry_at(PaneSide::Local, index, window, cx);
+        workspace.open_entry_at(PaneSlot::Left, index, window, cx);
         // Leave the link's directory before the background stat completes.
-        workspace.set_local_path(
+        set_left_local_path(
+            workspace,
             LocalPath::new(target.to_string_lossy().into_owned()),
             window,
             cx,
@@ -6442,9 +6704,13 @@ fn cancelled_local_link_check_clears_its_status(cx: &mut TestAppContext) {
             None,
             "a discarded local link result must clear its pending status"
         );
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.left_tab().expect("tab must exist");
         assert_eq!(
-            tab.local.path.as_ref().map(LocalPath::as_str),
+            tab.local()
+                .expect("local")
+                .path
+                .as_ref()
+                .map(LocalPath::as_str),
             Some(target.to_string_lossy().as_ref()),
             "the pane stays where the user navigated, not the late link result"
         );
@@ -6456,13 +6722,10 @@ fn stale_epoch_entry_resolution_is_dropped_by_the_state_guard(cx: &mut TestAppCo
     let (workspace, mut cx, channels) = init_workspace(cx);
     connect_and_drain(&workspace, &mut cx, &channels);
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         // Reconnect: the tab's epoch moves past the event's scope.
-        workspace
-            .active_tab_mut()
-            .expect("active tab")
-            .session_epoch = 2;
+        workspace.right_tab_mut().expect("right tab").session_epoch = 2;
         workspace.handle_window_event(
             WindowEvent::RemoteEntryResolved(RemoteScoped::new(
                 scope,
@@ -6677,12 +6940,17 @@ fn refresh_does_not_resync_a_write_through_session_baseline(cx: &mut TestAppCont
         });
     });
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         // The listing reports the link's own lstat values (small, different
         // mtime). They must not overwrite the target's baseline.
-        workspace.active_tab_mut().expect("active tab").remote.path =
-            Some(RemotePath::new(TEST_REMOTE_ROOT));
+        workspace
+            .right_tab_mut()
+            .expect("right tab")
+            .remote_mut()
+            .expect("remote")
+            .pane
+            .path = Some(RemotePath::new(TEST_REMOTE_ROOT));
         workspace.handle_window_event(
             WindowEvent::RemoteDirLoaded(RemoteScoped::new(
                 scope,
@@ -6728,10 +6996,15 @@ fn entry_resolve_routing_failure_clears_its_pending_check(cx: &mut TestAppContex
 
     let link_path = RemotePath::new("/home/tester/latest");
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.begin_link_check(TabId(1), EntryPath::Remote(link_path.clone()), Some(1), cx);
+        workspace.begin_link_check(
+            DEFAULT_REMOTE_TAB_ID,
+            EntryPath::Remote(link_path.clone()),
+            Some(1),
+            cx,
+        );
         workspace.handle_window_event(
             WindowEvent::RemoteEntryResolveFailed(macsftp_core::RemoteEntryResolveFailure {
-                tab_id: TabId(1),
+                tab_id: DEFAULT_REMOTE_TAB_ID,
                 session_epoch: 1,
                 path: link_path.clone(),
                 error: UserFacingError::new(
@@ -6753,7 +7026,7 @@ fn entry_resolve_routing_failure_clears_its_pending_check(cx: &mut TestAppContex
         );
         assert!(
             !workspace.link_check_is_current(
-                TabId(1),
+                DEFAULT_REMOTE_TAB_ID,
                 &EntryPath::Remote(link_path.clone()),
                 Some(1)
             ),
@@ -6816,7 +7089,7 @@ fn unresolved_remote_link_reports_an_error_without_moving_the_pane(cx: &mut Test
     connect_and_drain(&workspace, &mut cx, &channels);
 
     let link_path = RemotePath::new("/home/tester/broken");
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::RemoteEntryResolved(RemoteScoped::new(
@@ -6847,9 +7120,9 @@ fn unresolved_remote_link_reports_an_error_without_moving_the_pane(cx: &mut Test
                 .is_some_and(|message| message.contains("Server Link Unavailable")),
             "the failure must be visible in the status bar"
         );
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(
-            tab.remote.path.as_ref(),
+            tab.remote().expect("remote").pane.path.as_ref(),
             Some(&RemotePath::new(TEST_REMOTE_ROOT)),
             "a broken link must not navigate the pane"
         );
@@ -6863,7 +7136,7 @@ fn disconnect_event_clears_remote_pane_and_expires_modal(cx: &mut TestAppContext
     let _prompt = connect_and_prompt(&workspace, &mut cx);
     let _ = channels.command_rx.try_recv();
 
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabDisconnected(RemoteScoped::new(
@@ -6878,14 +7151,15 @@ fn disconnect_event_clears_remote_pane_and_expires_modal(cx: &mut TestAppContext
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
+        let remote = tab.remote().expect("remote");
         assert_eq!(
-            tab.connection,
+            remote.connection,
             ConnectionState::Disconnected {
                 reason: DisconnectReason::ConnectionLost,
             }
         );
-        assert!(tab.remote.entries.is_empty());
+        assert!(remote.pane.entries.is_empty());
         assert!(
             workspace.state.modals.active.is_empty(),
             "host key modal must expire when its session disconnects"
@@ -6897,9 +7171,10 @@ fn disconnect_event_clears_remote_pane_and_expires_modal(cx: &mut TestAppContext
 fn request_connect_opens_form_then_reuses_session_credentials(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
 
-    // First connect request: no credentials yet — the form opens
+    // First connect request on Right: no credentials yet — the form opens
     // and no command is sent.
     workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Right, window, cx);
         workspace.request_connect(window, cx);
     });
     workspace.read_with(&cx, |workspace, _| {
@@ -6938,14 +7213,17 @@ fn request_connect_opens_form_then_reuses_session_credentials(cx: &mut TestAppCo
             workspace.connect_form_ui.form.is_none(),
             "form closes on submit"
         );
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert_eq!(tab.title, "server.example.com");
-        assert!(matches!(tab.connection, ConnectionState::Connecting { .. }));
+        assert!(matches!(
+            tab.remote().expect("remote").connection,
+            ConnectionState::Connecting { .. }
+        ));
     });
 
     // Simulate a disconnect, then reconnect: credentials are reused
     // without reopening the form.
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabDisconnected(RemoteScoped::new(
@@ -7837,7 +8115,7 @@ fn escape_closes_connect_form(cx: &mut TestAppContext) {
 fn host_key_mismatch_fails_tab_and_blocks(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
@@ -7845,7 +8123,7 @@ fn host_key_mismatch_fails_tab_and_blocks(cx: &mut TestAppContext) {
         workspace.handle_window_event(
             WindowEvent::HostKeyMismatch(macsftp_core::HostKeyMismatch {
                 scope: macsftp_core::RemoteEventScope::new(
-                    macsftp_core::TabId(1),
+                    DEFAULT_REMOTE_TAB_ID,
                     macsftp_core::SessionId(1),
                     1,
                 ),
@@ -7860,8 +8138,8 @@ fn host_key_mismatch_fails_tab_and_blocks(cx: &mut TestAppContext) {
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
-        match &tab.connection {
+        let tab = workspace.right_tab().expect("tab must exist");
+        match &tab.remote().expect("remote").connection {
             ConnectionState::Failed { error } => {
                 assert_eq!(error.code, macsftp_core::ErrorCode::HostKeyMismatch);
                 assert!(
@@ -7882,7 +8160,7 @@ fn host_key_mismatch_fails_tab_and_blocks(cx: &mut TestAppContext) {
 fn stale_host_key_mismatch_does_not_fail_replacement_session(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
 
@@ -7890,7 +8168,7 @@ fn stale_host_key_mismatch_does_not_fail_replacement_session(cx: &mut TestAppCon
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabDisconnected(RemoteScoped::new(
-                RemoteEventScope::new(TabId(1), SessionId(1), 1),
+                RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
                 TabDisconnected {
                     reason: DisconnectReason::UserRequested,
                 },
@@ -7898,13 +8176,13 @@ fn stale_host_key_mismatch_does_not_fail_replacement_session(cx: &mut TestAppCon
             window,
             cx,
         );
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
-                RemoteEventScope::new(TabId(1), SessionId(2), 2),
+                RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(2), 2),
                 TabConnected {
                     remote_root: RemotePath::new(TEST_REMOTE_ROOT),
                 },
@@ -7919,7 +8197,7 @@ fn stale_host_key_mismatch_does_not_fail_replacement_session(cx: &mut TestAppCon
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::HostKeyMismatch(macsftp_core::HostKeyMismatch {
-                scope: RemoteEventScope::new(TabId(1), SessionId(1), 1),
+                scope: RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
                 host: "mock.example.com".to_string(),
                 port: 22,
                 expected_fingerprint_sha256: Some("SHA256:expected".to_string()),
@@ -7931,9 +8209,12 @@ fn stale_host_key_mismatch_does_not_fail_replacement_session(cx: &mut TestAppCon
     });
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.right_tab().expect("tab must exist");
         assert!(
-            !matches!(tab.connection, ConnectionState::Failed { .. }),
+            !matches!(
+                tab.remote().expect("remote").connection,
+                ConnectionState::Failed { .. }
+            ),
             "stale mismatch must not fail the replacement session"
         );
         assert!(
@@ -7946,6 +8227,11 @@ fn stale_host_key_mismatch_does_not_fail_replacement_session(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn close_tab_notifies_runtime(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
 
     cx.dispatch_action(CloseTab);
 
@@ -7953,19 +8239,30 @@ fn close_tab_notifies_runtime(cx: &mut TestAppContext) {
         .command_rx
         .try_recv()
         .expect("close command must be enqueued");
-    assert!(matches!(command, AppCommand::CloseTab { tab_id: TabId(1) }));
+    assert!(matches!(
+        command,
+        AppCommand::CloseTab { tab_id } if tab_id == DEFAULT_REMOTE_TAB_ID
+    ));
     workspace.read_with(&cx, |workspace, _| {
-        assert!(workspace.state.tabs.tabs().is_empty());
+        assert_eq!(workspace.state.right.tabs().len(), 1);
+        assert_ne!(
+            workspace.right_tab().expect("replacement").id,
+            DEFAULT_REMOTE_TAB_ID
+        );
     });
 }
 
 #[gpui_kit::test]
 fn full_command_channel_eventually_releases_closed_tab(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
     fill_command_channel(&channels);
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.close_tab_by_id(TabId(1), window, cx);
+        workspace.close_tab_by_id(DEFAULT_REMOTE_TAB_ID, window, cx);
     });
     channels
         .command_rx
@@ -7974,10 +8271,10 @@ fn full_command_channel_eventually_releases_closed_tab(cx: &mut TestAppContext) 
     cx.run_until_parked();
 
     assert!(
-        channels
-            .command_rx
-            .try_iter()
-            .any(|command| matches!(command, AppCommand::CloseTab { tab_id: TabId(1) })),
+        channels.command_rx.try_iter().any(|command| matches!(
+            command,
+            AppCommand::CloseTab { tab_id } if tab_id == DEFAULT_REMOTE_TAB_ID
+        )),
         "the detached lifecycle retry must enqueue the real close command"
     );
 }
@@ -8021,6 +8318,7 @@ fn completed_child_jobs_finalize_root_plan(cx: &mut TestAppContext) {
         let plan = macsftp_core::TransferPlan {
             id: plan_id,
             root_job_id,
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new("/tmp/src")),
             destination_root: TransferEndpoint::Remote(RemotePath::new("/tmp/dest")),
             state: TransferPlanState::Planning,
@@ -8073,6 +8371,7 @@ fn completed_child_jobs_finalize_root_plan(cx: &mut TestAppContext) {
         let plan = macsftp_core::TransferPlan {
             id: plan_id,
             root_job_id,
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new("/tmp/src2")),
             destination_root: TransferEndpoint::Remote(RemotePath::new("/tmp/dest2")),
             state: TransferPlanState::Planning,
@@ -8183,21 +8482,26 @@ fn local_directory_symlink_navigates_into_its_target(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.left_tab().expect("left tab");
         let index = tab
-            .local
+            .local()
+            .expect("local")
             .entries
             .iter()
             .position(|entry| entry.kind == FileKind::Symlink)
             .expect("the listing keeps the link typed as a symlink");
-        workspace.open_entry_at(PaneSide::Local, index, window, cx);
+        workspace.open_entry_at(PaneSlot::Left, index, window, cx);
     });
     cx.run_until_parked();
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.left_tab().expect("tab must exist");
         assert_eq!(
-            tab.local.path.as_ref().map(LocalPath::as_str),
+            tab.local()
+                .expect("local")
+                .path
+                .as_ref()
+                .map(LocalPath::as_str),
             Some(link.to_string_lossy().as_ref()),
             "the pane enters the link by its own path, not the target's"
         );
@@ -8220,21 +8524,22 @@ fn local_file_symlink_is_not_opened_as_a_folder(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, base.clone());
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.left_tab().expect("left tab");
         let index = tab
-            .local
+            .local()
+            .expect("local")
             .entries
             .iter()
             .position(|entry| entry.path.as_str() == link.to_string_lossy())
             .expect("link is listed");
-        workspace.open_entry_at(PaneSide::Local, index, window, cx);
+        workspace.open_entry_at(PaneSlot::Left, index, window, cx);
     });
     cx.run_until_parked();
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.state.tabs.active_tab().expect("tab must exist");
+        let tab = workspace.left_tab().expect("tab must exist");
         assert_eq!(
-            tab.local.path.as_ref(),
+            tab.local().expect("local").path.as_ref(),
             Some(&base),
             "a file link must not navigate"
         );
@@ -8257,19 +8562,19 @@ fn hidden_files_filtered_by_default(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        let tab = workspace.active_tab().expect("tab");
+        let tab = workspace.left_tab().expect("left tab");
         assert_eq!(
-            tab.local.entries.len(),
+            tab.local().expect("local").entries.len(),
             2,
             "stored listing keeps every entry"
         );
         assert_eq!(
-            workspace.entry_count(PaneSide::Local, cx),
+            workspace.entry_count(PaneSlot::Left),
             1,
             "dotfiles hidden by default"
         );
         let path = workspace
-            .entry_path_at(PaneSide::Local, 0, cx)
+            .entry_path_at(PaneSlot::Left, 0)
             .expect("one visible path");
         match path {
             EntryPath::Local(local) => {
@@ -8282,38 +8587,42 @@ fn hidden_files_filtered_by_default(cx: &mut TestAppContext) {
             EntryPath::Remote(_) => panic!("local path expected"),
         }
 
-        workspace.focused_side = PaneSide::Local;
+        workspace.state.focused_slot = PaneSlot::Left;
         workspace.toggle_hidden_files(cx);
         assert!(
-            cx.resources().config.config().show_local_hidden_files,
-            "local toggle persists true"
+            workspace.left_tab().expect("left tab").show_hidden,
+            "left tab toggle enables show_hidden on that tab"
         );
         assert!(
-            !cx.resources().config.config().show_remote_hidden_files,
-            "local toggle leaves remote hidden setting unchanged"
+            !cx.resources().config.config().show_local_hidden_files,
+            "per-tab toggle must not overwrite global config.json default"
+        );
+        assert!(
+            !workspace.right_tab().expect("right tab").show_hidden,
+            "left toggle leaves right tab hidden state unchanged"
         );
         assert_eq!(
-            workspace.entry_count(PaneSide::Local, cx),
+            workspace.entry_count(PaneSlot::Left),
             2,
             "both entries after show_hidden"
         );
 
-        workspace.toggle_hidden_files_for(PaneSide::Remote, cx);
+        workspace.toggle_hidden_files_for(PaneSlot::Right, cx);
         assert!(
-            cx.resources().config.config().show_remote_hidden_files,
-            "remote toggle persists independently"
+            workspace.right_tab().expect("right tab").show_hidden,
+            "right tab toggles independently"
         );
-        workspace.toggle_hidden_files_for(PaneSide::Remote, cx);
-        assert!(!cx.resources().config.config().show_remote_hidden_files);
+        workspace.toggle_hidden_files_for(PaneSlot::Right, cx);
+        assert!(!workspace.right_tab().expect("right tab").show_hidden);
     });
 
     cx.dispatch_action(ToggleHiddenFiles);
-    workspace.read_with(&cx, |workspace, cx| {
+    workspace.read_with(&cx, |workspace, _cx| {
         assert!(
-            !cx.resources().config.config().show_local_hidden_files,
-            "action toggles focused pane back to false"
+            !workspace.left_tab().expect("left tab").show_hidden,
+            "action toggles focused tab back to false"
         );
-        assert_eq!(workspace.entry_count(PaneSide::Local, cx), 1);
+        assert_eq!(workspace.entry_count(PaneSlot::Left), 1);
     });
 
     let _ = std::fs::remove_dir_all(&fixture);
@@ -8327,26 +8636,26 @@ fn explicit_filter_reduces_visible_local_entries(cx: &mut TestAppContext) {
     std::fs::write(fixture.join("b.txt"), b"b").expect("write b");
 
     set_local_path_and_wait(&workspace, &mut cx, base);
-    workspace.update_in(&mut cx, |workspace, _window, cx| {
+    workspace.update_in(&mut cx, |workspace, _window, _cx| {
         assert_eq!(
-            workspace.entry_count(PaneSide::Local, cx),
+            workspace.entry_count(PaneSlot::Left),
             2,
             "both files visible before filter"
         );
 
-        workspace.local.filter.query = "a".into();
+        workspace.left.filter.query = "a".into();
         workspace
-            .local
+            .left
             .filter
             .input
-            .set_value(workspace.local.filter.query.clone());
+            .set_value(workspace.left.filter.query.clone());
         assert_eq!(
-            workspace.entry_count(PaneSide::Local, cx),
+            workspace.entry_count(PaneSlot::Left),
             1,
             "filter query reduces to matching names"
         );
         let path = workspace
-            .entry_path_at(PaneSide::Local, 0, cx)
+            .entry_path_at(PaneSlot::Left, 0)
             .expect("one match");
         match path {
             EntryPath::Local(local) => {
@@ -8359,32 +8668,32 @@ fn explicit_filter_reduces_visible_local_entries(cx: &mut TestAppContext) {
             EntryPath::Remote(_) => panic!("local path expected"),
         }
         assert_eq!(
-            workspace.count_after_hidden(PaneSide::Local, cx),
+            workspace.count_after_hidden(PaneSlot::Left),
             2,
             "total after hidden ignores name filter"
         );
 
-        workspace.clear_filter(PaneSide::Local);
+        workspace.clear_filter(PaneSlot::Left);
         assert_eq!(
-            workspace.entry_count(PaneSide::Local, cx),
+            workspace.entry_count(PaneSlot::Left),
             2,
             "clear restores full list"
         );
-        assert!(!workspace.local.filter.is_active());
+        assert!(!workspace.left.filter.is_active());
     });
 
     // cmd-f / FilterPane opens explicit focus without requiring a query.
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.open_filter_pane(window, cx);
-        assert!(workspace.local.filter.explicit_focus);
-        assert!(workspace.local.filter.is_active());
-        workspace.local.filter.query = "b".into();
-        assert_eq!(workspace.entry_count(PaneSide::Local, cx), 1);
+        assert!(workspace.left.filter.explicit_focus);
+        assert!(workspace.left.filter.is_active());
+        workspace.left.filter.query = "b".into();
+        assert_eq!(workspace.entry_count(PaneSlot::Left), 1);
     });
     cx.dispatch_action(FilterPane);
     workspace.read_with(&cx, |workspace, _cx| {
         assert!(
-            workspace.local.filter.explicit_focus,
+            workspace.left.filter.explicit_focus,
             "FilterPane action sets explicit_focus"
         );
     });
@@ -8392,8 +8701,8 @@ fn explicit_filter_reduces_visible_local_entries(cx: &mut TestAppContext) {
     // Tab switch clears filters.
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.open_new_tab(window, cx);
-        assert!(!workspace.local.filter.is_active());
-        assert!(!workspace.remote.filter.is_active());
+        assert!(!workspace.left.filter.is_active());
+        assert!(!workspace.right.filter.is_active());
     });
 
     let _ = std::fs::remove_dir_all(&fixture);
@@ -8413,12 +8722,12 @@ fn type_letter(cx: &mut VisualTestContext, key: &str) {
 }
 
 fn selected_local_name(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> String {
-    workspace.read_with(cx, |workspace, cx| {
+    workspace.read_with(cx, |workspace, _cx| {
         let index = workspace
-            .selected_index(PaneSide::Local, cx)
+            .selected_index(PaneSlot::Left)
             .expect("a local row is selected");
         match workspace
-            .entry_path_at(PaneSide::Local, index, cx)
+            .entry_path_at(PaneSlot::Left, index)
             .expect("the selected row maps to a path")
         {
             EntryPath::Local(path) => path
@@ -8439,7 +8748,7 @@ fn type_select_prefix(
     now: Instant,
 ) {
     workspace.update_in(cx, |workspace, _window, cx| {
-        workspace.extend_type_select(PaneSide::Local, typed, now, cx);
+        workspace.extend_type_select(PaneSlot::Left, typed, now, cx);
     });
 }
 
@@ -8453,7 +8762,7 @@ fn typing_letters_jumps_selection_without_filtering(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focus_pane(PaneSide::Local, window, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
     });
 
     type_letter(&mut cx, "b");
@@ -8463,21 +8772,21 @@ fn typing_letters_jumps_selection_without_filtering(cx: &mut TestAppContext) {
         "beta.txt",
         "a typed letter selects the first matching entry"
     );
-    workspace.read_with(&cx, |workspace, cx| {
+    workspace.read_with(&cx, |workspace, _cx| {
         assert_eq!(
-            workspace.entry_count(PaneSide::Local, cx),
+            workspace.entry_count(PaneSlot::Left),
             3,
             "type-select must not narrow the list"
         );
         assert!(
-            workspace.filter_query(PaneSide::Local).is_empty(),
+            workspace.filter_query(PaneSlot::Left).is_empty(),
             "type-select must not fill the filter field"
         );
     });
     cx.update(|window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            window.find(("file-row", 1usize)).selected(),
+            window.find(("left-file-row", 1usize)).selected(),
             Some(true),
             "the jumped row reports its selection to accessibility"
         );
@@ -8536,7 +8845,7 @@ fn type_select_accumulates_the_prefix_and_cycles_matches(cx: &mut TestAppContext
     );
     workspace.read_with(&cx, |workspace, _| {
         assert_eq!(
-            workspace.pane_type_select(PaneSide::Local).prefix(),
+            workspace.pane_type_select(PaneSlot::Left).prefix(),
             "z",
             "an unmatched prefix restarts on the character just typed"
         );
@@ -8556,14 +8865,14 @@ fn file_list_rows_header_and_status_bar_expose_a11y_roles(cx: &mut TestAppContex
     cx.update(|window, cx| {
         window.render_frame(cx);
 
-        let folder = window.find(("file-row", 0usize));
+        let folder = window.find(("left-file-row", 0usize));
         let folder_label = folder.label().expect("folder rows expose a label");
         assert!(
             folder_label.contains("docs") && folder_label.contains(", folder"),
             "folders sort first and read as folders: {folder_label}"
         );
 
-        let row = window.find(("file-row", 1usize));
+        let row = window.find(("left-file-row", 1usize));
         assert_eq!(row.role(), Some(gpui_kit::Role::ListItem));
         let row_label = row.label().expect("rows expose a label");
         assert!(
@@ -8571,11 +8880,11 @@ fn file_list_rows_header_and_status_bar_expose_a11y_roles(cx: &mut TestAppContex
             "row label names the entry and its kind: {row_label}"
         );
 
-        let list = window.find("local-file-list");
+        let list = window.find("left-file-list");
         assert_eq!(list.role(), Some(gpui_kit::Role::List));
-        assert_eq!(list.label(), Some("Local files"));
+        assert_eq!(list.label(), Some("Left local files"));
 
-        let header = window.within("local-file-pane").find("sort-name");
+        let header = window.within("left-file-pane").find("sort-name");
         assert_eq!(header.role(), Some(gpui_kit::Role::Button));
         let header_label = header.label().expect("sort columns expose a label");
         assert!(
@@ -8587,8 +8896,8 @@ fn file_list_rows_header_and_status_bar_expose_a11y_roles(cx: &mut TestAppContex
         assert_eq!(status.role(), Some(gpui_kit::Role::Status));
         let status_label = status.label().expect("the status bar exposes a label");
         assert!(
-            status_label.contains("Connected"),
-            "status label carries the connection state: {status_label}"
+            status_label.contains("Local"),
+            "status label carries the focused pane state: {status_label}"
         );
     });
 
@@ -8613,7 +8922,7 @@ fn local_directory_respects_tab_sort_by_size(cx: &mut TestAppContext) {
         )
     };
     workspace.update_in(&mut cx, |workspace, _window, _cx| {
-        if let Some(tab) = workspace.active_tab_mut() {
+        if let Some(tab) = workspace.left_tab_mut() {
             tab.sort.field = FileSortField::Size;
             tab.sort.direction = SortDirection::Ascending;
         }
@@ -8621,9 +8930,10 @@ fn local_directory_respects_tab_sort_by_size(cx: &mut TestAppContext) {
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.read_with(&cx, |workspace, _| {
         let names: Vec<_> = workspace
-            .active_tab()
+            .left_tab()
             .unwrap()
-            .local
+            .local()
+            .unwrap()
             .entries
             .iter()
             .map(|e| e.name.as_str())
@@ -8644,7 +8954,7 @@ fn sort_actions_set_field_and_direction_explicitly(cx: &mut TestAppContext) {
     cx.dispatch_action(SortByNameAscending);
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
-        let sort = &workspace.active_tab().unwrap().sort;
+        let sort = &workspace.left_tab().unwrap().sort;
         assert_eq!(sort.field, FileSortField::Name);
         assert_eq!(sort.direction, SortDirection::Ascending);
     });
@@ -8656,13 +8966,14 @@ fn sort_actions_set_field_and_direction_explicitly(cx: &mut TestAppContext) {
     cx.run_until_parked();
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.read_with(&cx, |workspace, _| {
-        let sort = &workspace.active_tab().unwrap().sort;
+        let sort = &workspace.left_tab().unwrap().sort;
         assert_eq!(sort.field, FileSortField::Size);
         assert_eq!(sort.direction, SortDirection::Descending);
         let names: Vec<_> = workspace
-            .active_tab()
+            .left_tab()
             .unwrap()
-            .local
+            .local()
+            .unwrap()
             .entries
             .iter()
             .map(|entry| entry.name.as_str())
@@ -8675,9 +8986,10 @@ fn sort_actions_set_field_and_direction_explicitly(cx: &mut TestAppContext) {
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
         let names: Vec<_> = workspace
-            .active_tab()
+            .left_tab()
             .unwrap()
-            .local
+            .local()
+            .unwrap()
             .entries
             .iter()
             .map(|entry| entry.name.as_str())
@@ -8690,33 +9002,25 @@ fn sort_actions_set_field_and_direction_explicitly(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn window_title_follows_the_active_tab(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
-    cx.dispatch_action(NewTab);
-    cx.run_until_parked();
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        // A fresh tab is named for what it is; a connected one carries the
-        // connection name. The native title (Mission Control, the Window
-        // menu) is the same string the tab bar shows, and the app name stands
-        // in while no tab is open (§12.7).
-        assert_eq!(workspace.active_tab().unwrap().title, "New Connection");
-        assert_eq!(workspace.window_title(), "New Connection");
+        // Fresh window has Left = Local and Right = Empty; Empty side is omitted.
+        let left_title = workspace.left_tab().unwrap().title.clone();
+        assert_eq!(workspace.window_title(), left_title);
 
-        workspace.active_tab_mut().unwrap().title = "example.com".to_string();
+        // When Right becomes Remote, window title shows "LeftTitle — RightTitle".
+        let right = workspace.right_tab_mut().unwrap();
+        right.switch_to_remote("example.com".to_string(), false);
+        assert_eq!(
+            workspace.window_title(),
+            format!("{left_title} — example.com")
+        );
+
+        // Switching both active tabs to Empty falls back to crate::APP_NAME.
+        let left_id = workspace.left_tab().unwrap().id;
+        let right_id = workspace.right_tab().unwrap().id;
+        workspace.switch_tab_to_empty(left_id, window, cx);
         assert_eq!(workspace.window_title(), "example.com");
-
-        let first_tab = workspace.state.tabs.tabs()[0].id;
-        workspace.activate_tab(first_tab, window, cx);
-        assert_eq!(workspace.window_title(), "New Connection");
-
-        let tab_ids: Vec<_> = workspace
-            .state
-            .tabs
-            .tabs()
-            .iter()
-            .map(|tab| tab.id)
-            .collect();
-        for tab_id in tab_ids {
-            workspace.close_tab_by_id(tab_id, window, cx);
-        }
+        workspace.switch_tab_to_empty(right_id, window, cx);
         assert_eq!(workspace.window_title(), crate::APP_NAME);
     });
 }
@@ -8728,11 +9032,11 @@ fn apply_sort_field_toggles_direction_on_same_column(cx: &mut TestAppContext) {
         workspace.apply_sort_field(FileSortField::Name, cx);
         // default was already Name Ascending → becomes Descending
         assert_eq!(
-            workspace.active_tab().unwrap().sort.direction,
+            workspace.left_tab().unwrap().sort.direction,
             SortDirection::Descending
         );
         workspace.apply_sort_field(FileSortField::Size, cx);
-        let sort = &workspace.active_tab().unwrap().sort;
+        let sort = &workspace.left_tab().unwrap().sort;
         assert_eq!(sort.field, FileSortField::Size);
         assert_eq!(sort.direction, SortDirection::Ascending);
     });
@@ -8748,17 +9052,18 @@ fn delete_confirm_modal_lists_selection_and_dir_warning(cx: &mut TestAppContext)
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         let paths: Vec<EntryPath> = workspace
-            .active_tab()
+            .left_tab()
             .expect("tab")
-            .local
+            .local()
+            .expect("local")
             .entries
             .iter()
             .map(|e| EntryPath::Local(e.path.clone()))
             .collect();
-        if let Some(tab) = workspace.active_tab_mut() {
+        if let Some(tab) = workspace.left_tab_mut() {
             tab.selection.selected_paths = paths;
         }
-        workspace.focused_side = PaneSide::Local;
+        workspace.state.focused_slot = PaneSlot::Left;
         workspace.request_delete_selection(window, cx);
         let confirm = workspace
             .modal_inputs
@@ -8780,18 +9085,19 @@ fn dont_ask_again_persists_and_skips_next_confirm(cx: &mut TestAppContext) {
     set_local_path_and_wait(&workspace, &mut cx, base.clone());
     workspace.update_in(&mut cx, |workspace, window, cx| {
         let path = workspace
-            .active_tab()
+            .left_tab()
             .expect("tab")
-            .local
+            .local()
+            .expect("local")
             .entries
             .iter()
             .find(|e| e.name == "gone.txt")
             .map(|e| e.path.clone())
             .expect("gone.txt");
-        if let Some(tab) = workspace.active_tab_mut() {
+        if let Some(tab) = workspace.left_tab_mut() {
             tab.selection.selected_paths = vec![EntryPath::Local(path)];
         }
-        workspace.focused_side = PaneSide::Local;
+        workspace.state.focused_slot = PaneSlot::Left;
         workspace.request_delete_selection(window, cx);
         if let Some(state) = &mut workspace.modal_inputs.delete_confirm {
             state.dont_ask_again = true;
@@ -8810,15 +9116,16 @@ fn dont_ask_again_persists_and_skips_next_confirm(cx: &mut TestAppContext) {
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         let path = workspace
-            .active_tab()
+            .left_tab()
             .expect("tab")
-            .local
+            .local()
+            .expect("local")
             .entries
             .iter()
             .find(|e| e.name == "second.txt")
             .map(|e| e.path.clone())
             .expect("second.txt");
-        if let Some(tab) = workspace.active_tab_mut() {
+        if let Some(tab) = workspace.left_tab_mut() {
             tab.selection.selected_paths = vec![EntryPath::Local(path)];
         }
         workspace.request_delete_selection(window, cx);
@@ -8836,7 +9143,7 @@ fn local_new_folder_and_rename_via_inline_edit(cx: &mut TestAppContext) {
 
     set_local_path_and_wait(&workspace, &mut cx, base.clone());
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focused_side = PaneSide::Local;
+        workspace.state.focused_slot = PaneSlot::Left;
         workspace.begin_new_folder(window, cx);
         if let Some(edit) = &mut workspace.modal_inputs.inline_edit {
             edit.input.set_value("Created Folder");
@@ -8850,15 +9157,16 @@ fn local_new_folder_and_rename_via_inline_edit(cx: &mut TestAppContext) {
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         let path = workspace
-            .active_tab()
+            .left_tab()
             .expect("tab")
-            .local
+            .local()
+            .expect("local")
             .entries
             .iter()
             .find(|e| e.name == "Created Folder")
             .map(|e| e.path.clone())
             .expect("folder entry");
-        if let Some(tab) = workspace.active_tab_mut() {
+        if let Some(tab) = workspace.left_tab_mut() {
             tab.selection.selected_paths = vec![EntryPath::Local(path)];
         }
         workspace.begin_rename_selection(window, cx);
@@ -8877,8 +9185,10 @@ fn local_new_folder_and_rename_via_inline_edit(cx: &mut TestAppContext) {
 fn fs_operation_failed_sets_pane_error(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab_id = workspace.active_tab().expect("tab").id;
-        let epoch = workspace.active_tab().expect("tab").session_epoch;
+        let tab = workspace.right_tab_mut().expect("right tab");
+        tab.switch_to_remote("srv", false);
+        let tab_id = tab.id;
+        let epoch = tab.session_epoch;
         workspace.handle_window_event(
             WindowEvent::FsOperationFailed {
                 scope: macsftp_core::FsScope::Remote {
@@ -8914,9 +9224,10 @@ fn status_bar_selection_count_tracks_focused_pane(cx: &mut TestAppContext) {
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, _window, _cx| {
         let local_paths: Vec<EntryPath> = workspace
-            .active_tab()
-            .expect("tab")
-            .local
+            .left_tab()
+            .expect("left tab")
+            .local()
+            .expect("local")
             .entries
             .iter()
             .take(2)
@@ -8924,30 +9235,31 @@ fn status_bar_selection_count_tracks_focused_pane(cx: &mut TestAppContext) {
             .collect();
         assert_eq!(local_paths.len(), 2);
 
-        if let Some(tab) = workspace.active_tab_mut() {
+        if let Some(tab) = workspace.left_tab_mut() {
             tab.selection.selected_paths = local_paths.clone();
-            tab.selection
-                .selected_paths
-                .push(EntryPath::Remote(RemotePath::new(format!(
-                    "{TEST_REMOTE_ROOT}/remote-only.txt"
-                ))));
+        }
+        if let Some(right) = workspace.right_tab_mut() {
+            right.switch_to_remote("srv", false);
+            right.selection.selected_paths = vec![EntryPath::Remote(RemotePath::new(format!(
+                "{TEST_REMOTE_ROOT}/remote-only.txt"
+            )))];
         }
 
-        workspace.focused_side = PaneSide::Local;
+        workspace.state.focused_slot = PaneSlot::Left;
         assert_eq!(
             workspace.focused_selection_count(),
             2,
-            "local focus should count only local selections"
+            "left focus should count only left selections"
         );
 
-        workspace.focused_side = PaneSide::Remote;
+        workspace.state.focused_slot = PaneSlot::Right;
         assert_eq!(
             workspace.focused_selection_count(),
             1,
-            "remote focus should count only remote selections"
+            "right focus should count only right selections"
         );
 
-        if let Some(tab) = workspace.active_tab_mut() {
+        if let Some(tab) = workspace.right_tab_mut() {
             tab.selection.selected_paths.clear();
         }
         assert_eq!(workspace.focused_selection_count(), 0);
@@ -8958,76 +9270,76 @@ fn status_bar_selection_count_tracks_focused_pane(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn activate_tab_updates_mru_front(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
-    // open_new_tab seeds MRU with tab 1.
-    cx.dispatch_action(NewTab); // tabs 1,2 active 2
-    cx.dispatch_action(NewTab); // tabs 1,2,3 active 3
+    // Left starts with TabId(1); NewTab adds TabId(3) and TabId(4) to Left.
+    cx.dispatch_action(NewTab);
+    cx.dispatch_action(NewTab);
     workspace.read_with(&cx, |ws, _| {
-        assert_eq!(ws.state.tabs.recent_tabs().first(), Some(&TabId(3)));
+        assert_eq!(ws.state.left.recent_tabs().first(), Some(&TabId(4)));
         assert_eq!(
-            ws.state.tabs.recent_tabs(),
-            vec![TabId(3), TabId(2), TabId(1)]
+            ws.state.left.recent_tabs(),
+            vec![TabId(4), TabId(3), TabId(1)]
         );
     });
 
     workspace.update_in(&mut cx, |ws, window, cx| {
-        ws.activate_tab(TabId(2), window, cx);
+        ws.activate_tab(TabId(3), window, cx);
     });
     workspace.update_in(&mut cx, |ws, window, cx| {
-        ws.activate_tab(TabId(3), window, cx);
+        ws.activate_tab(TabId(4), window, cx);
     });
     workspace.read_with(&cx, |ws, _| {
         assert_eq!(
-            ws.state.tabs.recent_tabs()[0],
-            TabId(3),
+            ws.state.left.recent_tabs()[0],
+            TabId(4),
             "most recent activation is front"
         );
-        let pos2 = ws
+        let pos3 = ws
             .state
-            .tabs
+            .left
             .recent_tabs()
             .iter()
-            .position(|id| *id == TabId(2))
-            .expect("tab 2 stays in mru");
+            .position(|id| *id == TabId(3))
+            .expect("tab 3 stays in mru");
         let pos1 = ws
             .state
-            .tabs
+            .left
             .recent_tabs()
             .iter()
             .position(|id| *id == TabId(1))
             .expect("tab 1 stays in mru");
-        assert!(pos2 < pos1, "tab 2 was activated more recently than tab 1");
+        assert!(pos3 < pos1, "tab 3 was activated more recently than tab 1");
     });
 }
 
 #[gpui_kit::test]
 fn cmd_shift_tab_still_creation_order(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
-    cx.dispatch_action(NewTab); // 1, 2 active 2
-    cx.dispatch_action(NewTab); // 1, 2, 3 active 3
-    // Scramble MRU so it differs from creation order: activate 1, then 3.
+    cx.dispatch_action(NewTab); // left: 1, 3 active 3
+    cx.dispatch_action(NewTab); // left: 1, 3, 4 active 4
+    // Scramble MRU so it differs from creation order: activate 1, then 4.
     workspace.update_in(&mut cx, |ws, window, cx| {
         ws.activate_tab(TabId(1), window, cx);
     });
     workspace.update_in(&mut cx, |ws, window, cx| {
-        ws.activate_tab(TabId(3), window, cx);
+        ws.activate_tab(TabId(4), window, cx);
     });
     workspace.read_with(&cx, |ws, _| {
         assert_eq!(
-            ws.state.tabs.recent_tabs(),
-            vec![TabId(3), TabId(1), TabId(2)]
+            ws.state.left.recent_tabs(),
+            vec![TabId(4), TabId(1), TabId(3)]
         );
-        assert_eq!(ws.state.tabs.active_tab_id(), Some(TabId(3)));
+        assert_eq!(ws.state.left.active_tab_id(), Some(TabId(4)));
     });
 
-    // From tab 1 in creation order: ActivateNextTab → tab 2 (not MRU next).
+    // From tab 1 in creation order: ActivateNextTab → tab 3 (not MRU next).
     workspace.update_in(&mut cx, |ws, window, cx| {
         ws.activate_tab(TabId(1), window, cx);
     });
     cx.dispatch_action(ActivateNextTab);
     workspace.read_with(&cx, |ws, _| {
         assert_eq!(
-            ws.state.tabs.active_tab_id(),
-            Some(TabId(2)),
+            ws.state.left.active_tab_id(),
+            Some(TabId(3)),
             "cmd-shift-] must walk creation order, not MRU"
         );
     });
@@ -9036,27 +9348,27 @@ fn cmd_shift_tab_still_creation_order(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn close_tab_removes_from_mru(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
-    cx.dispatch_action(NewTab);
-    cx.dispatch_action(NewTab);
+    cx.dispatch_action(NewTab); // TabId(3)
+    cx.dispatch_action(NewTab); // TabId(4)
     workspace.update_in(&mut cx, |ws, window, cx| {
-        ws.activate_tab(TabId(2), window, cx);
+        ws.activate_tab(TabId(3), window, cx);
     });
     workspace.read_with(&cx, |ws, _| {
-        assert!(ws.state.tabs.recent_tabs().contains(&TabId(3)));
+        assert!(ws.state.left.recent_tabs().contains(&TabId(4)));
     });
     workspace.update_in(&mut cx, |ws, window, cx| {
-        ws.close_tab_by_id(TabId(3), window, cx);
+        ws.close_tab_by_id(TabId(4), window, cx);
     });
     workspace.read_with(&cx, |ws, _| {
-        assert!(!ws.state.tabs.recent_tabs().contains(&TabId(3)));
-        assert_eq!(ws.state.tabs.recent_tabs().len(), 2);
+        assert!(!ws.state.left.recent_tabs().contains(&TabId(4)));
+        assert_eq!(ws.state.left.recent_tabs().len(), 2);
     });
 }
 
 #[gpui_kit::test]
 fn close_tab_tears_down_its_edit_sessions_and_temp_dir(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
-    cx.dispatch_action(NewTab); // TabId(2)
+    cx.dispatch_action(NewTab); // TabId(3)
 
     // A real temp dir on disk so the cleanup has something to remove,
     // mirroring production's `<edits>/<run>/<id>/<file>` layout.
@@ -9065,7 +9377,7 @@ fn close_tab_tears_down_its_edit_sessions_and_temp_dir(cx: &mut TestAppContext) 
     let id = workspace.update_in(&mut cx, |_ws, _window, cx| {
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
-            tab_id: TabId(2),
+            tab_id: TabId(3),
             profile_id: ProfileId(1),
             remote_snapshot: RemoteSnapshot {
                 size: Some(6),
@@ -9077,7 +9389,7 @@ fn close_tab_tears_down_its_edit_sessions_and_temp_dir(cx: &mut TestAppContext) 
     });
 
     workspace.update_in(&mut cx, |ws, window, cx| {
-        ws.close_tab_by_id(TabId(2), window, cx);
+        ws.close_tab_by_id(TabId(3), window, cx);
     });
 
     workspace.read_with(&cx, |_ws, cx| {
@@ -9128,16 +9440,16 @@ fn window_closed_callback_reaps_orphaned_edit_session(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn close_active_tab_touches_mru_with_new_active(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
-    cx.dispatch_action(NewTab); // mru: 2, 1
-    cx.dispatch_action(NewTab); // mru: 3, 2, 1; active 3
+    cx.dispatch_action(NewTab); // left mru: 3, 1
+    cx.dispatch_action(NewTab); // left mru: 4, 3, 1; active 4
     workspace.update_in(&mut cx, |ws, window, cx| {
-        assert_eq!(ws.state.tabs.active_tab_id(), Some(TabId(3)));
-        assert_eq!(ws.state.tabs.recent_tabs()[0], TabId(3));
-        ws.close_tab_by_id(TabId(3), window, cx);
-        let active = ws.state.tabs.active_tab_id().expect("a tab remains");
-        assert_ne!(active, TabId(3));
+        assert_eq!(ws.state.left.active_tab_id(), Some(TabId(4)));
+        assert_eq!(ws.state.left.recent_tabs()[0], TabId(4));
+        ws.close_tab_by_id(TabId(4), window, cx);
+        let active = ws.state.left.active_tab_id().expect("a tab remains");
+        assert_ne!(active, TabId(4));
         assert_eq!(
-            ws.state.tabs.recent_tabs().first().copied(),
+            ws.state.left.recent_tabs().first().copied(),
             Some(active),
             "after closing the active tab, MRU front must match the new active tab"
         );
@@ -9147,34 +9459,34 @@ fn close_active_tab_touches_mru_with_new_active(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn tab_switcher_next_and_enter_activates_mru(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
-    cx.dispatch_action(NewTab); // mru: 2, 1
-    cx.dispatch_action(NewTab); // mru: 3, 2, 1 active 3
+    cx.dispatch_action(NewTab); // left mru: 3, 1
+    cx.dispatch_action(NewTab); // left mru: 4, 3, 1 active 4
     workspace.update_in(&mut cx, |ws, window, cx| {
         ws.tab_switcher_next(window, cx);
         assert!(ws.tab_switcher.open);
         assert_eq!(ws.tab_switcher.index, 1, "first open starts at MRU[1]");
-        assert_eq!(ws.state.tabs.recent_tabs()[1], TabId(2));
+        assert_eq!(ws.state.left.recent_tabs()[1], TabId(3));
         ws.confirm_tab_switcher(window, cx);
         assert!(!ws.tab_switcher.open);
-        assert_eq!(ws.state.tabs.active_tab_id(), Some(TabId(2)));
-        assert_eq!(ws.state.tabs.recent_tabs()[0], TabId(2));
+        assert_eq!(ws.state.left.active_tab_id(), Some(TabId(3)));
+        assert_eq!(ws.state.left.recent_tabs()[0], TabId(3));
     });
 }
 
 #[gpui_kit::test]
 fn tab_switcher_esc_cancels_without_switch(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
-    cx.dispatch_action(NewTab);
-    cx.dispatch_action(NewTab); // active 3
+    cx.dispatch_action(NewTab); // TabId(3)
+    cx.dispatch_action(NewTab); // TabId(4) active
     workspace.update_in(&mut cx, |ws, window, cx| {
-        assert_eq!(ws.state.tabs.active_tab_id(), Some(TabId(3)));
+        assert_eq!(ws.state.left.active_tab_id(), Some(TabId(4)));
         ws.tab_switcher_next(window, cx);
         assert_eq!(ws.tab_switcher.index, 1);
         ws.cancel_active_modal(window, cx);
         assert!(!ws.tab_switcher.open);
         assert_eq!(
-            ws.state.tabs.active_tab_id(),
-            Some(TabId(3)),
+            ws.state.left.active_tab_id(),
+            Some(TabId(4)),
             "Esc must not change the active tab"
         );
     });
@@ -9222,7 +9534,7 @@ fn cancel_modal_closes_palette_before_switcher(cx: &mut TestAppContext) {
 fn command_palette_filters_and_runs_new_tab(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
     workspace.update_in(&mut cx, |ws, window, cx| {
-        assert_eq!(ws.state.tabs.tabs().len(), 1);
+        assert_eq!(ws.state.left.tabs().len(), 1);
         ws.open_command_palette(window, cx);
         assert!(ws.palette.open);
         ws.palette.input.set_value("new tab");
@@ -9233,7 +9545,7 @@ fn command_palette_filters_and_runs_new_tab(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     workspace.read_with(&cx, |ws, _| {
-        assert_eq!(ws.state.tabs.tabs().len(), 2);
+        assert_eq!(ws.state.left.tabs().len(), 2);
     });
 }
 
@@ -9335,7 +9647,7 @@ fn show_in_finder_without_a_local_selection_says_so(cx: &mut TestAppContext) {
 
     workspace.update_in(&mut cx, |ws, window, cx| {
         assert!(
-            ws.selected_index(PaneSide::Local, cx).is_none(),
+            ws.selected_index(PaneSlot::Left).is_none(),
             "the fixture folder is empty"
         );
         ws.open_command_palette(window, cx);
@@ -9365,36 +9677,58 @@ fn restore_session_rebuilds_tabs_without_connect(cx: &mut TestAppContext) {
             pane_split_ratio: None,
             transfer_drawer_height: None,
             id: WindowSessionId(9),
-            active_tab_index: 1,
-            tabs: vec![
-                SessionTabSnapshot {
-                    title: "alpha.example".into(),
-                    profile_id: Some(3),
-                    host: "alpha.example".into(),
-                    port: 22,
-                    username: "alice".into(),
-                    local_path: None,
-                    remote_path: Some("/home/alice/proj".into()),
-                },
-                SessionTabSnapshot {
-                    title: "beta.example".into(),
+            left_pane: SessionPaneGroupSnapshot {
+                active_tab_index: 0,
+                tabs: vec![SessionTabSnapshot {
+                    kind: SessionTabKind::Local,
+                    title: "local-dir".into(),
                     profile_id: None,
-                    host: "beta.example".into(),
-                    port: 2222,
-                    username: "bob".into(),
-                    local_path: None,
-                    remote_path: Some("/var/www".into()),
-                },
-                SessionTabSnapshot {
-                    title: "gamma.example".into(),
-                    profile_id: None,
-                    host: "gamma.example".into(),
-                    port: 22,
-                    username: "carol".into(),
-                    local_path: None,
-                    remote_path: None,
-                },
-            ],
+                    host: String::new(),
+                    port: 0,
+                    username: String::new(),
+                    path: Some("/tmp".into()),
+                    sort: Default::default(),
+                    show_hidden: true,
+                }],
+            },
+            right_pane: SessionPaneGroupSnapshot {
+                active_tab_index: 1,
+                tabs: vec![
+                    SessionTabSnapshot {
+                        kind: SessionTabKind::Remote,
+                        title: "alpha.example".into(),
+                        profile_id: Some(3),
+                        host: "alpha.example".into(),
+                        port: 22,
+                        username: "alice".into(),
+                        path: Some("/home/alice/proj".into()),
+                        sort: Default::default(),
+                        show_hidden: false,
+                    },
+                    SessionTabSnapshot {
+                        kind: SessionTabKind::Remote,
+                        title: "beta.example".into(),
+                        profile_id: None,
+                        host: "beta.example".into(),
+                        port: 2222,
+                        username: "bob".into(),
+                        path: Some("/var/www".into()),
+                        sort: Default::default(),
+                        show_hidden: false,
+                    },
+                    SessionTabSnapshot {
+                        kind: SessionTabKind::Remote,
+                        title: "gamma.example".into(),
+                        profile_id: None,
+                        host: "gamma.example".into(),
+                        port: 22,
+                        username: "carol".into(),
+                        path: None,
+                        sort: Default::default(),
+                        show_hidden: false,
+                    },
+                ],
+            },
         }],
     });
     store
@@ -9404,37 +9738,40 @@ fn restore_session_rebuilds_tabs_without_connect(cx: &mut TestAppContext) {
     let (workspace, cx, channels) = init_workspace_with_paths(cx, app_paths, true);
 
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.state.tabs.tabs().len(), 3);
-        assert_eq!(workspace.state.tabs.tabs()[0].title, "alpha.example");
-        assert_eq!(workspace.state.tabs.tabs()[1].title, "beta.example");
-        assert_eq!(workspace.state.tabs.tabs()[2].title, "gamma.example");
+        assert_eq!(workspace.state.left.tabs().len(), 1);
+        assert!(workspace.state.left.tabs()[0].show_hidden);
+        assert_eq!(workspace.state.right.tabs().len(), 3);
+        let right_tabs = workspace.state.right.tabs();
+        assert_eq!(right_tabs[0].title, "alpha.example");
+        assert_eq!(right_tabs[1].title, "beta.example");
+        assert_eq!(right_tabs[2].title, "gamma.example");
         assert_eq!(
-            workspace.state.tabs.tabs()[0].profile_id,
+            right_tabs[0].remote().expect("remote").profile_id,
             Some(ProfileId(3))
         );
         assert_eq!(
-            workspace.state.tabs.tabs()[0].remote.path,
+            right_tabs[0].remote().expect("remote").pane.path,
             Some(RemotePath::new("/home/alice/proj"))
         );
         assert_eq!(
-            workspace.state.tabs.tabs()[1].remote.path,
+            right_tabs[1].remote().expect("remote").pane.path,
             Some(RemotePath::new("/var/www"))
         );
-        for tab in workspace.state.tabs.tabs() {
+        for tab in right_tabs {
             assert_eq!(
-                tab.connection,
+                tab.remote().expect("remote").connection,
                 ConnectionState::Empty,
                 "restored tabs must not auto-connect"
             );
         }
         assert_eq!(
-            workspace.state.tabs.active_tab_id(),
-            Some(TabId(2)),
-            "active_tab_index 1 selects the second restored tab"
+            workspace.state.right.active_tab_id(),
+            Some(right_tabs[1].id),
+            "active_tab_index 1 selects the second restored right tab"
         );
         assert_eq!(
-            workspace.state.tabs.recent_tabs(),
-            &[TabId(2), TabId(3), TabId(1)],
+            workspace.state.right.recent_tabs(),
+            &[right_tabs[1].id, right_tabs[2].id, right_tabs[0].id],
             "restore promotes the active tab after rebuilding recent order"
         );
     });
@@ -9450,35 +9787,47 @@ fn build_session_snapshot_round_trips_active_tab_and_paths(cx: &mut TestAppConte
     let (workspace, mut cx, _channels) = init_workspace(cx);
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        // Start with the default tab; open a second and configure both.
         {
-            let tab = workspace.active_tab_mut().expect("default tab");
-            tab.title = "first-host".into();
-            tab.profile_id = Some(ProfileId(9));
-            tab.local.path = Some(LocalPath::new("/tmp/local-a"));
-            tab.remote.path = Some(RemotePath::new("/home/a"));
+            let left = workspace.left_tab_mut().expect("default left tab");
+            left.title = "local-a".into();
+            left.local_mut().expect("local").path = Some(LocalPath::new("/tmp/local-a"));
+            left.show_hidden = true;
         }
-        workspace.open_new_tab(window, cx);
         {
-            let tab = workspace.active_tab_mut().expect("second tab");
-            tab.title = "second-host".into();
-            tab.local.path = Some(LocalPath::new("/tmp/local-b"));
-            tab.remote.path = Some(RemotePath::new("/home/b"));
+            let right = workspace.right_tab_mut().expect("default right tab");
+            right.switch_to_remote("first-host", false);
+            let remote = right.remote_mut().expect("remote");
+            remote.profile_id = Some(ProfileId(9));
+            remote.pane.path = Some(RemotePath::new("/home/a"));
         }
-        // Activate the first tab so active index is 0.
-        let first_id = workspace.state.tabs.tabs()[0].id;
-        workspace.activate_tab(first_id, window, cx);
+        workspace.open_new_tab_in(PaneSlot::Right, window, cx);
+        {
+            let right2 = workspace.right_tab_mut().expect("second right tab");
+            right2.switch_to_remote("second-host", true);
+            right2.remote_mut().expect("remote").pane.path = Some(RemotePath::new("/home/b"));
+        }
+        let first_right_id = workspace.state.right.tabs()[0].id;
+        workspace.activate_tab_in(PaneSlot::Right, first_right_id, window, cx);
 
         let snapshot = workspace.build_session_snapshot();
-        assert_eq!(snapshot.active_tab_index, 0);
-        assert_eq!(snapshot.tabs.len(), 2);
-        assert_eq!(snapshot.tabs[0].title, "first-host");
-        assert_eq!(snapshot.tabs[0].profile_id, Some(9));
-        assert_eq!(snapshot.tabs[0].local_path.as_deref(), Some("/tmp/local-a"));
-        assert_eq!(snapshot.tabs[0].remote_path.as_deref(), Some("/home/a"));
-        assert_eq!(snapshot.tabs[1].title, "second-host");
-        assert_eq!(snapshot.tabs[1].local_path.as_deref(), Some("/tmp/local-b"));
-        assert_eq!(snapshot.tabs[1].remote_path.as_deref(), Some("/home/b"));
+        assert_eq!(snapshot.left_pane.active_tab_index, 0);
+        assert_eq!(snapshot.left_pane.tabs.len(), 1);
+        assert_eq!(snapshot.left_pane.tabs[0].kind, SessionTabKind::Local);
+        assert_eq!(
+            snapshot.left_pane.tabs[0].path.as_deref(),
+            Some("/tmp/local-a")
+        );
+        assert!(snapshot.left_pane.tabs[0].show_hidden);
+
+        assert_eq!(snapshot.right_pane.active_tab_index, 0);
+        assert_eq!(snapshot.right_pane.tabs.len(), 2);
+        assert_eq!(snapshot.right_pane.tabs[0].kind, SessionTabKind::Remote);
+        assert_eq!(snapshot.right_pane.tabs[0].title, "first-host");
+        assert_eq!(snapshot.right_pane.tabs[0].profile_id, Some(9));
+        assert_eq!(snapshot.right_pane.tabs[0].path.as_deref(), Some("/home/a"));
+        assert_eq!(snapshot.right_pane.tabs[1].title, "second-host");
+        assert_eq!(snapshot.right_pane.tabs[1].path.as_deref(), Some("/home/b"));
+        assert!(snapshot.right_pane.tabs[1].show_hidden);
     });
 }
 
@@ -9489,21 +9838,18 @@ fn session_snapshot_never_persists_credentials(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace_with_paths(cx, app_paths, false);
 
     workspace.update_in(&mut cx, |workspace, _window, _cx| {
-        let tab_id = workspace.active_tab().expect("default tab").id;
-        let tab = workspace
-            .state
-            .tabs
-            .find_tab_mut(tab_id)
-            .expect("default tab must exist");
-        tab.connection_settings = Some(Box::new(ConnectionSettings {
-            host: "saved-host".into(),
-            port: 2222,
-            username: "deploy".into(),
-            auth: AuthCredential::Password {
-                password: "not-persisted".into(),
-            },
-            route: macsftp_core::ResolvedConnectionRoute::Direct,
-        }));
+        let tab = workspace.right_tab_mut().expect("default right tab");
+        tab.switch_to_remote("saved-host", false);
+        tab.remote_mut().expect("remote").connection_settings =
+            Some(Box::new(ConnectionSettings {
+                host: "saved-host".into(),
+                port: 2222,
+                username: "deploy".into(),
+                auth: AuthCredential::Password {
+                    password: "not-persisted".into(),
+                },
+                route: macsftp_core::ResolvedConnectionRoute::Direct,
+            }));
         SessionFile {
             version: SessionFile::CURRENT_VERSION,
             active_window_index: 0,
@@ -9688,7 +10034,8 @@ fn regenerate_workspace_ux_evidence() {
             .downgrade()
             .update_in(cx, |workspace, window, cx| {
                 workspace.set_appearance(AppearancePreference::Light, window, cx);
-                workspace.set_local_path(
+                set_left_local_path(
+                    workspace,
                     LocalPath::new(fixture.to_string_lossy().into_owned()),
                     window,
                     cx,
@@ -9792,9 +10139,10 @@ fn regenerate_workspace_ux_evidence() {
             .downgrade()
             .update_in(cx, |workspace, _window, cx| {
                 let tab = workspace
-                    .active_tab_mut()
-                    .expect("the capture window has a tab");
-                tab.connection = ConnectionState::Failed {
+                    .right_tab_mut()
+                    .expect("the capture window has a right tab");
+                tab.switch_to_remote("prod.example.com", false);
+                tab.remote_mut().expect("remote").connection = ConnectionState::Failed {
                     error: macsftp_core::UserFacingError::new(
                         macsftp_core::ErrorCode::NetworkTimeout,
                         "The server stopped responding",
@@ -9816,9 +10164,9 @@ fn regenerate_workspace_ux_evidence() {
             .downgrade()
             .update_in(cx, |workspace, window, cx| {
                 let tab = workspace
-                    .active_tab_mut()
-                    .expect("the capture window has a tab");
-                tab.connection = ConnectionState::Empty;
+                    .right_tab_mut()
+                    .expect("the capture window has a right tab");
+                tab.switch_to_empty();
                 workspace.open_command_palette(window, cx);
             })
             .expect("workspace must be live");
@@ -9836,7 +10184,8 @@ fn regenerate_workspace_ux_evidence() {
             .update_in(cx, |workspace, window, cx| {
                 workspace.cancel_active_modal(window, cx);
                 workspace.open_new_tab(window, cx);
-                workspace.set_local_path(
+                set_left_local_path(
+                    workspace,
                     LocalPath::new(fixture.to_string_lossy().into_owned()),
                     window,
                     cx,
@@ -9915,12 +10264,13 @@ fn regenerate_workspace_ux_evidence() {
         workspace
             .downgrade()
             .update_in(cx, |workspace, window, cx| {
-                workspace.set_local_path(
+                set_left_local_path(
+                    workspace,
                     LocalPath::new(type_select_fixture.to_string_lossy().into_owned()),
                     window,
                     cx,
                 );
-                workspace.focus_pane(PaneSide::Local, window, cx);
+                workspace.focus_pane(PaneSlot::Left, window, cx);
             })
             .expect("workspace must be live");
     });
@@ -10162,7 +10512,8 @@ fn regenerate_workspace_ux_evidence() {
             .downgrade()
             .update_in(cx, |workspace, window, cx| {
                 workspace.surface = WorkspaceSurface::Files;
-                workspace.set_local_path(
+                set_left_local_path(
+                    workspace,
                     LocalPath::new(fixture.to_string_lossy().into_owned()),
                     window,
                     cx,
@@ -10219,9 +10570,11 @@ fn regenerate_workspace_ux_evidence() {
             .downgrade()
             .update_in(cx, |workspace, window, cx| {
                 workspace.close_connect_form(window, cx);
-                let tab_id = workspace.active_tab().expect("capture window has a tab").id;
+                let tab = workspace.left_tab().expect("capture window has a left tab");
+                let tab_id = tab.id;
+                let read_epoch = tab.local_read_epoch;
                 workspace.modal_inputs.delete_confirm = Some(super::file_ops::DeleteConfirmState {
-                    scope: macsftp_core::FsScope::Local { tab_id },
+                    scope: macsftp_core::FsScope::Local { tab_id, read_epoch },
                     entries: vec![
                         macsftp_core::FsEntryRef {
                             path: macsftp_core::FsPath::Local(LocalPath::new(
@@ -10254,7 +10607,9 @@ fn regenerate_workspace_ux_evidence() {
             .update_in(cx, |workspace, window, cx| {
                 workspace.modal_inputs.delete_confirm = None;
                 workspace.set_appearance(AppearancePreference::Dark, window, cx);
-                let tab = workspace.active_tab().expect("capture window has a tab");
+                let tab = workspace
+                    .right_tab()
+                    .expect("capture window has a right tab");
                 let prompt = KeyboardInteractivePrompt {
                     request_id,
                     scope: RemoteEventScope::new(tab.id, SessionId(1), tab.session_epoch),
@@ -10327,8 +10682,8 @@ fn local_visible_entry(
     visible_index: usize,
 ) -> EntryPath {
     workspace
-        .read_with(cx, |workspace, cx| {
-            workspace.entry_path_at(PaneSide::Local, visible_index, cx)
+        .read_with(cx, |workspace, _cx| {
+            workspace.entry_path_at(PaneSlot::Left, visible_index)
         })
         .unwrap_or_else(|| panic!("fixture lists a row at visible index {visible_index}"))
 }
@@ -10342,8 +10697,8 @@ fn right_click_selects_the_row_under_the_pointer(cx: &mut TestAppContext) {
     let row_height = workspace.read_with(&cx, |_workspace, cx| cx.theme().sizes.file_row_height);
     let expected = local_visible_entry(&workspace, &cx, 1);
     let viewport = cx
-        .debug_bounds("local-list-container-viewport")
-        .expect("local list viewport is laid out");
+        .debug_bounds("left-list-container-viewport")
+        .expect("left list viewport is laid out");
 
     right_click_local_pane(
         &mut cx,
@@ -10351,8 +10706,8 @@ fn right_click_selects_the_row_under_the_pointer(cx: &mut TestAppContext) {
     );
 
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.focused_side, PaneSide::Local);
-        let tab = workspace.active_tab().expect("active tab");
+        assert_eq!(workspace.state.focused_slot, PaneSlot::Left);
+        let tab = workspace.left_tab().expect("left tab");
         assert_eq!(tab.selection.selected_paths, vec![expected]);
     });
     let _ = std::fs::remove_dir_all(&fixture);
@@ -10370,22 +10725,22 @@ fn right_click_collapses_a_multi_selection_to_the_clicked_row(cx: &mut TestAppCo
     cx.dispatch_action(SelectAllEntries);
     cx.run_until_parked();
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.left_tab().expect("left tab");
         assert_eq!(tab.selection.selected_paths.len(), 4, "all rows selected");
     });
 
     let row_height = workspace.read_with(&cx, |_workspace, cx| cx.theme().sizes.file_row_height);
     let expected = local_visible_entry(&workspace, &cx, 2);
     let viewport = cx
-        .debug_bounds("local-list-container-viewport")
-        .expect("local list viewport is laid out");
+        .debug_bounds("left-list-container-viewport")
+        .expect("left list viewport is laid out");
     right_click_local_pane(
         &mut cx,
         point(viewport.center().x, viewport.top() + row_height * 2.5),
     );
 
     workspace.read_with(&cx, |workspace, _| {
-        let tab = workspace.active_tab().expect("active tab");
+        let tab = workspace.left_tab().expect("left tab");
         assert_eq!(tab.selection.selected_paths, vec![expected]);
     });
     let _ = std::fs::remove_dir_all(&fixture);
@@ -10399,21 +10754,21 @@ fn right_click_on_blank_space_keeps_the_selection(cx: &mut TestAppContext) {
         workspace_with_local_files(cx, "context-menu-blank", &["a.txt", "b.txt"]);
     let expected = local_visible_entry(&workspace, &cx, 0);
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        workspace.select_index(PaneSide::Local, 0, cx);
+        workspace.select_index(PaneSlot::Left, 0, cx);
     });
     cx.run_until_parked();
 
     let viewport = cx
-        .debug_bounds("local-list-container-viewport")
-        .expect("local list viewport is laid out");
+        .debug_bounds("left-list-container-viewport")
+        .expect("left list viewport is laid out");
     right_click_local_pane(
         &mut cx,
         point(viewport.center().x, viewport.bottom() - px(8.0)),
     );
 
     workspace.read_with(&cx, |workspace, _| {
-        assert_eq!(workspace.focused_side, PaneSide::Local);
-        let tab = workspace.active_tab().expect("active tab");
+        assert_eq!(workspace.state.focused_slot, PaneSlot::Left);
+        let tab = workspace.left_tab().expect("left tab");
         assert_eq!(tab.selection.selected_paths, vec![expected]);
     });
     let _ = std::fs::remove_dir_all(&fixture);
@@ -10430,8 +10785,8 @@ fn copy_path_copies_the_right_clicked_entry(cx: &mut TestAppContext) {
         EntryPath::Remote(_) => panic!("local fixture must select a local path"),
     };
     let viewport = cx
-        .debug_bounds("local-list-container-viewport")
-        .expect("local list viewport is laid out");
+        .debug_bounds("left-list-container-viewport")
+        .expect("left list viewport is laid out");
 
     right_click_local_pane(
         &mut cx,
@@ -10497,8 +10852,8 @@ fn copy_path_falls_back_to_the_pane_folder_when_nothing_is_selected(cx: &mut Tes
     workspace.read_with(&cx, |workspace, _| {
         assert!(
             workspace
-                .active_tab()
-                .expect("active tab")
+                .left_tab()
+                .expect("left tab")
                 .selection
                 .selected_paths
                 .is_empty(),
@@ -10545,8 +10900,8 @@ fn copy_path_copies_a_remote_entry_even_while_disconnected(cx: &mut TestAppConte
             window,
             cx,
         );
-        workspace.focused_side = PaneSide::Remote;
-        workspace.select_index(PaneSide::Remote, 0, cx);
+        workspace.state.focused_slot = PaneSlot::Right;
+        workspace.select_index(PaneSlot::Right, 0, cx);
     });
     cx.run_until_parked();
 
@@ -10580,8 +10935,8 @@ fn remote_row_shows_dirty_indicator_when_locally_modified(cx: &mut TestAppContex
     let temp_path = LocalPath::new(temp_file.to_string_lossy().to_string());
 
     let session_id = workspace.update_in(&mut cx, |workspace, _window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab should exist");
-        tab.remote.entries = vec![RemoteEntry {
+        let tab = workspace.right_tab_mut().expect("right tab should exist");
+        tab.remote_mut().expect("remote").pane.entries = vec![RemoteEntry {
             name: "notes.txt".to_string(),
             path: remote_path.clone(),
             kind: FileKind::File,
@@ -10605,7 +10960,9 @@ fn remote_row_shows_dirty_indicator_when_locally_modified(cx: &mut TestAppContex
 
     cx.update(|window, cx| {
         window.render_frame(cx);
-        let row = window.within("remote-file-pane").find(("file-row", 0usize));
+        let row = window
+            .within("right-file-pane")
+            .find(("right-file-row", 0usize));
         let label = row.label().expect("row exposes a label");
         assert!(
             !label.starts_with("●"),
@@ -10623,7 +10980,9 @@ fn remote_row_shows_dirty_indicator_when_locally_modified(cx: &mut TestAppContex
 
     cx.update(|window, cx| {
         window.render_frame(cx);
-        let row = window.within("remote-file-pane").find(("file-row", 0usize));
+        let row = window
+            .within("right-file-pane")
+            .find(("right-file-row", 0usize));
         let label = row.label().expect("row exposes a label");
         assert!(
             label.starts_with("●"),
@@ -10653,8 +11012,9 @@ fn upload_edited_file_action_dispatches_check(cx: &mut TestAppContext) {
             local_modified: true,
             ..edit_session_fixture(id, remote_path.clone(), temp_path)
         });
-        let tab = workspace.active_tab_mut().expect("active tab");
+        let tab = workspace.right_tab_mut().expect("right tab");
         tab.selection.selected_paths = vec![EntryPath::Remote(remote_path.clone())];
+        workspace.state.focused_slot = PaneSlot::Right;
         id
     });
 
@@ -10736,7 +11096,7 @@ fn compare_edit_conflict_dispatches_download_transfer(cx: &mut TestAppContext) {
     let AppCommand::StartTransfer(cmd) = command else {
         panic!("expected StartTransfer, got {command:?}");
     };
-    assert_eq!(cmd.tab_id, TabId(1));
+    assert_eq!(cmd.tab_id, DEFAULT_REMOTE_TAB_ID);
     assert_eq!(cmd.sources, vec![TransferEndpoint::Remote(remote_path)]);
     let expected_dest = crate::workspace::conflict_remote_path(&temp_path);
     assert_eq!(cmd.destination, TransferEndpoint::Local(expected_dest));
@@ -10758,7 +11118,13 @@ fn drag_payload_expands_to_the_selection_when_the_row_is_selected(cx: &mut TestA
         .map(|index| local_visible_entry(&workspace, &cx, index))
         .collect();
     let dragged = selected[1].clone();
-    let payload = DragPayload::new(dragged.clone(), PaneSide::Local, &selected);
+    let payload = DragPayload::new(
+        DEFAULT_LOCAL_TAB_ID,
+        PaneSlot::Left,
+        FsSide::Local,
+        dragged.clone(),
+        &selected,
+    );
     assert_eq!(
         payload.paths, selected,
         "dragging a selected row carries the whole selection"
@@ -10767,7 +11133,13 @@ fn drag_payload_expands_to_the_selection_when_the_row_is_selected(cx: &mut TestA
 
     // A row outside the selection drags alone.
     let unselected = EntryPath::Local(LocalPath::new("/tmp/elsewhere.txt"));
-    let lone = DragPayload::new(unselected.clone(), PaneSide::Local, &selected);
+    let lone = DragPayload::new(
+        DEFAULT_LOCAL_TAB_ID,
+        PaneSlot::Left,
+        FsSide::Local,
+        unselected.clone(),
+        &selected,
+    );
     assert_eq!(lone.paths, vec![unselected]);
     let _ = std::fs::remove_dir_all(&fixture);
 }
@@ -10776,7 +11148,13 @@ fn drag_payload_expands_to_the_selection_when_the_row_is_selected(cx: &mut TestA
 fn drag_payload_with_an_empty_selection_carries_just_the_row(cx: &mut TestAppContext) {
     let (fixture, workspace, cx) = workspace_with_local_files(cx, "drag-payload-empty", &["a.txt"]);
     let row = local_visible_entry(&workspace, &cx, 0);
-    let payload = DragPayload::new(row.clone(), PaneSide::Local, &[]);
+    let payload = DragPayload::new(
+        DEFAULT_LOCAL_TAB_ID,
+        PaneSlot::Left,
+        FsSide::Local,
+        row.clone(),
+        &[],
+    );
     assert_eq!(payload.paths, vec![row]);
     let _ = std::fs::remove_dir_all(&fixture);
 }
@@ -10795,8 +11173,8 @@ fn dropping_a_multi_selection_uploads_every_selected_file(cx: &mut TestAppContex
     cx.run_until_parked();
     let selected = workspace.update(&mut cx, |workspace, _| {
         workspace
-            .active_tab()
-            .expect("active tab")
+            .left_tab()
+            .expect("left tab")
             .selection
             .selected_paths
             .clone()
@@ -10806,7 +11184,13 @@ fn dropping_a_multi_selection_uploads_every_selected_file(cx: &mut TestAppContex
     // The drop handler is a thin adapter over `begin_upload`; driving the same
     // expansion it performs keeps the assertion on the command that reaches the
     // runtime.
-    let payload = DragPayload::new(selected[0].clone(), PaneSide::Local, &selected);
+    let payload = DragPayload::new(
+        DEFAULT_LOCAL_TAB_ID,
+        PaneSlot::Left,
+        FsSide::Local,
+        selected[0].clone(),
+        &selected,
+    );
     workspace.update(&mut cx, |workspace, cx| {
         workspace.begin_upload(payload.local_sources(), cx);
     });
@@ -10838,9 +11222,14 @@ fn multi_file_download_queues_one_plan_per_source(cx: &mut TestAppContext) {
     connect_and_drain(&workspace, &mut cx, &channels);
 
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab");
-        tab.local.path = Some(LocalPath::new("/tmp/downloads"));
-        tab.remote.entries = ["one.txt", "two.txt", "three.txt"]
+        workspace
+            .left_tab_mut()
+            .expect("left tab")
+            .local_mut()
+            .expect("local")
+            .path = Some(LocalPath::new("/tmp/downloads"));
+        let right = workspace.right_tab_mut().expect("right tab");
+        let entries: Vec<RemoteEntry> = ["one.txt", "two.txt", "three.txt"]
             .iter()
             .map(|name| RemoteEntry {
                 name: (*name).to_string(),
@@ -10852,12 +11241,11 @@ fn multi_file_download_queues_one_plan_per_source(cx: &mut TestAppContext) {
                 link_target: None,
             })
             .collect();
-        tab.selection.selected_paths = tab
-            .remote
-            .entries
+        right.selection.selected_paths = entries
             .iter()
             .map(|entry| EntryPath::Remote(entry.path.clone()))
             .collect();
+        right.remote_mut().expect("remote").pane.entries = entries;
         workspace.download_selection(cx);
     });
 
@@ -10902,9 +11290,14 @@ fn folder_download_keeps_the_selected_folder_name(cx: &mut TestAppContext) {
     let source = RemotePath::new("/home/tester/project");
 
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab");
-        tab.local.path = Some(LocalPath::new("/tmp/downloads"));
-        tab.remote.entries = vec![RemoteEntry {
+        workspace
+            .left_tab_mut()
+            .expect("left tab")
+            .local_mut()
+            .expect("local")
+            .path = Some(LocalPath::new("/tmp/downloads"));
+        let right = workspace.right_tab_mut().expect("right tab");
+        right.remote_mut().expect("remote").pane.entries = vec![RemoteEntry {
             name: "project".to_string(),
             path: source.clone(),
             kind: FileKind::Directory,
@@ -10913,7 +11306,7 @@ fn folder_download_keeps_the_selected_folder_name(cx: &mut TestAppContext) {
             modified_at: None,
             link_target: None,
         }];
-        tab.selection.selected_paths = vec![EntryPath::Remote(source.clone())];
+        right.selection.selected_paths = vec![EntryPath::Remote(source.clone())];
         workspace.download_selection(cx);
     });
 
@@ -10941,12 +11334,12 @@ fn opening_a_local_file_hands_it_to_the_system(cx: &mut TestAppContext) {
     std::fs::write(fixture.join("note.txt"), b"hi").expect("fixture file");
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focus_pane(PaneSide::Local, window, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
     });
     cx.run_until_parked();
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.open_entry_at(PaneSide::Local, 0, window, cx);
+        workspace.open_entry_at(PaneSlot::Left, 0, window, cx);
     });
     cx.run_until_parked();
 
@@ -10960,7 +11353,12 @@ fn opening_a_local_file_hands_it_to_the_system(cx: &mut TestAppContext) {
     });
     workspace.read_with(&cx, |workspace, _| {
         assert_eq!(
-            workspace.active_tab().expect("tab").local.path,
+            workspace
+                .left_tab()
+                .expect("tab")
+                .local()
+                .expect("local")
+                .path,
             Some(base_for_pane(&fixture)),
             "opening a file must not navigate the pane"
         );
@@ -10982,7 +11380,13 @@ fn opening_a_remote_file_never_reaches_the_system_opener(cx: &mut TestAppContext
     connect_and_drain(&workspace, &mut cx, &channels);
 
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        workspace.active_tab_mut().expect("tab").remote.entries = vec![RemoteEntry {
+        workspace
+            .right_tab_mut()
+            .expect("tab")
+            .remote_mut()
+            .expect("remote")
+            .pane
+            .entries = vec![RemoteEntry {
             name: "run.sh".to_string(),
             path: RemotePath::new("/home/tester/run.sh"),
             kind: FileKind::File,
@@ -10991,11 +11395,11 @@ fn opening_a_remote_file_never_reaches_the_system_opener(cx: &mut TestAppContext
             modified_at: None,
             link_target: None,
         }];
-        workspace.focused_side = PaneSide::Remote;
-        workspace.select_index(PaneSide::Remote, 0, cx);
+        workspace.state.focused_slot = PaneSlot::Right;
+        workspace.select_index(PaneSlot::Right, 0, cx);
     });
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.open_entry_at(PaneSide::Remote, 0, window, cx);
+        workspace.open_entry_at(PaneSlot::Right, 0, window, cx);
     });
     cx.run_until_parked();
 
@@ -11175,6 +11579,7 @@ fn seed_finished_transfer(
     let plan = TransferPlan {
         id: TransferPlanId(id.0),
         root_job_id: id,
+        remote_connection_key: None,
         source_root: job.source.clone(),
         destination_root: job.destination.clone(),
         state: TransferPlanState::Queued,
@@ -11205,7 +11610,7 @@ fn go_to_path_prefills_the_current_folder(cx: &mut TestAppContext) {
     let (fixture, base) = temp_local_fixture("goto-prefill");
     set_local_path_and_wait(&workspace, &mut cx, base.clone());
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focus_pane(PaneSide::Local, window, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
         workspace.open_go_to_path(window, cx);
     });
     cx.run_until_parked();
@@ -11232,7 +11637,12 @@ fn go_to_path_prefills_the_current_folder(cx: &mut TestAppContext) {
     workspace.read_with(&cx, |workspace, _| {
         assert!(!workspace.go_to_path.open);
         assert_eq!(
-            workspace.active_tab().expect("tab").local.path,
+            workspace
+                .left_tab()
+                .expect("tab")
+                .local()
+                .expect("local")
+                .path,
             Some(base),
             "the pane stays on the pre-filled folder"
         );
@@ -11250,7 +11660,7 @@ fn go_to_path_prefill_is_editable(cx: &mut TestAppContext) {
     std::fs::create_dir_all(&sibling).expect("sibling dir");
     set_local_path_and_wait(&workspace, &mut cx, base.clone());
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focus_pane(PaneSide::Local, window, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
         workspace.open_go_to_path(window, cx);
     });
     cx.run_until_parked();
@@ -11270,7 +11680,12 @@ fn go_to_path_prefill_is_editable(cx: &mut TestAppContext) {
 
     workspace.read_with(&cx, |workspace, _| {
         assert_eq!(
-            workspace.active_tab().expect("tab").local.path,
+            workspace
+                .left_tab()
+                .expect("tab")
+                .local()
+                .expect("local")
+                .path,
             Some(base_for_pane(&fixture)),
             "the edited prefill navigated to the fixture root"
         );
@@ -11357,10 +11772,10 @@ fn password_reveal_toggles_the_mask(cx: &mut TestAppContext) {
 fn recent_connections_menu_targets_the_row(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -11420,10 +11835,10 @@ fn recent_connections_menu_targets_the_row(cx: &mut TestAppContext) {
 fn copying_a_recent_endpoint_copies_user_host_port(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.connect_with(test_settings(), None, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
     });
     let _ = channels.command_rx.try_recv();
-    let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.handle_window_event(
             WindowEvent::TabConnected(RemoteScoped::new(
@@ -11475,11 +11890,11 @@ fn pane_divider_sets_the_split_between_the_panes(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     let local_before = cx
-        .debug_bounds("local-file-pane")
-        .expect("local pane is laid out");
+        .debug_bounds("left-file-pane")
+        .expect("left pane is laid out");
     let remote_before = cx
-        .debug_bounds("remote-file-pane")
-        .expect("remote pane is laid out");
+        .debug_bounds("right-file-pane")
+        .expect("right pane is laid out");
     let divider = cx
         .debug_bounds("pane-divider")
         .expect("the divider is laid out");
@@ -11495,18 +11910,18 @@ fn pane_divider_sets_the_split_between_the_panes(cx: &mut TestAppContext) {
         "the panes start evenly split: {local_share}"
     );
 
-    // Dragging the divider gives the local pane less room.
+    // Dragging the divider gives the left pane less room.
     workspace.update(&mut cx, |workspace, cx| {
         workspace.pane_split_ratio = 0.3;
         cx.notify();
     });
     cx.run_until_parked();
     let local_after = cx
-        .debug_bounds("local-file-pane")
-        .expect("local pane is laid out");
+        .debug_bounds("left-file-pane")
+        .expect("left pane is laid out");
     let remote_after = cx
-        .debug_bounds("remote-file-pane")
-        .expect("remote pane is laid out");
+        .debug_bounds("right-file-pane")
+        .expect("right pane is laid out");
     let total_after = local_after.size.width + remote_after.size.width;
     let share = local_after.size.width / total_after;
     assert!(
@@ -11518,11 +11933,11 @@ fn pane_divider_sets_the_split_between_the_panes(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(1400.0), px(900.0)));
     cx.run_until_parked();
     let local_resized = cx
-        .debug_bounds("local-file-pane")
-        .expect("local pane is laid out");
+        .debug_bounds("left-file-pane")
+        .expect("left pane is laid out");
     let remote_resized = cx
-        .debug_bounds("remote-file-pane")
-        .expect("remote pane is laid out");
+        .debug_bounds("right-file-pane")
+        .expect("right pane is laid out");
     let total_resized = local_resized.size.width + remote_resized.size.width;
     let share_resized = local_resized.size.width / total_resized;
     assert!(
@@ -11544,11 +11959,11 @@ fn pane_divider_stops_at_the_usable_limits(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let local = cx
-        .debug_bounds("local-file-pane")
-        .expect("local pane is laid out");
+        .debug_bounds("left-file-pane")
+        .expect("left pane is laid out");
     let remote = cx
-        .debug_bounds("remote-file-pane")
-        .expect("remote pane is laid out");
+        .debug_bounds("right-file-pane")
+        .expect("right pane is laid out");
     assert!(
         local.size.width > px(0.0) && remote.size.width > px(0.0),
         "neither pane collapses: {local:?} {remote:?}"
@@ -11571,10 +11986,15 @@ fn a_download_with_an_unusable_name_keeps_the_other_sources(cx: &mut TestAppCont
     connect_and_drain(&workspace, &mut cx, &channels);
 
     workspace.update_in(&mut cx, |workspace, _window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab");
-        tab.local.path = Some(LocalPath::new("/tmp/downloads"));
+        workspace
+            .left_tab_mut()
+            .expect("left tab")
+            .local_mut()
+            .expect("local")
+            .path = Some(LocalPath::new("/tmp/downloads"));
+        let right = workspace.right_tab_mut().expect("right tab");
         // A name with a control character cannot become a local file name.
-        tab.remote.entries = vec![
+        let entries = vec![
             RemoteEntry {
                 name: "good.txt".to_string(),
                 path: RemotePath::new("/home/tester/good.txt"),
@@ -11594,12 +12014,11 @@ fn a_download_with_an_unusable_name_keeps_the_other_sources(cx: &mut TestAppCont
                 link_target: None,
             },
         ];
-        tab.selection.selected_paths = tab
-            .remote
-            .entries
+        right.selection.selected_paths = entries
             .iter()
             .map(|entry| EntryPath::Remote(entry.path.clone()))
             .collect();
+        right.remote_mut().expect("remote").pane.entries = entries;
         workspace.download_selection(cx);
     });
 
@@ -11763,8 +12182,8 @@ fn opening_a_non_regular_local_entry_reports_instead_of_launching(cx: &mut TestA
     OPENED_SYSTEM_PATHS.with(|paths| paths.borrow_mut().clear());
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        let tab = workspace.active_tab_mut().expect("active tab");
-        tab.local.entries = vec![macsftp_core::LocalEntry {
+        let tab = workspace.left_tab_mut().expect("left tab");
+        tab.local_mut().expect("local").entries = vec![macsftp_core::LocalEntry {
             name: "daemon.sock".to_string(),
             path: LocalPath::new("/tmp/daemon.sock"),
             kind: FileKind::Other,
@@ -11774,8 +12193,8 @@ fn opening_a_non_regular_local_entry_reports_instead_of_launching(cx: &mut TestA
             link_target: None,
             is_hidden: false,
         }];
-        workspace.focused_side = PaneSide::Local;
-        workspace.open_entry_at(PaneSide::Local, 0, window, cx);
+        workspace.state.focused_slot = PaneSlot::Left;
+        workspace.open_entry_at(PaneSlot::Left, 0, window, cx);
     });
     cx.run_until_parked();
 
@@ -11867,6 +12286,7 @@ fn a_long_transfer_section_pages_its_rows(cx: &mut TestAppContext) {
             let plan = TransferPlan {
                 id: macsftp_core::TransferPlanId(id.0),
                 root_job_id: id,
+                remote_connection_key: None,
                 source_root: job.source.clone(),
                 destination_root: job.destination.clone(),
                 state: TransferPlanState::Queued,
@@ -11989,6 +12409,7 @@ fn cancel_all_transfers_is_reachable_from_chord_menu_and_palette(cx: &mut TestAp
         let plan = macsftp_core::TransferPlan {
             id: macsftp_core::TransferPlanId(id.0),
             root_job_id: id,
+            remote_connection_key: None,
             source_root: job.source.clone(),
             destination_root: job.destination.clone(),
             state: macsftp_core::TransferPlanState::Queued,
@@ -12053,6 +12474,7 @@ fn retry_failed_transfers_dispatches_only_retryable_visible_jobs(cx: &mut TestAp
         let plan = macsftp_core::TransferPlan {
             id: macsftp_core::TransferPlanId(id),
             root_job_id: TransferId(id),
+            remote_connection_key: None,
             source_root: job.source.clone(),
             destination_root: job.destination.clone(),
             state: plan_state,
@@ -12140,7 +12562,7 @@ fn copying_then_pasting_into_the_server_pane_uploads(cx: &mut TestAppContext) {
     }
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focus_pane(PaneSide::Local, window, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
     });
     cx.dispatch_action(SelectAllEntries);
     cx.run_until_parked();
@@ -12157,7 +12579,7 @@ fn copying_then_pasting_into_the_server_pane_uploads(cx: &mut TestAppContext) {
 
     // Pasting on the server side is the upload.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focus_pane(PaneSide::Remote, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
     });
     cx.dispatch_action(PasteFiles);
     cx.run_until_parked();
@@ -12189,7 +12611,7 @@ fn pasting_into_the_same_pane_reports_instead_of_moving(cx: &mut TestAppContext)
     std::fs::write(fixture.join("one.txt"), b"x").expect("fixture file");
     set_local_path_and_wait(&workspace, &mut cx, base);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        workspace.focus_pane(PaneSide::Local, window, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
     });
     cx.dispatch_action(SelectAllEntries);
     cx.run_until_parked();
@@ -12206,7 +12628,7 @@ fn pasting_into_the_same_pane_reports_instead_of_moving(cx: &mut TestAppContext)
     workspace.read_with(&cx, |workspace, _| {
         let message = workspace.status_message_for_test().unwrap_or_default();
         assert!(
-            message.contains("already on your Mac"),
+            message.contains("already in this folder"),
             "the user is told why nothing moved: {message:?}"
         );
     });
@@ -12374,4 +12796,2552 @@ fn settings_imports_selected_ssh_config_hosts_via_save_request(cx: &mut TestAppC
             }
         );
     });
+}
+
+#[gpui_kit::test]
+fn dismissing_top_modal_keeps_focus_on_next_queued_modal(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let conflict_prompt = TransferConflictPrompt {
+        request_id: ConflictRequestId(10),
+        plan_id: TransferPlanId(1),
+        transfer_id: TransferId(1),
+        source: TransferEndpoint::Local(LocalPath::new("/tmp/a.txt")),
+        destination: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+        source_size: Some(10),
+        source_modified_at: None,
+    };
+    let host_key_prompt = HostKeyPrompt {
+        request_id: TrustRequestId(20),
+        tab_id: DEFAULT_REMOTE_TAB_ID,
+        session_id: SessionId(1),
+        session_epoch: 1,
+        host: "example.com".to_string(),
+        port: 22,
+        algorithm: "ssh-ed25519".to_string(),
+        fingerprint_sha256: "SHA256:test".to_string(),
+    };
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let tab = workspace.right_tab_mut().expect("right tab");
+        tab.begin_connect(SessionId(1));
+        workspace.present_transfer_conflict(conflict_prompt.clone(), window, cx);
+        workspace.handle_window_event(WindowEvent::HostKeyUnknown(host_key_prompt), window, cx);
+    });
+    cx.run_until_parked();
+
+    // HostKeyTrust sits above TransferConflict; dismissing it must keep focus
+    // on modal_focus while TransferConflict remains queued.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.accept_host_key(TrustRequestId(20), window, cx);
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::TransferConflict)
+        );
+        assert!(
+            workspace.modal_focus.is_focused(window),
+            "focus must stay on modal_focus while TransferConflict is still queued"
+        );
+        assert!(!workspace.left_pane_focus.is_focused(window));
+    });
+
+    // Resolving the final modal returns focus to the active file pane.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.resolve_transfer_conflict(
+            &conflict_prompt,
+            ConflictDecision::Skip {
+                apply_to_all: false,
+            },
+            window,
+            cx,
+        );
+        assert_eq!(workspace.top_overlay(cx), None);
+        assert!(
+            workspace.left_pane_focus.is_focused(window),
+            "focus must return to the active pane once all modals are dismissed"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn background_tab_handshake_prompts_do_not_steal_focus_from_active_pane(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    // Put Right TabId(2) into Connecting, then open TabId(3) in Right so TabId(2) is in background.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace
+            .state
+            .find_tab_mut(DEFAULT_REMOTE_TAB_ID)
+            .expect("right tab")
+            .begin_connect(SessionId(1));
+        workspace.open_new_tab_in(PaneSlot::Right, window, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    cx.run_until_parked();
+
+    // Background tab receives HostKeyUnknown: must NOT steal focus from Left pane.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(workspace.state.right.active_tab_id(), Some(TabId(3)));
+        assert!(workspace.left_pane_focus.is_focused(window));
+
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(30),
+                tab_id: DEFAULT_REMOTE_TAB_ID,
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "bg.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:bg".to_string(),
+            }),
+            window,
+            cx,
+        );
+        assert!(
+            workspace.left_pane_focus.is_focused(window),
+            "background HostKeyUnknown must not steal focus from active pane"
+        );
+        assert!(!workspace.modal_focus.is_focused(window));
+
+        // Background tab receives KeyboardInteractivePrompt: must NOT steal focus either.
+        workspace.handle_window_event(
+            WindowEvent::KeyboardInteractivePrompt(KeyboardInteractivePrompt {
+                request_id: KeyboardInteractiveRequestId(31),
+                scope: RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1),
+                name: "2FA".to_string(),
+                instruction: "Enter code".to_string(),
+                prompts: vec![KeyboardInteractivePromptField {
+                    prompt: "Code:".to_string(),
+                    echo: false,
+                }],
+            }),
+            window,
+            cx,
+        );
+        assert!(
+            workspace.left_pane_focus.is_focused(window),
+            "background KeyboardInteractivePrompt must not steal focus from active pane"
+        );
+        assert!(!workspace.modal_focus.is_focused(window));
+    });
+}
+
+#[gpui_kit::test]
+fn accept_and_reject_host_key_update_prompt_tab_not_active_tab(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let (tab_a, tab_b) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let tab_a = workspace.right_tab().expect("right tab").id;
+        workspace
+            .state
+            .find_tab_mut(tab_a)
+            .expect("tab a")
+            .begin_connect(SessionId(1));
+        workspace.open_new_tab_in(PaneSlot::Right, window, cx);
+        let tab_b = workspace.right_tab().expect("second right tab").id;
+        workspace
+            .state
+            .find_tab_mut(tab_b)
+            .expect("tab b")
+            .begin_connect(SessionId(2));
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(40),
+                tab_id: tab_a,
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "one.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:one".to_string(),
+            }),
+            window,
+            cx,
+        );
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(41),
+                tab_id: tab_b,
+                session_id: SessionId(2),
+                session_epoch: 1,
+                host: "two.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:two".to_string(),
+            }),
+            window,
+            cx,
+        );
+        (tab_a, tab_b)
+    });
+
+    // tab_b is active, but accepting TrustRequestId(40) must update tab_a.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(workspace.state.right.active_tab_id(), Some(tab_b));
+        workspace.accept_host_key(TrustRequestId(40), window, cx);
+        assert!(matches!(
+            workspace
+                .state
+                .find_tab(tab_a)
+                .expect("tab a")
+                .remote()
+                .expect("remote")
+                .connection,
+            ConnectionState::Connecting {
+                session_id: SessionId(1),
+                session_epoch: 1
+            }
+        ));
+        assert!(matches!(
+            workspace
+                .state
+                .find_tab(tab_b)
+                .expect("tab b")
+                .remote()
+                .expect("remote")
+                .connection,
+            ConnectionState::AwaitingHostKey {
+                request_id: TrustRequestId(41),
+                ..
+            }
+        ));
+    });
+
+    // Now put tab_a back into AwaitingHostKey with TrustRequestId(42) and
+    // reject it while tab_b is still active.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(42),
+                tab_id: tab_a,
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "one.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:one".to_string(),
+            }),
+            window,
+            cx,
+        );
+        workspace.reject_host_key(TrustRequestId(42), window, cx);
+        assert!(matches!(
+            workspace
+                .state
+                .find_tab(tab_a)
+                .expect("tab a")
+                .remote()
+                .expect("remote")
+                .connection,
+            ConnectionState::Disconnected {
+                reason: DisconnectReason::UserRequested
+            }
+        ));
+        assert!(
+            matches!(
+                workspace
+                    .state
+                    .find_tab(tab_b)
+                    .expect("tab b")
+                    .remote()
+                    .expect("remote")
+                    .connection,
+                ConnectionState::AwaitingHostKey {
+                    request_id: TrustRequestId(41),
+                    ..
+                }
+            ),
+            "rejecting Tab A's host key must not disconnect active Tab B"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn edit_conflict_is_top_overlay_blocks_pane_input_and_escape_returns_to_editing(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let id = register_conflict_session(
+        &workspace,
+        &mut cx,
+        RemotePath::new("/home/tester/conflict.txt"),
+        LocalPath::new("/tmp/edits/1/conflict.txt"),
+    );
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::EditConflict)
+        );
+        assert!(crate::workspace::modals::OverlayKind::EditConflict.blocks_pane_input());
+        assert!(!workspace.can_switch_surface(cx));
+    });
+
+    // Keyboard tab/pane actions must not penetrate EditConflict.
+    cx.dispatch_action(NewTab);
+    cx.dispatch_action(crate::app_actions::FocusRightPane);
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.state.left.tabs().len(), 1);
+        assert_eq!(workspace.state.focused_slot, PaneSlot::Left);
+    });
+
+    // Escape routes through CancelActiveModal -> ConflictChoice::Later -> Editing.
+    cx.dispatch_action(CancelActiveModal);
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(workspace.top_overlay(cx), None);
+        assert_eq!(
+            cx.resources()
+                .edit_sessions
+                .session(id)
+                .map(|session| session.phase.clone()),
+            Some(EditPhase::Editing)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn overlays_bind_to_target_tab_id_and_abort_safely_when_closed(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    // Open a second Local tab in Left (`TabId(3)`) so TabId(1) remains alive when it closes.
+    let second_left = workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_new_tab_in(PaneSlot::Left, window, cx);
+        let tab_id = workspace.left_tab().expect("new left tab").id;
+        let path = workspace.default_local_path.clone();
+        workspace.switch_tab_to_local(tab_id, path, window, cx);
+        tab_id
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. ConnectForm captures target_tab_id and aborts if its target tab is gone.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_mut()
+            .expect("connect form opens");
+        assert_eq!(form.target_tab_id, Some(second_left));
+        form.host.set_value("example.com");
+        form.username.set_value("alice");
+        form.password.set_value("secret");
+        // Simulate a stale target tab (closed without clearing) to assert the submit guard.
+        form.target_tab_id = Some(TabId(999));
+        workspace.submit_connect_form(window, cx);
+        assert!(workspace.connect_form_ui.form.is_none());
+        assert_eq!(
+            workspace
+                .status_message
+                .as_deref()
+                .map(|msg| msg.to_string()),
+            Some("The target tab was closed.".to_string())
+        );
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "stale ConnectForm must not send ConnectTab for another tab"
+    );
+
+    // 2. GoToPath captures target_tab_id and aborts safely if its target tab is gone.
+    let tab1_local_before = workspace.read_with(&cx, |workspace, _| {
+        workspace
+            .state
+            .find_tab(TabId(1))
+            .expect("tab 1")
+            .local()
+            .expect("local")
+            .path
+            .clone()
+    });
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_go_to_path(window, cx);
+        assert_eq!(workspace.go_to_path.target_tab_id, Some(second_left));
+        workspace.go_to_path.input.set_value("/tmp");
+        workspace.go_to_path.target_tab_id = Some(TabId(999));
+        workspace.submit_go_to_path(window, cx);
+        assert!(!workspace.go_to_path.open);
+        assert_eq!(
+            workspace
+                .state
+                .find_tab(TabId(1))
+                .expect("tab 1")
+                .local()
+                .expect("local")
+                .path,
+            tab1_local_before,
+            "stale GoToPath must not navigate another tab"
+        );
+    });
+
+    // 3. InlineEdit captures target_tab_id and aborts safely if its target tab is gone.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.begin_new_folder(window, cx);
+        let edit = workspace
+            .modal_inputs
+            .inline_edit
+            .as_mut()
+            .expect("inline edit opens");
+        assert_eq!(edit.target_tab_id, second_left);
+        edit.target_tab_id = TabId(999);
+        workspace.submit_inline_edit(window, cx);
+        assert!(workspace.modal_inputs.inline_edit.is_none());
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "stale InlineEdit must not dispatch filesystem operations"
+    );
+
+    // 4. close_tab_by_id clears overlays bound to the closed tab automatically.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        workspace.go_to_path.open = true;
+        workspace.go_to_path.target_tab_id = Some(second_left);
+        workspace.modal_inputs.inline_edit = Some(crate::workspace::file_ops::InlineEditState {
+            target_tab_id: second_left,
+            slot: PaneSlot::Left,
+            kind: crate::workspace::file_ops::InlineEditKind::NewFolder {
+                parent: macsftp_core::FsPath::Local(LocalPath::new("/tmp")),
+            },
+            input: InputState::with_value("folder"),
+            error: None,
+        });
+        workspace.modal_inputs.delete_confirm =
+            Some(crate::workspace::file_ops::DeleteConfirmState {
+                scope: macsftp_core::FsScope::Local {
+                    tab_id: second_left,
+                    read_epoch: 0,
+                },
+                entries: vec![],
+                dont_ask_again: false,
+            });
+        workspace.close_tab_by_id(second_left, window, cx);
+        assert!(workspace.connect_form_ui.form.is_none());
+        assert!(!workspace.go_to_path.open);
+        assert!(workspace.modal_inputs.inline_edit.is_none());
+        assert!(workspace.modal_inputs.delete_confirm.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn blocking_modal_guards_workspace_tab_and_pane_keyboard_actions(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let remote_tab_id = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let tab = workspace.right_tab_mut().expect("right tab");
+        let tab_id = tab.id;
+        tab.begin_connect(SessionId(1));
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(55),
+                tab_id,
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "guard.example.com".to_string(),
+                port: 22,
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint_sha256: "SHA256:guard".to_string(),
+            }),
+            window,
+            cx,
+        );
+        tab_id
+    });
+    cx.run_until_parked();
+
+    // Keyboard actions must be blocked while HostKeyTrust is active.
+    cx.dispatch_action(NewTab);
+    cx.dispatch_action(CloseTab);
+    cx.dispatch_action(crate::app_actions::FocusRightPane);
+    cx.dispatch_action(crate::app_actions::TabSwitcherNext);
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.left.tabs().len(),
+            1,
+            "NewTab and CloseTab must not fire while a blocking modal is open"
+        );
+        assert_eq!(
+            workspace.state.focused_slot,
+            PaneSlot::Left,
+            "FocusRightPane must not steal focus while a blocking modal is open"
+        );
+        assert!(
+            !workspace.tab_switcher.open,
+            "TabSwitcherNext must not open while a blocking modal is open"
+        );
+    });
+
+    // Programmatic close_tab_by_id closes the remote tab, replaces it with a
+    // fresh Empty tab, and drains its modal.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.close_tab_by_id(remote_tab_id, window, cx);
+        assert_eq!(workspace.state.right.tabs().len(), 1);
+        assert_ne!(
+            workspace.right_tab().expect("replacement").id,
+            remote_tab_id
+        );
+        assert!(workspace.state.modals.active.is_empty());
+    });
+}
+
+// ── ADR-0007 dual-pane decoupled tabs & position-independent sessions ─────────
+
+#[gpui_kit::test]
+fn remote_left_local_right_bidirectional_transfers_and_smart_shortcuts(cx: &mut TestAppContext) {
+    use crate::app_actions::{CopyFiles, DownloadSelection, PasteFiles, UploadSelection};
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let (fixture, local_dir) = temp_local_fixture("swapped-transfers");
+    std::fs::write(fixture.join("upload.txt"), b"local-data").expect("write upload fixture");
+
+    // Put Remote on Left (`TabId(1)`) and Local on Right (`TabId(2)`).
+    let (left_remote_id, right_local_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left tab").id;
+        let right_id = workspace.right_tab().expect("right tab").id;
+        workspace.connect_tab_with(left_id, test_settings(), None, window, cx);
+        workspace.switch_tab_to_local(right_id, local_dir.clone(), window, cx);
+        (left_id, right_id)
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    while channels.command_rx.try_recv().is_ok() {}
+
+    let scope = RemoteEventScope::new(left_remote_id, SessionId(1), 1);
+    let remote_file = RemotePath::new("/home/tester/server.txt");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope.clone(),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+        workspace.handle_window_event(
+            WindowEvent::RemoteDirLoaded(RemoteScoped::new(
+                scope,
+                RemoteDirSnapshot {
+                    path: RemotePath::new(TEST_REMOTE_ROOT),
+                    entries: vec![RemoteEntry {
+                        name: "server.txt".to_string(),
+                        path: remote_file.clone(),
+                        kind: FileKind::File,
+                        size: Some(42),
+                        permissions: Some(0o644),
+                        modified_at: None,
+                        link_target: None,
+                    }],
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. Unified transfer from Left (Remote) -> Right (Local) downloads.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(workspace.can_transfer_between_active_panes());
+        workspace.select_index(PaneSlot::Left, 0, cx);
+        workspace.transfer_selection_to_opposite_pane(PaneSlot::Left, cx);
+    });
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("Left(Remote)->Right(Local) must start download")
+    {
+        AppCommand::StartTransfer(cmd) => {
+            assert_eq!(cmd.tab_id, left_remote_id);
+            assert_eq!(cmd.direction, TransferDirection::Download);
+            assert_eq!(
+                cmd.sources,
+                vec![TransferEndpoint::Remote(remote_file.clone())]
+            );
+            assert_eq!(
+                cmd.destination,
+                TransferEndpoint::Local(local_dir.join("server.txt"))
+            );
+        }
+        other => panic!("expected download StartTransfer, got {other:?}"),
+    }
+
+    // 2. Unified transfer from Right (Local) -> Left (Remote) uploads.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.select_index(PaneSlot::Right, 0, cx);
+        workspace.transfer_selection_to_opposite_pane(PaneSlot::Right, cx);
+    });
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("Right(Local)->Left(Remote) must start upload")
+    {
+        AppCommand::StartTransfer(cmd) => {
+            assert_eq!(cmd.tab_id, left_remote_id);
+            assert_eq!(cmd.direction, TransferDirection::Upload);
+            assert_eq!(
+                cmd.destination,
+                TransferEndpoint::Remote(RemotePath::new("/home/tester/upload.txt"))
+            );
+        }
+        other => panic!("expected upload StartTransfer, got {other:?}"),
+    }
+
+    // 3. Smart shortcuts ⌘U / ⌘D resolve swapped Remote-Left / Local-Right automatically.
+    cx.dispatch_action(UploadSelection);
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd)) if cmd.direction == TransferDirection::Upload && cmd.tab_id == left_remote_id
+        ),
+        "⌘U must upload from Right(Local) to Left(Remote)"
+    );
+    cx.dispatch_action(DownloadSelection);
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd)) if cmd.direction == TransferDirection::Download && cmd.tab_id == left_remote_id
+        ),
+        "⌘D must download from Left(Remote) to Right(Local)"
+    );
+
+    // 4. CopyFiles in Left(Remote) + PasteFiles in Right(Local) downloads; reverse uploads.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    cx.dispatch_action(CopyFiles);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(
+            workspace.file_clipboard.source_tab_id(),
+            Some(left_remote_id)
+        );
+        assert!(workspace.can_paste_into_slot(PaneSlot::Right));
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    cx.dispatch_action(PasteFiles);
+    assert!(matches!(
+        channels.command_rx.try_recv(),
+        Ok(AppCommand::StartTransfer(cmd)) if cmd.direction == TransferDirection::Download
+    ));
+
+    cx.dispatch_action(CopyFiles);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(
+            workspace.file_clipboard.source_tab_id(),
+            Some(right_local_id)
+        );
+        assert!(workspace.can_paste_into_slot(PaneSlot::Left));
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    cx.dispatch_action(PasteFiles);
+    assert!(matches!(
+        channels.command_rx.try_recv(),
+        Ok(AppCommand::StartTransfer(cmd)) if cmd.direction == TransferDirection::Upload
+    ));
+
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[gpui_kit::test]
+fn same_endpoint_combinations_disable_transfer_and_show_status_guidance(cx: &mut TestAppContext) {
+    use crate::app_actions::{CopyFiles, DownloadSelection, PasteFiles, UploadSelection};
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let (fixture_a, dir_a) = temp_local_fixture("same-local-a");
+    let (fixture_b, dir_b) = temp_local_fixture("same-local-b");
+    std::fs::write(fixture_a.join("a.txt"), b"a").expect("file a");
+    std::fs::write(fixture_b.join("b.txt"), b"b").expect("file b");
+
+    // 1. Local ↔ Local: TransferSelection & Copy/Paste initiate LocalCopy,
+    // while ⌘U (UploadSelection) / ⌘D (DownloadSelection) stay scoped to Local ↔ Remote.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        set_left_local_path(workspace, dir_a.clone(), window, cx);
+        let right_id = workspace.right_tab().expect("right tab").id;
+        workspace.switch_tab_to_local(right_id, dir_b.clone(), window, cx);
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert!(
+            workspace.can_transfer_between_active_panes(),
+            "Local ↔ Local must enable cross-pane copy"
+        );
+        workspace.select_index(PaneSlot::Left, 0, cx);
+        workspace.transfer_selection_to_opposite_pane(PaneSlot::Left, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd))
+                if cmd.direction == TransferDirection::LocalCopy
+                    && cmd.remote_connection_key.is_none()
+        ),
+        "TransferSelection between two Local panes must emit LocalCopy"
+    );
+
+    // ⌘U / ⌘D must NOT hijack Local ↔ Local copies.
+    cx.dispatch_action(UploadSelection);
+    cx.dispatch_action(DownloadSelection);
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "⌘U/⌘D must remain scoped to Local ↔ Remote pairs"
+    );
+
+    // ⌘C in Left(Local) + ⌘V in Right(Local) starts a LocalCopy.
+    cx.dispatch_action(CopyFiles);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert!(workspace.can_paste_into_slot(PaneSlot::Right));
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    cx.dispatch_action(PasteFiles);
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd)) if cmd.direction == TransferDirection::LocalCopy
+        ),
+        "Copy + Paste across two Local panes must emit LocalCopy"
+    );
+
+    // 2. Remote ↔ Remote: disconnected disables transfer; connected enables
+    //    TransferSelection & Copy/Paste while ⌘U/⌘D stay scoped to Local ↔ Remote.
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.connect_tab_with(left_id, test_settings(), None, window, cx);
+        workspace.connect_tab_with(right_id, test_settings(), None, window, cx);
+        (left_id, right_id)
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+    // Only Left connected, Right still Connecting -> transfer must stay disabled.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                RemoteEventScope::new(left_id, SessionId(1), 1),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+        assert!(!workspace.can_transfer_between_active_panes());
+        workspace.transfer_selection_to_opposite_pane(PaneSlot::Left, cx);
+        assert!(
+            workspace
+                .status_message_for_test()
+                .unwrap_or_default()
+                .contains("Connect both servers before transferring.")
+        );
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // Now connect Right as well -> Remote ↔ Remote becomes transferable via
+    // TransferSelection & Copy/Paste, while ⌘U/⌘D remain strictly Local ↔ Remote.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                RemoteEventScope::new(right_id, SessionId(2), 1),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+        workspace.handle_window_event(
+            WindowEvent::RemoteDirLoaded(RemoteScoped::new(
+                RemoteEventScope::new(left_id, SessionId(1), 1),
+                RemoteDirSnapshot {
+                    path: RemotePath::new(TEST_REMOTE_ROOT),
+                    entries: vec![RemoteEntry {
+                        name: "remote.bin".to_string(),
+                        path: RemotePath::new(format!("{TEST_REMOTE_ROOT}/remote.bin")),
+                        kind: FileKind::File,
+                        size: Some(128),
+                        modified_at: None,
+                        permissions: None,
+                        link_target: None,
+                    }],
+                },
+            )),
+            window,
+            cx,
+        );
+        workspace.select_index(PaneSlot::Left, 0, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+        assert!(workspace.can_transfer_between_active_panes());
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    cx.dispatch_action(crate::app_actions::TransferSelection);
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd))
+                if cmd.direction == TransferDirection::RemoteTransfer
+                    && cmd.tab_id == left_id
+                    && cmd.destination_remote.as_ref().is_some_and(|dst| dst.tab_id == right_id)
+        ),
+        "TransferSelection between two connected Remote panes must emit RemoteTransfer"
+    );
+
+    cx.dispatch_action(UploadSelection);
+    cx.dispatch_action(DownloadSelection);
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "⌘U/⌘D must remain scoped to Local ↔ Remote pairs"
+    );
+
+    cx.dispatch_action(CopyFiles);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert!(workspace.can_paste_into_slot(PaneSlot::Right));
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    cx.dispatch_action(PasteFiles);
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd)) if cmd.direction == TransferDirection::RemoteTransfer
+        ),
+        "Copy + Paste across two connected Remote panes must emit RemoteTransfer"
+    );
+
+    let _ = std::fs::remove_dir_all(&fixture_a);
+    let _ = std::fs::remove_dir_all(&fixture_b);
+}
+
+#[gpui_kit::test]
+fn move_tab_to_opposite_pane_and_swap_active_tabs_preserve_live_session(cx: &mut TestAppContext) {
+    use crate::app_actions::{MoveTabToOppositePane, SwapActiveTabs};
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+
+    // Customize Right remote tab's sort & show_hidden before moving.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let right = workspace.right_tab_mut().expect("right remote tab");
+        right.sort.field = FileSortField::Size;
+        right.sort.direction = SortDirection::Descending;
+        right.show_hidden = true;
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+
+    // Move sole Right tab (`TabId(2)`) to Left.
+    cx.dispatch_action(MoveTabToOppositePane);
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.state.focused_slot, PaneSlot::Left);
+        let moved = workspace
+            .left_tab()
+            .expect("moved tab is now active on Left");
+        assert_eq!(moved.id, DEFAULT_REMOTE_TAB_ID);
+        assert_eq!(moved.session_epoch, 1);
+        assert!(matches!(
+            moved.remote().expect("still remote").connection,
+            ConnectionState::Connected { .. }
+        ));
+        assert_eq!(moved.sort.field, FileSortField::Size);
+        assert_eq!(moved.sort.direction, SortDirection::Descending);
+        assert!(moved.show_hidden);
+
+        // Vacated Right pane gets a fresh Empty tab with a brand-new TabId.
+        let replacement = workspace
+            .right_tab()
+            .expect("vacated pane must stay non-empty");
+        assert_ne!(replacement.id, DEFAULT_REMOTE_TAB_ID);
+        assert!(matches!(replacement.target, PaneTarget::Empty));
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "moving a connected tab across panes must not send DisconnectTab or CloseTab"
+    );
+
+    // Swap active tabs: connected remote tab returns to Right, Empty moves to Left.
+    cx.dispatch_action(SwapActiveTabs);
+    workspace.read_with(&cx, |workspace, _| {
+        let right = workspace.right_tab().expect("right tab after swap");
+        assert_eq!(right.id, DEFAULT_REMOTE_TAB_ID);
+        assert_eq!(right.session_epoch, 1);
+        assert!(matches!(
+            right.remote().expect("still remote").connection,
+            ConnectionState::Connected { .. }
+        ));
+        assert!(matches!(
+            workspace.left_tab().expect("left tab after swap").target,
+            PaneTarget::Empty
+        ));
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "swapping active tabs must preserve the live session without reconnecting"
+    );
+}
+
+#[gpui_kit::test]
+fn per_tab_sort_and_hidden_files_are_independent_and_inherit_config_defaults(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let (fixture, dir) = temp_local_fixture("per-tab-defaults");
+
+    // Global config default is respected when a new tab becomes Local.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        cx.resources_mut()
+            .config
+            .set_show_local_hidden_files(true)
+            .expect("set global default");
+        let right_id = workspace.right_tab().expect("right tab").id;
+        workspace.switch_tab_to_local(right_id, dir.clone(), window, cx);
+    });
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(
+            !workspace.left_tab().expect("left").show_hidden,
+            "existing left tab keeps its own show_hidden"
+        );
+        assert!(
+            workspace.right_tab().expect("right").show_hidden,
+            "newly switched local tab inherits config.show_local_hidden_files"
+        );
+
+        // Toggling Right does NOT mutate Left or global config.json.
+        workspace.toggle_hidden_files_for(PaneSlot::Right, cx);
+        assert!(!workspace.right_tab().expect("right").show_hidden);
+        assert!(
+            cx.resources().config.config().show_local_hidden_files,
+            "per-tab toggle must not overwrite config.json"
+        );
+
+        // Sorting Left leaves Right's sort untouched.
+        workspace.set_sort_for(
+            PaneSlot::Left,
+            FileSortField::Size,
+            SortDirection::Descending,
+            cx,
+        );
+        assert_eq!(
+            workspace.left_tab().expect("left").sort.field,
+            FileSortField::Size
+        );
+        assert_eq!(
+            workspace.left_tab().expect("left").sort.direction,
+            SortDirection::Descending
+        );
+        assert_eq!(
+            workspace.right_tab().expect("right").sort.field,
+            FileSortField::Name
+        );
+        assert_eq!(
+            workspace.right_tab().expect("right").sort.direction,
+            SortDirection::Ascending
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[gpui_kit::test]
+fn dual_empty_tabs_scroll_independently_and_launch_local_files_in_place(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        for index in 0..6 {
+            cx.resources_mut()
+                .recents
+                .upsert(macsftp_storage::RecentEntryInput {
+                    host: format!("dual-empty-{index}.example.com"),
+                    port: 22,
+                    username: "operator".into(),
+                    profile_id: None,
+                    display_name: None,
+                    last_remote_path: None,
+                    last_connected_at: index,
+                })
+                .expect("seed recent");
+        }
+        let left_id = workspace.left_tab().expect("left").id;
+        workspace.switch_tab_to_empty(left_id, window, cx);
+    });
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+
+    let left_viewport = cx
+        .debug_bounds("left-list-container-viewport")
+        .expect("left empty viewport");
+    let right_viewport = cx
+        .debug_bounds("right-list-container-viewport")
+        .expect("right empty viewport");
+    assert!(cx.debug_bounds("pane-empty-card-left").is_some());
+    assert!(cx.debug_bounds("pane-empty-card-right").is_some());
+    assert!(cx.debug_bounds("connect-remote-left").is_some());
+    assert!(cx.debug_bounds("connect-remote-right").is_some());
+    assert!(left_viewport.right() <= right_viewport.left());
+
+    // Scroll only Left; Right's empty_scroll stays at 0.
+    cx.simulate_event(ScrollWheelEvent {
+        position: left_viewport.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
+        ..Default::default()
+    });
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(workspace.left.empty_scroll.offset().y < px(0.0));
+        assert_eq!(workspace.right.empty_scroll.offset().y, px(0.0));
+        assert_eq!(workspace.window_title(), crate::APP_NAME);
+    });
+
+    // Switch Left Empty tab to Local Files in place.
+    let (fixture, local_dir) = temp_local_fixture("empty-to-local");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        workspace.switch_tab_to_local(left_id, local_dir.clone(), window, cx);
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace
+                .left_tab()
+                .expect("left")
+                .local()
+                .expect("local")
+                .path,
+            Some(local_dir)
+        );
+    });
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[gpui_kit::test]
+fn same_directory_local_mutation_syncs_sibling_tabs_and_remote_dir_loaded_fans_out(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let (fixture, shared_dir) = temp_local_fixture("same-dir-sync");
+
+    // 1. Two Local tabs showing the same folder: creating a folder in Left reloads Right too.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        set_left_local_path(workspace, shared_dir.clone(), window, cx);
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.switch_tab_to_local(right_id, shared_dir.clone(), window, cx);
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+        workspace.begin_new_folder(window, cx);
+        if let Some(edit) = &mut workspace.modal_inputs.inline_edit {
+            edit.input.set_value("SyncedFolder");
+        }
+        workspace.submit_inline_edit(window, cx);
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace
+                .left_tab()
+                .expect("left")
+                .local()
+                .expect("local")
+                .entries
+                .iter()
+                .any(|entry| entry.name == "SyncedFolder"),
+            "left tab must list SyncedFolder"
+        );
+        assert!(
+            workspace
+                .right_tab()
+                .expect("right")
+                .local()
+                .expect("local")
+                .entries
+                .iter()
+                .any(|entry| entry.name == "SyncedFolder"),
+            "sibling local tab showing same folder must also reload SyncedFolder"
+        );
+    });
+
+    // 2. Two Remote tabs on the same (ConnectionKey, path) with different sorts:
+    // RemoteDirLoaded on Left fans out to Right with Right's own sort + selection pruning.
+    let shared_key = test_connection_key(SessionId(55));
+    let shared_remote = RemotePath::new("/srv/shared");
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, _window, _cx| {
+        let left = workspace.left_tab_mut().expect("left");
+        let left_id = left.id;
+        left.switch_to_remote("srv", false);
+        left.session_epoch = 1;
+        left.sort.field = FileSortField::Name;
+        left.sort.direction = SortDirection::Ascending;
+        let left_remote = left.remote_mut().expect("left remote");
+        left_remote.connection = ConnectionState::Connected {
+            session_id: SessionId(1),
+            session_epoch: 1,
+            connected_at: Timestamp::from_secs_since_epoch(1),
+        };
+        left_remote.connection_key = Some(Box::new(shared_key.clone()));
+        left_remote.pane.path = Some(shared_remote.clone());
+
+        let right = workspace.right_tab_mut().expect("right");
+        let right_id = right.id;
+        right.switch_to_remote("srv", false);
+        right.session_epoch = 1;
+        right.sort.field = FileSortField::Size;
+        right.sort.direction = SortDirection::Descending;
+        right.selection.selected_paths = vec![
+            EntryPath::Remote(RemotePath::new("/srv/shared/a-small.txt")),
+            EntryPath::Remote(RemotePath::new("/srv/shared/deleted.txt")),
+        ];
+        let right_remote = right.remote_mut().expect("right remote");
+        right_remote.connection = ConnectionState::Connected {
+            session_id: SessionId(2),
+            session_epoch: 1,
+            connected_at: Timestamp::from_secs_since_epoch(1),
+        };
+        right_remote.connection_key = Some(Box::new(shared_key.clone()));
+        right_remote.pane.path = Some(shared_remote.clone());
+        (left_id, right_id)
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::RemoteDirLoaded(RemoteScoped::new(
+                RemoteEventScope::new(left_id, SessionId(1), 1),
+                RemoteDirSnapshot {
+                    path: shared_remote.clone(),
+                    entries: vec![
+                        RemoteEntry {
+                            name: "a-small.txt".into(),
+                            path: RemotePath::new("/srv/shared/a-small.txt"),
+                            kind: FileKind::File,
+                            size: Some(10),
+                            permissions: Some(0o644),
+                            modified_at: None,
+                            link_target: None,
+                        },
+                        RemoteEntry {
+                            name: "z-big.txt".into(),
+                            path: RemotePath::new("/srv/shared/z-big.txt"),
+                            kind: FileKind::File,
+                            size: Some(9_000),
+                            permissions: Some(0o644),
+                            modified_at: None,
+                            link_target: None,
+                        },
+                    ],
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "sibling fan-out must reuse cloned entries without extra SFTP RTT"
+    );
+    workspace.read_with(&cx, |workspace, _| {
+        let left_names: Vec<&str> = workspace
+            .state
+            .find_tab(left_id)
+            .expect("left")
+            .remote()
+            .expect("remote")
+            .pane
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        let right_tab = workspace.state.find_tab(right_id).expect("right");
+        let right_names: Vec<&str> = right_tab
+            .remote()
+            .expect("remote")
+            .pane
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            left_names,
+            vec!["a-small.txt", "z-big.txt"],
+            "left tab keeps Name Ascending order"
+        );
+        assert_eq!(
+            right_names,
+            vec!["z-big.txt", "a-small.txt"],
+            "right tab must receive fanned-out entries re-sorted by its own Size Descending order"
+        );
+        assert_eq!(
+            right_tab.selection.selected_paths,
+            vec![EntryPath::Remote(RemotePath::new(
+                "/srv/shared/a-small.txt"
+            ))],
+            "disappeared entries must be pruned from sibling selection"
+        );
+    });
+
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[gpui_kit::test]
+fn dual_pane_concurrent_modals_prioritize_focused_slot_and_surface_opposite_pane(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace
+            .left_tab_mut()
+            .expect("left")
+            .begin_connect(SessionId(1));
+        workspace
+            .right_tab_mut()
+            .expect("right")
+            .begin_connect(SessionId(2));
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(101),
+                tab_id: left_id,
+                session_id: SessionId(1),
+                session_epoch: 1,
+                host: "left.example.com".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint_sha256: "SHA256:left".into(),
+            }),
+            window,
+            cx,
+        );
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(102),
+                tab_id: right_id,
+                session_id: SessionId(2),
+                session_epoch: 1,
+                host: "right.example.com".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint_sha256: "SHA256:right".into(),
+            }),
+            window,
+            cx,
+        );
+        (left_id, right_id)
+    });
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.state.focused_slot = PaneSlot::Left;
+        assert_eq!(
+            workspace
+                .active_host_key_prompt()
+                .map(|p| (p.request_id, p.tab_id)),
+            Some((TrustRequestId(101), left_id)),
+            "focused Left pane's prompt wins over Right pane's prompt"
+        );
+
+        workspace.state.focused_slot = PaneSlot::Right;
+        assert_eq!(
+            workspace
+                .active_host_key_prompt()
+                .map(|p| (p.request_id, p.tab_id)),
+            Some((TrustRequestId(102), right_id)),
+            "focused Right pane's prompt wins when Right is focused"
+        );
+
+        // Dismissing Right's prompt surfaces Left's prompt even while Right stays focused.
+        workspace.accept_host_key(TrustRequestId(102), window, cx);
+        assert_eq!(
+            workspace
+                .active_host_key_prompt()
+                .map(|p| (p.request_id, p.tab_id)),
+            Some((TrustRequestId(101), left_id)),
+            "opposite pane's pending modal surfaces once focused pane has none"
+        );
+        assert!(
+            workspace.modal_focus.is_focused(window),
+            "focus must stay on modal_focus while opposite pane's modal remains"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn clean_remote_residual_temps_dedups_in_flight_and_clears_on_cleared_event(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let settings = test_settings();
+    let temp_path = "/srv/.report.txt.macsftp-part-77";
+    let record = macsftp_core::ResidualTempRecord {
+        connection_key: format!("{}:{}", settings.host, settings.port),
+        direction: TransferDirection::Upload,
+        transfer_id: TransferId(77),
+        path: temp_path.into(),
+        created_at: Timestamp::from_secs_since_epoch(1),
+    };
+
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let profile = save_settings_fixture(cx, ProfileId(77), "Mock Server", &settings);
+        cx.resources_mut()
+            .residual_temps
+            .add_and_save(record.clone())
+            .expect("seed residual temp record");
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.connect_tab_with(left_id, settings.clone(), Some(profile.id), window, cx);
+        workspace.connect_tab_with(right_id, settings.clone(), Some(profile.id), window, cx);
+        (left_id, right_id)
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // Both Left and Right connect to the same server: residual cleanup must fire ONCE.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        for (tab_id, session_id) in [(left_id, SessionId(1)), (right_id, SessionId(2))] {
+            let epoch = workspace
+                .state
+                .find_tab(tab_id)
+                .expect("tab exists")
+                .session_epoch;
+            workspace.handle_window_event(
+                WindowEvent::TabConnected(RemoteScoped::new(
+                    RemoteEventScope::new(tab_id, session_id, epoch),
+                    TabConnected {
+                        remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                    },
+                )),
+                window,
+                cx,
+            );
+        }
+    });
+
+    let mut clean_commands = 0;
+    while let Ok(command) = channels.command_rx.try_recv() {
+        if matches!(command, AppCommand::RemoveRemoteTempFile { .. }) {
+            clean_commands += 1;
+        }
+    }
+    assert_eq!(
+        clean_commands, 1,
+        "concurrent connections to the same server must deduplicate in-flight residual cleanups"
+    );
+
+    workspace.read_with(&cx, |_workspace, cx| {
+        assert!(
+            cx.resources()
+                .in_flight_residual_cleanups
+                .contains(&(TransferId(77), temp_path.to_string()))
+        );
+    });
+
+    // ResidualTempCleared removes the in-flight dedup entry and persists removal.
+    cx.update(|_window, cx| {
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::ResidualTempCleared {
+                transfer_id: TransferId(77),
+                path: temp_path.into(),
+            },
+            cx,
+        );
+    });
+    workspace.read_with(&cx, |_workspace, cx| {
+        assert!(
+            !cx.resources()
+                .in_flight_residual_cleanups
+                .contains(&(TransferId(77), temp_path.to_string())),
+            "ResidualTempCleared must clear the in-flight dedup entry"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn tab_drag_payload_cross_pane_drop_preserves_live_session_and_rejects_same_pane_or_sole_empty(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+    cx.simulate_resize(size(px(960.0), px(600.0)));
+    cx.run_until_parked();
+
+    let (remote_tab_id, initial_epoch) = workspace.read_with(&cx, |workspace, _| {
+        let tab = workspace.right_tab().expect("connected right tab");
+        assert!(matches!(
+            tab.remote().expect("remote").connection,
+            ConnectionState::Connected { .. }
+        ));
+        (tab.id, tab.session_epoch)
+    });
+
+    // Helper: perform a pointer drag from `from` to `to` past GPUI's drag threshold.
+    let drag_between = |cx: &mut gpui_kit::VisualTestContext,
+                        from: gpui_kit::Point<Pixels>,
+                        to: gpui_kit::Point<Pixels>| {
+        cx.simulate_mouse_down(
+            from,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(from.x + px(12.0), from.y),
+            Some(gpui_kit::MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            to,
+            Some(gpui_kit::MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            to,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.run_until_parked();
+    };
+
+    // 1. Same-pane drop is a pure no-op.
+    let tab_center = cx
+        .debug_bounds("pane-active-tab-right")
+        .expect("right tab bounds")
+        .center();
+    let right_bar_target = cx
+        .debug_bounds("pane-tab-bar-right")
+        .expect("right tab bar bounds");
+    drag_between(
+        &mut cx,
+        tab_center,
+        point(
+            right_bar_target.right() - px(40.0),
+            right_bar_target.center().y,
+        ),
+    );
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.locate_tab_slot(remote_tab_id),
+            Some(PaneSlot::Right),
+            "dropping a tab onto its own tab bar must be a no-op"
+        );
+        assert_eq!(
+            workspace
+                .state
+                .find_tab(remote_tab_id)
+                .expect("tab still exists")
+                .session_epoch,
+            initial_epoch
+        );
+    });
+
+    // 2. Cross-pane drop onto Left tab bar moves the tab preserving TabId & session_epoch.
+    let left_bar_center = cx
+        .debug_bounds("pane-tab-bar-left")
+        .expect("left tab bar bounds")
+        .center();
+    drag_between(&mut cx, tab_center, left_bar_center);
+
+    while let Ok(command) = channels.command_rx.try_recv() {
+        assert!(
+            !matches!(
+                command,
+                AppCommand::DisconnectTab { .. } | AppCommand::CloseTab { .. }
+            ),
+            "dragging a connected tab across panes must not disconnect it: {command:?}"
+        );
+    }
+
+    let sole_empty_right_id = workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.locate_tab_slot(remote_tab_id),
+            Some(PaneSlot::Left),
+            "cross-pane drop must move tab into Left"
+        );
+        assert_eq!(
+            workspace.state.focused_slot,
+            PaneSlot::Left,
+            "cross-pane drop must focus the target pane"
+        );
+        let moved = workspace.state.find_tab(remote_tab_id).expect("moved tab");
+        assert_eq!(moved.session_epoch, initial_epoch);
+        assert!(matches!(
+            moved.remote().expect("remote").connection,
+            ConnectionState::Connected { .. }
+        ));
+        let right = workspace
+            .right_tab()
+            .expect("vacated pane receives Empty tab");
+        assert!(right.is_empty());
+        assert_ne!(
+            right.id, remote_tab_id,
+            "replacement Empty tab must have a fresh TabId"
+        );
+        assert_eq!(workspace.state.right.tabs().len(), 1);
+        right.id
+    });
+
+    // 3. The sole Empty tab on Right is not draggable and cannot be moved to Left.
+    let left_count_before = workspace.read_with(&cx, |w, _| w.state.left.tabs().len());
+    let empty_tab_center = cx
+        .debug_bounds("pane-active-tab-right")
+        .expect("sole empty tab bounds")
+        .center();
+    let left_bar_center = cx
+        .debug_bounds("pane-tab-bar-left")
+        .expect("left tab bar bounds")
+        .center();
+    drag_between(&mut cx, empty_tab_center, left_bar_center);
+
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.locate_tab_slot(sole_empty_right_id),
+            Some(PaneSlot::Right),
+            "a pane's sole Empty tab must not be draggable to the opposite pane"
+        );
+        assert_eq!(
+            workspace.state.left.tabs().len(),
+            left_count_before,
+            "dragging a sole Empty tab must not inflate tabs in the opposite pane"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn tab_context_menu_actions_move_switch_to_local_open_new_and_close_target_tab(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+
+    let (remote_tab_id, connected_epoch) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+        let remote = workspace.right_tab().expect("right remote tab");
+        (remote.id, remote.session_epoch)
+    });
+    cx.run_until_parked();
+
+    // NewTabInSlotAction opens a new Empty tab specifically in Right even while Left is focused.
+    cx.dispatch_action(app_actions::NewTabInSlotAction {
+        slot: PaneSlot::Right,
+    });
+    cx.run_until_parked();
+    let right_empty_id = workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.state.right.tabs().len(), 2);
+        let active = workspace.right_tab().expect("new active right tab");
+        assert!(active.is_empty());
+        assert_ne!(active.id, remote_tab_id);
+        active.id
+    });
+
+    // MoveTabContextAction moves the INACTIVE remote tab from Right to Left preserving its live session.
+    cx.dispatch_action(app_actions::MoveTabContextAction {
+        tab_id: remote_tab_id.0,
+        target_slot: PaneSlot::Left,
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.locate_tab_slot(remote_tab_id),
+            Some(PaneSlot::Left)
+        );
+        let moved = workspace.state.find_tab(remote_tab_id).expect("moved tab");
+        assert_eq!(moved.session_epoch, connected_epoch);
+        assert!(matches!(
+            moved.remote().expect("remote").connection,
+            ConnectionState::Connected { .. }
+        ));
+    });
+
+    // SwitchTabToLocalAction disconnects the old remote session, bumps session_epoch, and switches to Local.
+    cx.dispatch_action(app_actions::SwitchTabToLocalAction {
+        tab_id: remote_tab_id.0,
+    });
+    cx.run_until_parked();
+    let mut saw_disconnect = false;
+    while let Ok(command) = channels.command_rx.try_recv() {
+        if matches!(command, AppCommand::DisconnectTab { tab_id } if tab_id == remote_tab_id) {
+            saw_disconnect = true;
+        }
+    }
+    assert!(
+        saw_disconnect,
+        "Switch to Local Files on a connected remote tab must disconnect its runtime actor"
+    );
+    workspace.read_with(&cx, |workspace, _| {
+        let switched = workspace
+            .state
+            .find_tab(remote_tab_id)
+            .expect("switched tab");
+        assert!(switched.local().is_some());
+        assert!(
+            switched.session_epoch > connected_epoch,
+            "in-place switch to Local must fence late remote events by bumping session_epoch"
+        );
+    });
+
+    // CloseTabContextAction closes the targeted tab, while sole Empty tab on Right remains protected.
+    cx.dispatch_action(app_actions::CloseTabContextAction {
+        tab_id: remote_tab_id.0,
+    });
+    cx.dispatch_action(app_actions::CloseTabContextAction {
+        tab_id: right_empty_id.0,
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(workspace.state.find_tab(remote_tab_id).is_none());
+        assert_eq!(
+            workspace.state.right.active_tab_id(),
+            Some(right_empty_id),
+            "sole Empty tab must not be closed via context menu action"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn sibling_tab_shows_editing_in_another_tab_without_upload_button(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let settings = test_settings();
+    let remote_path = RemotePath::new(format!("{TEST_REMOTE_ROOT}/notes.txt"));
+    let remote_entry = RemoteEntry {
+        name: "notes.txt".into(),
+        path: remote_path.clone(),
+        kind: FileKind::File,
+        size: Some(64),
+        permissions: Some(0o644),
+        modified_at: None,
+        link_target: None,
+    };
+
+    let (left_id, right_id, connection_key) =
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let profile = save_settings_fixture(cx, ProfileId(88), "Sibling Server", &settings);
+            let left_id = workspace.left_tab().expect("left").id;
+            let right_id = workspace.right_tab().expect("right").id;
+            workspace.connect_tab_with(left_id, settings.clone(), Some(profile.id), window, cx);
+            workspace.connect_tab_with(right_id, settings.clone(), Some(profile.id), window, cx);
+            for (tab_id, session_id) in [(left_id, SessionId(1)), (right_id, SessionId(2))] {
+                let epoch = workspace.state.find_tab(tab_id).expect("tab").session_epoch;
+                workspace.handle_window_event(
+                    WindowEvent::TabConnected(RemoteScoped::new(
+                        RemoteEventScope::new(tab_id, session_id, epoch),
+                        TabConnected {
+                            remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                        },
+                    )),
+                    window,
+                    cx,
+                );
+                let tab = workspace.state.find_tab_mut(tab_id).expect("tab");
+                tab.remote_mut().expect("remote").pane.entries = vec![remote_entry.clone()];
+                tab.selection.selected_paths = vec![EntryPath::Remote(remote_path.clone())];
+            }
+            let connection_key = workspace
+                .state
+                .find_tab(right_id)
+                .expect("right")
+                .remote()
+                .expect("remote")
+                .connection_key
+                .as_deref()
+                .expect("connection key")
+                .clone();
+
+            let (session_id, temp_path) = write_edit_temp_fixture(cx, "notes.txt", b"edited notes");
+            let right_epoch = workspace
+                .state
+                .find_tab(right_id)
+                .expect("right")
+                .session_epoch;
+            cx.resources_mut().edit_sessions.register(EditSession {
+                tab_id: right_id,
+                session_epoch: right_epoch,
+                connection_key: connection_key.clone(),
+                local_modified: true,
+                ..edit_session_fixture(session_id, remote_path.clone(), temp_path)
+            });
+            workspace.focus_pane(PaneSlot::Right, window, cx);
+            (left_id, right_id, connection_key)
+        });
+    while channels.command_rx.try_recv().is_ok() {}
+    cx.simulate_resize(size(px(960.0), px(600.0)));
+    cx.run_until_parked();
+
+    // Owner tab (Right): Upload Changes is visible; sibling indicator is absent.
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(workspace.selected_edit_session(cx).is_some());
+        assert!(!workspace.selected_sibling_edit_session(cx));
+    });
+    assert!(
+        cx.debug_bounds("upload-modified-file").is_some(),
+        "owning tab must render Upload Changes control"
+    );
+    assert!(
+        cx.debug_bounds("editing-in-another-tab").is_none(),
+        "owning tab must not render Editing in another tab indicator"
+    );
+
+    // Sibling tab (Left) on the same server: shows read-only indicator, hides Upload Changes.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(
+            workspace
+                .state
+                .find_tab(left_id)
+                .expect("left")
+                .remote()
+                .expect("remote")
+                .connection_key
+                .as_deref(),
+            Some(&connection_key)
+        );
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(workspace.selected_edit_session(cx).is_none());
+        assert!(workspace.selected_sibling_edit_session(cx));
+    });
+    assert!(
+        cx.debug_bounds("editing-in-another-tab").is_some(),
+        "sibling tab must show Editing in another tab in status bar"
+    );
+    assert!(
+        cx.debug_bounds("upload-modified-file").is_none(),
+        "sibling tab must never expose another tab's Upload Changes button"
+    );
+
+    // Triggering UploadEditedFile on the sibling tab must not check or upload.
+    cx.dispatch_action(app_actions::UploadEditedFile);
+    cx.run_until_parked();
+    while let Ok(command) = channels.command_rx.try_recv() {
+        assert!(
+            !matches!(command, AppCommand::CheckRemoteEditSnapshot(_)),
+            "sibling tab must not initiate edit upload for another tab's session"
+        );
+    }
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace
+                .status_message_for_test()
+                .is_some_and(|msg| msg.contains("another tab")),
+            "sibling upload attempt should explain that another tab owns the edit"
+        );
+    });
+
+    // Closing the owning tab cleans up its edit session and clears the sibling indicator.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.close_tab_by_id(right_id, window, cx);
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(!workspace.selected_sibling_edit_session(cx));
+    });
+    assert!(
+        cx.debug_bounds("editing-in-another-tab").is_none(),
+        "closing the owning tab must clear the sibling edit indicator"
+    );
+}
+
+#[gpui_kit::test]
+fn narrow_and_split_boundary_dual_pane_tab_bars_and_breadcrumbs_do_not_overflow(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.switch_tab_to_local(
+            left_id,
+            LocalPath::new("/tmp/macsftp-narrow-pane-long-segment-left"),
+            window,
+            cx,
+        );
+        workspace.switch_tab_to_local(
+            right_id,
+            LocalPath::new("/tmp/macsftp-narrow-pane-long-segment-right"),
+            window,
+            cx,
+        );
+        // Open 5 additional tabs in each pane to exercise horizontal tab-strip scrolling.
+        for _ in 0..5 {
+            workspace.open_new_tab_in(PaneSlot::Left, window, cx);
+            workspace.open_new_tab_in(PaneSlot::Right, window, cx);
+        }
+        workspace.activate_tab_in(PaneSlot::Left, left_id, window, cx);
+        workspace.activate_tab_in(PaneSlot::Right, right_id, window, cx);
+    });
+
+    for (window_size, split_ratio, label) in [
+        (size(px(720.0), px(480.0)), 0.5_f32, "720x480 compact"),
+        (size(px(1200.0), px(600.0)), 0.20_f32, "300pt/20% split"),
+    ] {
+        workspace.update(&mut cx, |workspace, cx| {
+            workspace.pane_split_ratio = split_ratio;
+            cx.notify();
+        });
+        cx.simulate_resize(window_size);
+        cx.run_until_parked();
+
+        let chrome = cx
+            .debug_bounds("window-chrome")
+            .expect("window chrome must render");
+        let swap = cx
+            .debug_bounds("swap-active-tabs")
+            .expect("swap active tabs control must render");
+        assert!(
+            swap.left() >= chrome.left() + px(crate::workspace::render::TRAFFIC_LIGHT_RESERVE)
+                && swap.right() <= chrome.right(),
+            "{label}: swap button must sit clear of traffic lights inside chrome: {swap:?} in {chrome:?}"
+        );
+
+        for (
+            slot_tag,
+            pane_sel,
+            tab_bar_sel,
+            strip_sel,
+            new_tab_sel,
+            crumb_sel,
+            last_seg_sel,
+            nav_rule_sel,
+            act_rule_sel,
+            xfer_rule_sel,
+        ) in [
+            (
+                "left",
+                "left-file-pane",
+                "pane-tab-bar-left",
+                "pane-tab-strip-left",
+                "new-tab-left",
+                "path-breadcrumb-left",
+                "breadcrumb-segment-left-2",
+                "path-bar-separator-left-navigation-breadcrumb",
+                "path-bar-separator-left-breadcrumb-file-actions",
+                "path-bar-separator-left-file-actions-transfer",
+            ),
+            (
+                "right",
+                "right-file-pane",
+                "pane-tab-bar-right",
+                "pane-tab-strip-right",
+                "new-tab-right",
+                "path-breadcrumb-right",
+                "breadcrumb-segment-right-2",
+                "path-bar-separator-right-navigation-breadcrumb",
+                "path-bar-separator-right-breadcrumb-file-actions",
+                "path-bar-separator-right-file-actions-transfer",
+            ),
+        ] {
+            let pane = cx.debug_bounds(pane_sel).expect("pane bounds");
+            let tab_bar = cx.debug_bounds(tab_bar_sel).expect("pane tab bar bounds");
+            let strip = cx.debug_bounds(strip_sel).expect("pane tab strip bounds");
+            let new_tab = cx
+                .debug_bounds(new_tab_sel)
+                .expect("pane new-tab button bounds");
+
+            assert!(
+                tab_bar.left() >= pane.left() && tab_bar.right() <= pane.right(),
+                "{label} ({slot_tag}): tab bar must stay within pane: {tab_bar:?} in {pane:?}"
+            );
+            assert!(
+                strip.right() <= new_tab.left() && new_tab.right() <= tab_bar.right(),
+                "{label} ({slot_tag}): scrolling tab strip must not push + button past pane edge: strip={strip:?} plus={new_tab:?} bar={tab_bar:?}"
+            );
+
+            let breadcrumb = cx.debug_bounds(crumb_sel).expect("breadcrumb bounds");
+            let last_seg = cx
+                .debug_bounds(last_seg_sel)
+                .expect("last breadcrumb segment");
+            let nav_rule = cx.debug_bounds(nav_rule_sel).expect("navigation rule");
+            let actions_rule = cx.debug_bounds(act_rule_sel).expect("actions rule");
+            let transfer_rule = cx.debug_bounds(xfer_rule_sel).expect("transfer rule");
+            assert!(
+                nav_rule.right() <= breadcrumb.left()
+                    && breadcrumb.right() <= actions_rule.left()
+                    && actions_rule.right() < transfer_rule.left()
+                    && transfer_rule.right() < pane.right(),
+                "{label} ({slot_tag}): path bar clusters must fit inside pane without overflow: nav={nav_rule:?} crumb={breadcrumb:?} act={actions_rule:?} xfer={transfer_rule:?} pane={pane:?}"
+            );
+            assert!(
+                last_seg.size.width > px(0.0) && last_seg.left() >= pane.left(),
+                "{label} ({slot_tag}): last breadcrumb segment must remain visible: {last_seg:?}"
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn in_place_remote_local_remote_switch_keeps_epochs_monotonic_and_rejects_stale_callbacks(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+
+    let (tab_id, epoch_remote_1) = workspace.read_with(&cx, |workspace, _| {
+        let tab = workspace.right_tab().expect("connected right tab");
+        (tab.id, tab.session_epoch)
+    });
+    assert_eq!(epoch_remote_1, 1);
+
+    // Switch in place: Remote (epoch 1) -> Local (starts a background local read on a missing path).
+    let (epoch_after_local, local_epoch_before_remote) =
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.switch_tab_to_local(
+                tab_id,
+                LocalPath::new("/nonexistent-macsftp-stale-dir-phase1d"),
+                window,
+                cx,
+            );
+            let tab = workspace.state.find_tab(tab_id).expect("tab exists");
+            assert!(tab.local().is_some());
+            (tab.session_epoch, tab.local_read_epoch)
+        });
+    assert!(
+        epoch_after_local > epoch_remote_1,
+        "switching Remote -> Local must strictly increment session_epoch"
+    );
+
+    // Immediately switch back in place: Local -> Remote before the background local read settles.
+    let (epoch_remote_2, local_epoch_after_remote) =
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.connect_tab_with(tab_id, test_settings(), None, window, cx);
+            let tab = workspace.state.find_tab(tab_id).expect("tab exists");
+            (tab.session_epoch, tab.local_read_epoch)
+        });
+    assert!(
+        epoch_remote_2 > epoch_after_local,
+        "switching back to Remote must keep session_epoch strictly monotonic: {epoch_remote_2} vs {epoch_after_local}"
+    );
+    assert!(
+        local_epoch_after_remote > local_epoch_before_remote,
+        "leaving Local must increment local_read_epoch to fence in-flight local reads"
+    );
+
+    // Let the in-flight stale local directory read finish on the background executor.
+    cx.run_until_parked();
+
+    // Complete connection at the new epoch.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                RemoteEventScope::new(tab_id, SessionId(2), epoch_remote_2),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+
+    // Late remote event from epoch 1 and stale FsScope::Local failure must both be rejected.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let stale_scope = RemoteEventScope::new(tab_id, SessionId(1), epoch_remote_1);
+        assert!(
+            !workspace.accepts_remote_scope(&stale_scope),
+            "stale epoch 1 scope must be rejected after Remote -> Local -> Remote"
+        );
+        workspace.handle_window_event(
+            WindowEvent::TabDisconnected(RemoteScoped::new(
+                stale_scope,
+                TabDisconnected {
+                    reason: DisconnectReason::UserRequested,
+                },
+            )),
+            window,
+            cx,
+        );
+
+        workspace.handle_window_event(
+            WindowEvent::FsOperationFailed {
+                scope: macsftp_core::FsScope::Local {
+                    tab_id,
+                    read_epoch: local_epoch_before_remote,
+                },
+                failure: UserFacingError::new(
+                    ErrorCode::PermissionDenied,
+                    "Stale Local Failure",
+                    "Must be dropped",
+                ),
+            },
+            window,
+            cx,
+        );
+    });
+
+    workspace.read_with(&cx, |workspace, _| {
+        let tab = workspace.state.find_tab(tab_id).expect("tab exists");
+        let remote = tab.remote().expect("tab remains Remote");
+        assert!(matches!(
+            remote.connection,
+            ConnectionState::Connected {
+                session_id: SessionId(2),
+                ..
+            }
+        ));
+        assert!(
+            remote.pane.error.is_none(),
+            "stale local failure must not pollute the new remote pane"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn closing_last_content_tab_allocates_fresh_tab_id_drops_late_events_and_releases_coordinator(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+
+    let (old_tab_id, old_epoch, window_id) = workspace.read_with(&cx, |workspace, cx| {
+        let tab = workspace.right_tab().expect("connected right tab");
+        let tracked = cx
+            .global::<SessionCoordinator>()
+            .tracked_runtime_tabs(workspace.window_session_id);
+        assert!(
+            tracked.contains(&tab.id),
+            "connected tab must be tracked in SessionCoordinator"
+        );
+        (tab.id, tab.session_epoch, workspace.window_session_id)
+    });
+
+    // Close the sole content tab in Right.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.close_tab_by_id(old_tab_id, window, cx);
+    });
+
+    let mut saw_close_cmd = false;
+    while let Ok(command) = channels.command_rx.try_recv() {
+        if matches!(command, AppCommand::CloseTab { tab_id } if tab_id == old_tab_id) {
+            saw_close_cmd = true;
+        }
+    }
+    assert!(
+        saw_close_cmd,
+        "closing the last remote tab must emit AppCommand::CloseTab for old_tab_id"
+    );
+
+    let replacement_id = workspace.read_with(&cx, |workspace, cx| {
+        let replacement = workspace
+            .right_tab()
+            .expect("closing last tab must insert replacement Empty tab");
+        assert!(replacement.is_empty());
+        assert_ne!(
+            replacement.id, old_tab_id,
+            "replacement Empty tab must allocate a fresh TabId"
+        );
+        let tracked = cx
+            .global::<SessionCoordinator>()
+            .tracked_runtime_tabs(window_id);
+        assert!(
+            !tracked.contains(&old_tab_id),
+            "SessionCoordinator must release closed tab_id once CloseTab is sent"
+        );
+        replacement.id
+    });
+
+    // Late events carrying the old TabId must be rejected cleanly without affecting replacement_id.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let old_scope = RemoteEventScope::new(old_tab_id, SessionId(1), old_epoch);
+        assert!(!workspace.accepts_remote_scope(&old_scope));
+        workspace.handle_window_event(
+            WindowEvent::HostKeyUnknown(HostKeyPrompt {
+                request_id: TrustRequestId(99),
+                tab_id: old_tab_id,
+                session_id: SessionId(1),
+                session_epoch: old_epoch,
+                host: "mock.example.com".into(),
+                port: 22,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint_sha256: "SHA256:stale".into(),
+            }),
+            window,
+            cx,
+        );
+    });
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.right_tab().expect("replacement").id,
+            replacement_id
+        );
+        assert!(workspace.right_tab().expect("replacement").is_empty());
+        assert!(
+            workspace.top_overlay(cx).is_none(),
+            "late HostKeyUnknown for closed TabId must not open a modal"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn large_dual_pane_10k_entries_and_rapid_tab_switching_render_smoke(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+
+    let local_entries: Vec<macsftp_core::LocalEntry> = (0..10_000)
+        .map(|index| macsftp_core::LocalEntry {
+            name: format!("local-{index:05}.txt"),
+            path: LocalPath::new(format!("/smoke-local/local-{index:05}.txt")),
+            kind: FileKind::File,
+            size: Some(index as u64),
+            permissions: None,
+            modified_at: None,
+            link_target: None,
+            is_hidden: false,
+        })
+        .collect();
+    let remote_entries: Vec<RemoteEntry> = (0..10_000)
+        .map(|index| RemoteEntry {
+            name: format!("remote-{index:05}.txt"),
+            path: RemotePath::new(format!("{TEST_REMOTE_ROOT}/remote-{index:05}.txt")),
+            kind: FileKind::File,
+            size: Some(index as u64),
+            permissions: Some(0o644),
+            modified_at: None,
+            link_target: None,
+        })
+        .collect();
+
+    let (left_primary, left_secondary, right_primary, right_secondary) =
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let left_primary = workspace.left_tab().expect("left").id;
+            let right_primary = workspace.right_tab().expect("right").id;
+            let left_tab = workspace.state.find_tab_mut(left_primary).expect("left");
+            // Fence the initial home-directory background read from Workspace::new.
+            left_tab.local_read_epoch = left_tab.local_read_epoch.saturating_add(1);
+            let left_local = left_tab.local_mut().expect("local");
+            left_local.path = Some(LocalPath::new("/smoke-local"));
+            left_local.entries = local_entries;
+            workspace
+                .state
+                .find_tab_mut(right_primary)
+                .expect("right")
+                .remote_mut()
+                .expect("remote")
+                .pane
+                .entries = remote_entries;
+
+            workspace.open_new_tab_in(PaneSlot::Left, window, cx);
+            let left_secondary = workspace.left_tab().expect("left 2").id;
+            workspace.open_new_tab_in(PaneSlot::Right, window, cx);
+            let right_secondary = workspace.right_tab().expect("right 2").id;
+            (left_primary, left_secondary, right_primary, right_secondary)
+        });
+
+    cx.simulate_resize(size(px(1024.0), px(640.0)));
+    let started = std::time::Instant::now();
+    for _ in 0..8 {
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.activate_tab_in(PaneSlot::Left, left_primary, window, cx);
+            workspace.activate_tab_in(PaneSlot::Right, right_primary, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.activate_tab_in(PaneSlot::Left, left_secondary, window, cx);
+            workspace.activate_tab_in(PaneSlot::Right, right_secondary, window, cx);
+        });
+        cx.run_until_parked();
+    }
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.activate_tab_in(PaneSlot::Left, left_primary, window, cx);
+        workspace.activate_tab_in(PaneSlot::Right, right_primary, window, cx);
+    });
+    cx.run_until_parked();
+    let elapsed = started.elapsed();
+
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.entry_count(PaneSlot::Left), 10_000);
+        assert_eq!(workspace.entry_count(PaneSlot::Right), 10_000);
+        assert_eq!(workspace.state.left.active_tab_id(), Some(left_primary));
+        assert_eq!(workspace.state.right.active_tab_id(), Some(right_primary));
+    });
+    assert!(
+        cx.debug_bounds("left-list-container-viewport").is_some()
+            && cx.debug_bounds("right-list-container-viewport").is_some(),
+        "both virtualized 10k lists must render cleanly after rapid dual-pane tab switching (elapsed={elapsed:?})"
+    );
+}
+
+#[gpui_kit::test]
+fn local_to_local_copy_entries_palette_refresh_and_no_quarantine(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let (fixture_src, src_dir) = temp_local_fixture("local-copy-app-src");
+    let (fixture_dst, dst_dir) = temp_local_fixture("local-copy-app-dst");
+    let src_script = fixture_src.join("tool.sh");
+    let dst_script = fixture_dst.join("tool.sh");
+    std::fs::write(&src_script, b"#!/bin/sh\necho hi\n").expect("write src script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&src_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+    }
+
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        set_left_local_path(workspace, src_dir.clone(), window, cx);
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.switch_tab_to_local(right_id, dst_dir.clone(), window, cx);
+        (left_id, right_id)
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    // 1. Command palette exposes TransferSelection, NOT UploadSelection or DownloadSelection.
+    workspace.read_with(&cx, |workspace, _| {
+        let palette = workspace.filtered_palette_commands();
+        assert!(palette.iter().any(|c| c.id == "TransferSelection"));
+        assert!(!palette.iter().any(|c| c.id == "UploadSelection"));
+        assert!(!palette.iter().any(|c| c.id == "DownloadSelection"));
+    });
+
+    // 2. DragPayload drop path (Left Local -> Right Local) via begin_local_copy_between.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let payload = DragPayload::new(
+            left_id,
+            PaneSlot::Left,
+            FsSide::Local,
+            EntryPath::Local(LocalPath::new(src_script.display().to_string())),
+            &[],
+        );
+        workspace.begin_local_copy_between(left_id, right_id, payload.local_sources(), cx);
+    });
+    let start_cmd = match channels.command_rx.try_recv() {
+        Ok(AppCommand::StartTransfer(cmd)) => cmd,
+        other => panic!("expected LocalCopy StartTransfer, got {other:?}"),
+    };
+    assert_eq!(start_cmd.direction, TransferDirection::LocalCopy);
+    assert_eq!(
+        start_cmd.destination,
+        TransferEndpoint::Local(LocalPath::new(dst_script.display().to_string()))
+    );
+
+    // 3. Simulate completed LocalCopy of an executable file into dst_dir:
+    //    - target local pane must auto-refresh to show tool.sh;
+    //    - macOS download quarantine xattr must NOT be applied.
+    std::fs::copy(&src_script, &dst_script).expect("copy script to dst");
+    let root_job = TransferJob {
+        id: TransferId(901),
+        direction: TransferDirection::LocalCopy,
+        source: TransferEndpoint::Local(LocalPath::new(src_script.display().to_string())),
+        destination: TransferEndpoint::Local(LocalPath::new(dst_script.display().to_string())),
+        state: TransferState::Planning,
+        metadata_policy: MetadataPolicy::default(),
+        conflict_policy: ConflictPolicy::Ask,
+        warnings: Vec::new(),
+        created_at: Timestamp::from_secs_since_epoch(1),
+    };
+    let child_job = TransferJob {
+        id: TransferId(902),
+        state: TransferState::Queued,
+        ..root_job.clone()
+    };
+    let plan = macsftp_core::TransferPlan {
+        id: TransferPlanId(90),
+        root_job_id: root_job.id,
+        remote_connection_key: None,
+        source_root: root_job.source.clone(),
+        destination_root: root_job.destination.clone(),
+        state: TransferPlanState::Planning,
+        planned_count: 0,
+        total_bytes: Some(0),
+        child_jobs: Vec::new(),
+        conflict_policy: ConflictPolicy::Ask,
+    };
+
+    let app_cx: &mut TestAppContext = &mut cx;
+    app_cx.update(|cx| {
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanStarted(Box::new(
+                macsftp_core::TransferPlanSnapshot { plan, root_job },
+            )),
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanProgress(macsftp_core::TransferPlanProgress {
+                plan_id: TransferPlanId(90),
+                child_jobs: vec![child_job],
+                planned_count: 1,
+                total_bytes: Some(18),
+            }),
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanCompleted {
+                plan_id: TransferPlanId(90),
+            },
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferCompleted {
+                transfer_id: TransferId(902),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        let right_entries = &workspace
+            .right_tab()
+            .expect("right local tab")
+            .local()
+            .expect("local")
+            .entries;
+        assert!(
+            right_entries.iter().any(|entry| entry.name == "tool.sh"),
+            "completed LocalCopy must auto-reload target local pane: {right_entries:?}"
+        );
+    });
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&dst_script)
+            .output()
+            .expect("run xattr");
+        assert!(
+            !output.status.success(),
+            "LocalCopy must NEVER apply com.apple.quarantine xattr"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&fixture_src);
+    let _ = std::fs::remove_dir_all(&fixture_dst);
+}
+
+#[gpui_kit::test]
+fn remote_to_remote_transfer_entries_palette_and_destination_scoped_refresh(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+
+    let mut src_settings = test_settings();
+    src_settings.host = "src-server.example.com".to_string();
+    let mut dst_settings = test_settings();
+    dst_settings.host = "dst-server.example.com".to_string();
+
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.connect_tab_with(
+            left_id,
+            src_settings.clone(),
+            Some(ProfileId(11)),
+            window,
+            cx,
+        );
+        workspace.connect_tab_with(
+            right_id,
+            dst_settings.clone(),
+            Some(ProfileId(22)),
+            window,
+            cx,
+        );
+        (left_id, right_id)
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // Both servers show the EXACT SAME directory path `/srv/shared`, so a
+    // destination-scoped refresh must ONLY reload `right_id` (dst server) and
+    // never touch `left_id` (src server).
+    let shared_dir = RemotePath::new("/srv/shared");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        for (tab_id, session_id) in [(left_id, SessionId(1)), (right_id, SessionId(2))] {
+            workspace.handle_window_event(
+                WindowEvent::TabConnected(RemoteScoped::new(
+                    RemoteEventScope::new(tab_id, session_id, 1),
+                    TabConnected {
+                        remote_root: shared_dir.clone(),
+                    },
+                )),
+                window,
+                cx,
+            );
+            workspace.handle_window_event(
+                WindowEvent::RemoteDirLoaded(RemoteScoped::new(
+                    RemoteEventScope::new(tab_id, session_id, 1),
+                    RemoteDirSnapshot {
+                        path: shared_dir.clone(),
+                        entries: vec![
+                            RemoteEntry {
+                                name: "alpha.bin".to_string(),
+                                path: RemotePath::new("/srv/shared/alpha.bin"),
+                                kind: FileKind::File,
+                                size: Some(10),
+                                modified_at: None,
+                                permissions: None,
+                                link_target: None,
+                            },
+                            RemoteEntry {
+                                name: "beta.bin".to_string(),
+                                path: RemotePath::new("/srv/shared/beta.bin"),
+                                kind: FileKind::File,
+                                size: Some(20),
+                                modified_at: None,
+                                permissions: None,
+                                link_target: None,
+                            },
+                        ],
+                    },
+                )),
+                window,
+                cx,
+            );
+        }
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    let (src_key, dst_key) = workspace.read_with(&cx, |workspace, _| {
+        let palette = workspace.filtered_palette_commands();
+        assert!(palette.iter().any(|c| c.id == "TransferSelection"));
+        assert!(!palette.iter().any(|c| c.id == "UploadSelection"));
+        assert!(!palette.iter().any(|c| c.id == "DownloadSelection"));
+        (
+            workspace
+                .left_tab()
+                .and_then(|t| t.remote())
+                .and_then(|r| r.connection_key.as_deref().cloned())
+                .expect("src key"),
+            workspace
+                .right_tab()
+                .and_then(|t| t.remote())
+                .and_then(|r| r.connection_key.as_deref().cloned())
+                .expect("dst key"),
+        )
+    });
+    assert_ne!(src_key, dst_key);
+
+    // 1. Multi-source DragPayload drop emits one single-source RemoteTransfer plan per item
+    //    with tab_id = source, destination_remote = Some(target), remote_connection_key = target_key.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let selected = vec![
+            EntryPath::Remote(RemotePath::new("/srv/shared/alpha.bin")),
+            EntryPath::Remote(RemotePath::new("/srv/shared/beta.bin")),
+        ];
+        let payload = DragPayload::new(
+            left_id,
+            PaneSlot::Left,
+            FsSide::Remote,
+            selected[0].clone(),
+            &selected,
+        );
+        workspace.begin_remote_transfer_between(left_id, right_id, payload.remote_sources(), cx);
+    });
+    let mut emitted = Vec::new();
+    while let Ok(AppCommand::StartTransfer(cmd)) = channels.command_rx.try_recv() {
+        emitted.push(cmd);
+    }
+    assert_eq!(
+        emitted.len(),
+        2,
+        "multi-source relay emits 1 plan per source"
+    );
+    for (cmd, name) in emitted.iter().zip(["alpha.bin", "beta.bin"]) {
+        assert_eq!(cmd.direction, TransferDirection::RemoteTransfer);
+        assert_eq!(cmd.tab_id, left_id);
+        assert_eq!(cmd.profile_id, ProfileId(11));
+        assert_eq!(cmd.remote_connection_key.as_ref(), Some(&dst_key));
+        let target = cmd
+            .destination_remote
+            .as_ref()
+            .expect("destination_remote must be populated");
+        assert_eq!(target.tab_id, right_id);
+        assert_eq!(target.profile_id, ProfileId(22));
+        assert_eq!(target.connection_key.as_ref(), Some(&dst_key));
+        assert_eq!(
+            cmd.sources,
+            vec![TransferEndpoint::Remote(RemotePath::new(format!(
+                "/srv/shared/{name}"
+            )))]
+        );
+        assert_eq!(
+            cmd.destination,
+            TransferEndpoint::Remote(RemotePath::new(format!("/srv/shared/{name}")))
+        );
+    }
+
+    // 2. Completing a RemoteTransfer plan refreshes ONLY the destination server tab (`right_id`),
+    //    leaving the source server tab (`left_id`) showing the exact same path untouched!
+    let root_job = TransferJob {
+        id: TransferId(951),
+        direction: TransferDirection::RemoteTransfer,
+        source: TransferEndpoint::Remote(RemotePath::new("/srv/shared/alpha.bin")),
+        destination: TransferEndpoint::Remote(RemotePath::new("/srv/shared/alpha.bin")),
+        state: TransferState::Planning,
+        metadata_policy: MetadataPolicy::default(),
+        conflict_policy: ConflictPolicy::Ask,
+        warnings: Vec::new(),
+        created_at: Timestamp::from_secs_since_epoch(1),
+    };
+    let child_job = TransferJob {
+        id: TransferId(952),
+        state: TransferState::Queued,
+        ..root_job.clone()
+    };
+    let plan = macsftp_core::TransferPlan {
+        id: TransferPlanId(95),
+        root_job_id: root_job.id,
+        remote_connection_key: Some(dst_key.clone()),
+        source_root: root_job.source.clone(),
+        destination_root: root_job.destination.clone(),
+        state: TransferPlanState::Planning,
+        planned_count: 0,
+        total_bytes: Some(0),
+        child_jobs: Vec::new(),
+        conflict_policy: ConflictPolicy::Ask,
+    };
+
+    let app_cx: &mut TestAppContext = &mut cx;
+    app_cx.update(|cx| {
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanStarted(Box::new(
+                macsftp_core::TransferPlanSnapshot { plan, root_job },
+            )),
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanProgress(macsftp_core::TransferPlanProgress {
+                plan_id: TransferPlanId(95),
+                child_jobs: vec![child_job],
+                planned_count: 1,
+                total_bytes: Some(10),
+            }),
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanCompleted {
+                plan_id: TransferPlanId(95),
+            },
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferCompleted {
+                transfer_id: TransferId(952),
+            },
+            cx,
+        );
+    });
+
+    let mut reloaded_tabs = Vec::new();
+    while let Ok(command) = channels.command_rx.try_recv() {
+        if let AppCommand::ReadRemoteDir { tab_id, path } = command {
+            reloaded_tabs.push((tab_id, path));
+        }
+    }
+    assert_eq!(
+        reloaded_tabs,
+        vec![(right_id, shared_dir)],
+        "completed RemoteTransfer must reload ONLY the destination server tab, never the source tab"
+    );
 }

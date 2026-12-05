@@ -92,6 +92,14 @@ impl SessionCoordinator {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn tracked_runtime_tabs(&self, window_id: WindowSessionId) -> Vec<TabId> {
+        self.runtime_sessions
+            .get(&window_id)
+            .map(|sessions| sessions.tab_ids.clone())
+            .unwrap_or_default()
+    }
+
     fn save(&mut self, snapshot: SessionFile, quitting: bool) -> Result<(), StorageError> {
         if self.quitting {
             return Ok(());
@@ -288,10 +296,14 @@ mod tests {
                     .downcast::<Workspace>()
                     .expect("Base Root must retain Workspace content");
                 workspace.update(cx, |workspace, _cx| {
-                    let tab = workspace.active_tab_mut().expect("first default tab");
-                    tab.title = "first.example".into();
-                    tab.local.path = Some(LocalPath::new("/tmp/first"));
-                    tab.remote.path = Some(RemotePath::new("/srv/first"));
+                    let left = workspace.left_tab_mut().expect("first default left tab");
+                    left.title = "first-local".into();
+                    left.local_mut().expect("left local tab").path =
+                        Some(LocalPath::new("/tmp/first"));
+                    let right = workspace.right_tab_mut().expect("first default right tab");
+                    right.switch_to_remote("first.example", false);
+                    right.remote_mut().expect("right remote tab").pane.path =
+                        Some(RemotePath::new("/srv/first"));
                 });
             })
             .expect("first workspace should be open");
@@ -303,10 +315,14 @@ mod tests {
                     .downcast::<Workspace>()
                     .expect("Base Root must retain Workspace content");
                 workspace.update(cx, |workspace, _cx| {
-                    let tab = workspace.active_tab_mut().expect("second default tab");
-                    tab.title = "second.example".into();
-                    tab.local.path = Some(LocalPath::new("/tmp/second"));
-                    tab.remote.path = Some(RemotePath::new("/srv/second"));
+                    let left = workspace.left_tab_mut().expect("second default left tab");
+                    left.title = "second-local".into();
+                    left.local_mut().expect("left local tab").path =
+                        Some(LocalPath::new("/tmp/second"));
+                    let right = workspace.right_tab_mut().expect("second default right tab");
+                    right.switch_to_remote("second.example", false);
+                    right.remote_mut().expect("right remote tab").pane.path =
+                        Some(RemotePath::new("/srv/second"));
                 });
             })
             .expect("second workspace should be open");
@@ -327,13 +343,19 @@ mod tests {
         assert_eq!(saved.file().windows.len(), 2);
         assert_eq!(saved.file().active_window_index, 1);
         assert_eq!(saved.file().windows[0].id, WindowSessionId(10));
-        assert_eq!(saved.file().windows[0].tabs[0].title, "first.example");
         assert_eq!(
-            saved.file().windows[0].tabs[0].remote_path.as_deref(),
+            saved.file().windows[0].right_pane.tabs[0].title,
+            "first.example"
+        );
+        assert_eq!(
+            saved.file().windows[0].right_pane.tabs[0].path.as_deref(),
             Some("/srv/first")
         );
         assert_eq!(saved.file().windows[1].id, WindowSessionId(20));
-        assert_eq!(saved.file().windows[1].tabs[0].title, "second.example");
+        assert_eq!(
+            saved.file().windows[1].right_pane.tabs[0].title,
+            "second.example"
+        );
 
         first
             .update(cx, |root, window, cx| {
@@ -343,7 +365,8 @@ mod tests {
                     .downcast::<Workspace>()
                     .expect("Base Root must retain Workspace content until close");
                 workspace.update(cx, |workspace, _cx| {
-                    workspace.active_tab_mut().expect("first tab").title = "late-change".into();
+                    workspace.right_tab_mut().expect("first right tab").title =
+                        "late-change".into();
                 });
                 window.remove_window();
             })
@@ -356,7 +379,7 @@ mod tests {
             .expect("frozen quit checkpoint should remain readable");
         assert_eq!(after_closes.file().windows.len(), 2);
         assert_eq!(
-            after_closes.file().windows[0].tabs[0].title,
+            after_closes.file().windows[0].right_pane.tabs[0].title,
             "first.example",
             "window-close callbacks must not overwrite the pre-quit snapshot"
         );
@@ -373,7 +396,10 @@ mod tests {
             .expect("normal close should checkpoint survivors");
         assert_eq!(one_window.file().windows.len(), 1);
         assert_eq!(one_window.file().windows[0].id, WindowSessionId(20));
-        assert_eq!(one_window.file().windows[0].tabs[0].title, "second.example");
+        assert_eq!(
+            one_window.file().windows[0].right_pane.tabs[0].title,
+            "second.example"
+        );
 
         second
             .update(cx, |_workspace, window, _cx| window.remove_window())
@@ -402,6 +428,165 @@ mod tests {
                 .expect("read preserved corrupt session"),
             "{not json"
         );
+    }
+
+    #[gpui_kit::test]
+    fn v3_session_round_trip_restores_dual_pane_tabs_sort_and_hidden_and_v2_resets_cleanly(
+        cx: &mut TestAppContext,
+    ) {
+        use macsftp_core::{FileSort, FileSortField, PaneSlot, SortDirection};
+
+        // 1. Legacy v2 session resets cleanly without creating a .corrupt backup.
+        let legacy_paths = test_app_paths("v2-clean-reset");
+        let legacy_v2 = r#"{"version":2,"active_window_index":0,"windows":[{"id":1,"active_tab_index":0,"tabs":[{"title":"legacy","host":"old.example","port":22,"username":"alex","local_path":"/tmp","remote_path":"/srv"}]}]}"#;
+        std::fs::write(legacy_paths.session_file.as_str(), legacy_v2)
+            .expect("write legacy v2 fixture");
+        let mut legacy_coordinator = SessionCoordinator::new(SessionStore::open_or_empty(
+            legacy_paths.session_file.clone(),
+        ));
+        let legacy_restored = legacy_coordinator.take_restore_session();
+        assert!(
+            legacy_restored.windows.is_empty(),
+            "legacy v2 session must reset cleanly to empty restore list"
+        );
+        assert!(
+            !std::path::Path::new(&format!("{}.corrupt", legacy_paths.session_file.as_str()))
+                .exists(),
+            "clean v2 reset must not write a .corrupt backup file"
+        );
+
+        // 2. Full v3 round-trip across SessionCoordinator + Workspace restore.
+        let app_paths = test_app_paths("v3-round-trip");
+        let config = ConfigStore::with_defaults(app_paths.config_file.clone());
+        let mut coordinator =
+            SessionCoordinator::new(SessionStore::open_or_empty(app_paths.session_file.clone()));
+        coordinator.register_window(WindowSessionId(42));
+        cx.update(|cx| {
+            Theme::dark().install(cx);
+            app_actions::init(cx);
+            cx.set_global(coordinator);
+            cx.set_global(AppResources::load_for_test(app_paths.clone(), config));
+            cx.set_global(SharedTransfers::default());
+        });
+
+        let channels = BridgeChannels::new(&RuntimeBridgeConfig::default());
+        let client = RuntimeClient::new(channels.command_tx.clone());
+        let window_handle = cx.add_window(|window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(client, WindowSessionId(42), None, window, cx));
+            Root::new(workspace, window, cx)
+        });
+
+        let left_sort_a = FileSort {
+            field: FileSortField::Size,
+            direction: SortDirection::Descending,
+            directories_first: true,
+        };
+        let left_sort_b = FileSort {
+            field: FileSortField::ModifiedAt,
+            direction: SortDirection::Ascending,
+            directories_first: false,
+        };
+        let right_sort_a = FileSort {
+            field: FileSortField::Name,
+            direction: SortDirection::Descending,
+            directories_first: true,
+        };
+
+        window_handle
+            .update(cx, |root, window, cx| {
+                let workspace = root
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .expect("Root must hold Workspace");
+                workspace.update(cx, |workspace, cx| {
+                    let left_a = workspace.left_tab_mut().expect("left tab 0");
+                    left_a.local_mut().expect("local").path = Some(LocalPath::new("/tmp/left-a"));
+                    left_a.title = "left-a".into();
+                    left_a.sort = left_sort_a.clone();
+                    left_a.show_hidden = true;
+
+                    workspace.open_new_tab_in(PaneSlot::Left, window, cx);
+                    let left_b = workspace.left_tab_mut().expect("left tab 1");
+                    left_b.switch_to_local("left-b", Some(LocalPath::new("/tmp/left-b")), false);
+                    left_b.sort = left_sort_b.clone();
+                    left_b.show_hidden = false;
+
+                    let right_a = workspace.right_tab_mut().expect("right tab 0");
+                    right_a.switch_to_remote("prod.example", true);
+                    right_a.sort = right_sort_a.clone();
+                    right_a.remote_mut().expect("remote").pane.path =
+                        Some(RemotePath::new("/srv/prod"));
+
+                    workspace.open_new_tab_in(PaneSlot::Right, window, cx);
+                    workspace.focus_pane(PaneSlot::Right, window, cx);
+                });
+            })
+            .expect("populate dual-pane workspace");
+
+        cx.update(checkpoint_before_quit);
+
+        // Reload from disk through a fresh SessionCoordinator and construct a restored Workspace.
+        let mut reloaded_coordinator =
+            SessionCoordinator::new(SessionStore::open_or_empty(app_paths.session_file.clone()));
+        let restored_file = reloaded_coordinator.take_restore_session();
+        assert_eq!(restored_file.version, SessionFile::CURRENT_VERSION);
+        assert_eq!(restored_file.windows.len(), 1);
+        let snapshot = restored_file.windows[0].clone();
+
+        let restore_client = RuntimeClient::new(channels.command_tx);
+        let restored_window = cx.add_window(|window, cx| {
+            let workspace = cx.new(|cx| {
+                Workspace::new(
+                    restore_client,
+                    WindowSessionId(42),
+                    Some(snapshot),
+                    window,
+                    cx,
+                )
+            });
+            Root::new(workspace, window, cx)
+        });
+
+        restored_window
+            .update(cx, |root, _window, cx| {
+                let workspace = root
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .expect("Root must hold restored Workspace");
+                let round_tripped = workspace.read(cx).build_session_snapshot();
+                assert_eq!(round_tripped.left_pane.tabs.len(), 2);
+                assert_eq!(round_tripped.right_pane.tabs.len(), 2);
+                assert_eq!(round_tripped.left_pane.active_tab_index, 1);
+                assert_eq!(round_tripped.right_pane.active_tab_index, 1);
+
+                assert_eq!(round_tripped.left_pane.tabs[0].sort, left_sort_a);
+                assert!(round_tripped.left_pane.tabs[0].show_hidden);
+                assert_eq!(
+                    round_tripped.left_pane.tabs[0].path.as_deref(),
+                    Some("/tmp/left-a")
+                );
+                assert_eq!(round_tripped.left_pane.tabs[1].sort, left_sort_b);
+                assert!(!round_tripped.left_pane.tabs[1].show_hidden);
+                assert_eq!(
+                    round_tripped.left_pane.tabs[1].path.as_deref(),
+                    Some("/tmp/left-b")
+                );
+
+                assert_eq!(round_tripped.right_pane.tabs[0].sort, right_sort_a);
+                assert!(round_tripped.right_pane.tabs[0].show_hidden);
+                assert_eq!(
+                    round_tripped.right_pane.tabs[0].path.as_deref(),
+                    Some("/srv/prod")
+                );
+                assert_eq!(
+                    round_tripped.right_pane.tabs[1].kind,
+                    macsftp_storage::SessionTabKind::Empty
+                );
+            })
+            .expect("verify restored dual-pane workspace");
     }
 
     fn test_app_paths(label: &str) -> AppPaths {

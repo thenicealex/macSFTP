@@ -9,8 +9,8 @@ use macsftp_core::{
     AppCommand, AuthMethodKind, ConflictDecision, ConflictDecisionCommand, ConflictRequestId,
     ConnectionState, DisconnectReason, HostKeyDecisionCommand, HostKeyPrompt,
     KeyboardInteractivePrompt, KeyboardInteractiveRequestId, KeyboardInteractiveResponse,
-    LocalPath, ModalRequest, ModalRequestId, RemotePath, TransferConflictPrompt, TransferEndpoint,
-    TrustRequestId,
+    LocalPath, ModalRequest, ModalRequestId, PaneSlot, PaneTarget, RemotePath, TabId,
+    TransferConflictPrompt, TransferEndpoint, TrustRequestId,
 };
 use macsftp_ui::{
     ActiveTheme, IconName, InputKeyResult, InputState, TextFieldModel, TextRoleExt, Theme,
@@ -86,6 +86,7 @@ pub(crate) enum OverlayKind {
     About,
     ProfileDeleteConfirm,
     SettingsSurface,
+    EditConflict,
     DeleteConfirm,
     InlineEdit,
     LargeEditConfirm,
@@ -97,13 +98,14 @@ pub(crate) enum OverlayKind {
 }
 
 impl OverlayKind {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::CommandPalette,
         Self::TabSwitcher,
         Self::GoToPath,
         Self::About,
         Self::ProfileDeleteConfirm,
         Self::SettingsSurface,
+        Self::EditConflict,
         Self::DeleteConfirm,
         Self::InlineEdit,
         Self::LargeEditConfirm,
@@ -121,6 +123,7 @@ impl OverlayKind {
             | Self::KeyboardInteractive
             | Self::HostKeyTrust
             | Self::TransferConflict
+            | Self::EditConflict
             | Self::DeleteConfirm
             | Self::InlineEdit
             | Self::LargeEditConfirm
@@ -138,6 +141,7 @@ impl OverlayKind {
             | Self::About
             | Self::ProfileDeleteConfirm
             | Self::SettingsSurface
+            | Self::EditConflict
             | Self::DeleteConfirm
             | Self::InlineEdit
             | Self::LargeEditConfirm
@@ -156,6 +160,7 @@ impl OverlayKind {
             | Self::KeyboardInteractive
             | Self::HostKeyTrust
             | Self::TransferConflict
+            | Self::EditConflict
             | Self::DeleteConfirm
             | Self::InlineEdit
             | Self::LargeEditConfirm
@@ -167,7 +172,7 @@ impl OverlayKind {
 }
 
 impl crate::workspace::Workspace {
-    pub(crate) fn is_overlay_active(&self, kind: OverlayKind) -> bool {
+    pub(crate) fn is_overlay_active(&self, kind: OverlayKind, cx: &gpui_kit::App) -> bool {
         match kind {
             OverlayKind::CommandPalette => self.palette.open,
             OverlayKind::TabSwitcher => self.tab_switcher.open,
@@ -175,6 +180,7 @@ impl crate::workspace::Workspace {
             OverlayKind::About => self.modal_inputs.about_open,
             OverlayKind::ProfileDeleteConfirm => self.settings.profile_delete_confirm.is_some(),
             OverlayKind::SettingsSurface => self.surface == WorkspaceSurface::Settings,
+            OverlayKind::EditConflict => self.active_edit_conflict_session(cx).is_some(),
             OverlayKind::DeleteConfirm => self.modal_inputs.delete_confirm.is_some(),
             OverlayKind::InlineEdit => self.modal_inputs.inline_edit.is_some(),
             OverlayKind::LargeEditConfirm => self.modal_inputs.large_edit_confirm.is_some(),
@@ -190,16 +196,95 @@ impl crate::workspace::Workspace {
         }
     }
 
-    pub(crate) fn top_overlay(&self) -> Option<OverlayKind> {
+    pub(crate) fn top_overlay(&self, cx: &gpui_kit::App) -> Option<OverlayKind> {
         OverlayKind::ALL
             .into_iter()
-            .find(|&kind| self.is_overlay_active(kind))
+            .find(|&kind| self.is_overlay_active(kind, cx))
     }
 
-    pub(crate) fn any_overlay_blocking(&self, predicate: fn(OverlayKind) -> bool) -> bool {
+    pub(crate) fn any_overlay_blocking(
+        &self,
+        predicate: fn(OverlayKind) -> bool,
+        cx: &gpui_kit::App,
+    ) -> bool {
         OverlayKind::ALL
             .into_iter()
-            .any(|kind| predicate(kind) && self.is_overlay_active(kind))
+            .any(|kind| predicate(kind) && self.is_overlay_active(kind, cx))
+    }
+
+    /// Return keyboard focus after a modal or overlay closes.
+    ///
+    /// Keeps focus on the next queued top-most overlay until the stack is
+    /// empty; only then returns focus to the active file pane (or the
+    /// workspace root when no tabs exist).
+    pub(crate) fn restore_focus_after_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.top_overlay(cx) {
+            Some(OverlayKind::CommandPalette) => {
+                if self
+                    .text_inputs
+                    .contains_key(&TextInputTarget::CommandPalette)
+                {
+                    self.focus_text_input(TextInputTarget::CommandPalette, window, cx);
+                } else {
+                    window.focus(&self.modal_focus, cx);
+                }
+            }
+            Some(OverlayKind::GoToPath) => {
+                if self.text_inputs.contains_key(&TextInputTarget::GoToPath) {
+                    self.focus_text_input(TextInputTarget::GoToPath, window, cx);
+                } else {
+                    window.focus(&self.modal_focus, cx);
+                }
+            }
+            Some(OverlayKind::InlineEdit) => {
+                if self.text_inputs.contains_key(&TextInputTarget::InlineEdit) {
+                    self.focus_text_input(TextInputTarget::InlineEdit, window, cx);
+                } else if let Some(edit) = &self.modal_inputs.inline_edit {
+                    window.focus(self.pane_focus(edit.slot), cx);
+                } else {
+                    window.focus(&self.modal_focus, cx);
+                }
+            }
+            Some(OverlayKind::ConnectProfilePicker) => {
+                if let Some(form) = self.connect_form_ui.form.as_ref()
+                    && let Some(input) = form.inputs.get(&ConnectField::ProfileFilter)
+                {
+                    input.focus(window, cx);
+                } else {
+                    window.focus(&self.connect_form_ui.focus, cx);
+                }
+            }
+            Some(OverlayKind::ConnectForm) => {
+                self.focus_connect_field(window, cx);
+            }
+            Some(OverlayKind::SettingsSurface) => {
+                window.focus(&self.workspace_focus, cx);
+            }
+            Some(
+                OverlayKind::TabSwitcher
+                | OverlayKind::About
+                | OverlayKind::ProfileDeleteConfirm
+                | OverlayKind::EditConflict
+                | OverlayKind::DeleteConfirm
+                | OverlayKind::LargeEditConfirm
+                | OverlayKind::KeyboardInteractive
+                | OverlayKind::HostKeyTrust
+                | OverlayKind::TransferConflict,
+            ) => {
+                window.focus(&self.modal_focus, cx);
+            }
+            None => {
+                if self.state.pane(self.state.focused_slot).is_empty() {
+                    window.focus(&self.workspace_focus, cx);
+                } else {
+                    self.focus_pane(self.state.focused_slot, window, cx);
+                }
+            }
+        }
     }
 
     pub(crate) fn drain_expired_modals(&mut self) -> bool {
@@ -231,6 +316,7 @@ impl crate::workspace::Workspace {
         if self.has_transfer_conflict_modal(prompt.request_id) {
             return;
         }
+        let request_id = prompt.request_id;
         let default_rename = copy_name(&prompt.destination);
         self.state
             .modals
@@ -238,37 +324,81 @@ impl crate::workspace::Workspace {
             .push(ModalRequest::TransferConflict(prompt));
         self.modal_inputs.conflict_rename.set_value(default_rename);
         self.modal_inputs.conflict_rename_error = None;
-        window.focus(&self.modal_focus, cx);
+        if self.top_overlay(cx) == Some(OverlayKind::TransferConflict)
+            && self
+                .active_transfer_conflict_prompt()
+                .is_some_and(|active| active.request_id == request_id)
+        {
+            window.focus(&self.modal_focus, cx);
+        }
         cx.notify();
     }
 
-    pub(crate) fn active_host_key_prompt(&self) -> Option<&HostKeyPrompt> {
-        let active_tab_id = self.state.tabs.active_tab_id()?;
-        self.state
-            .modals
-            .active
-            .iter()
-            .rev()
-            .find_map(|modal| match modal {
-                ModalRequest::HostKey(prompt) if prompt.tab_id == active_tab_id => Some(prompt),
-                _ => None,
-            })
+    /// Visible active tabs in modal resolution priority order:
+    /// focused pane's active tab first, then opposite pane's active tab.
+    pub(crate) fn visible_tab_ids_by_priority(&self) -> [Option<TabId>; 2] {
+        [
+            self.state.pane(self.state.focused_slot).active_tab_id(),
+            self.state
+                .pane(self.state.focused_slot.opposite())
+                .active_tab_id(),
+        ]
     }
+
+    /// Context subtitle identifying which pane/host a session-bound modal targets.
+    pub(crate) fn modal_target_context(&self, tab_id: TabId) -> Option<SharedString> {
+        let (slot, tab) = self.state.locate_tab(tab_id)?;
+        let pane_label = match slot {
+            PaneSlot::Left => "Left pane",
+            PaneSlot::Right => "Right pane",
+        };
+        if tab.title.is_empty() {
+            Some(SharedString::from(pane_label))
+        } else {
+            Some(SharedString::from(format!("{pane_label} · {}", tab.title)))
+        }
+    }
+
+    pub(crate) fn active_host_key_prompt(&self) -> Option<&HostKeyPrompt> {
+        for tab_id in self.visible_tab_ids_by_priority().into_iter().flatten() {
+            if let Some(prompt) =
+                self.state
+                    .modals
+                    .active
+                    .iter()
+                    .rev()
+                    .find_map(|modal| match modal {
+                        ModalRequest::HostKey(prompt) if prompt.tab_id == tab_id => Some(prompt),
+                        _ => None,
+                    })
+            {
+                return Some(prompt);
+            }
+        }
+        None
+    }
+
     pub(crate) fn active_keyboard_interactive_prompt(&self) -> Option<&KeyboardInteractivePrompt> {
-        let active_tab_id = self.state.tabs.active_tab_id()?;
-        self.state
-            .modals
-            .active
-            .iter()
-            .rev()
-            .find_map(|modal| match modal {
-                ModalRequest::KeyboardInteractive(prompt)
-                    if prompt.scope.tab_id == active_tab_id =>
-                {
-                    Some(prompt)
-                }
-                _ => None,
-            })
+        for tab_id in self.visible_tab_ids_by_priority().into_iter().flatten() {
+            if let Some(prompt) =
+                self.state
+                    .modals
+                    .active
+                    .iter()
+                    .rev()
+                    .find_map(|modal| match modal {
+                        ModalRequest::KeyboardInteractive(prompt)
+                            if prompt.scope.tab_id == tab_id =>
+                        {
+                            Some(prompt)
+                        }
+                        _ => None,
+                    })
+            {
+                return Some(prompt);
+            }
+        }
+        None
     }
     pub(crate) fn active_transfer_conflict_prompt(&self) -> Option<&TransferConflictPrompt> {
         self.state
@@ -283,8 +413,8 @@ impl crate::workspace::Workspace {
     }
     /// Whether replacing the workspace surface (Settings, About) is allowed.
     /// Any active modal owns input; switching under it would strand the modal.
-    pub(crate) fn can_switch_surface(&self) -> bool {
-        !self.any_overlay_blocking(OverlayKind::blocks_surface_switch)
+    pub(crate) fn can_switch_surface(&self, cx: &gpui_kit::App) -> bool {
+        !self.any_overlay_blocking(OverlayKind::blocks_surface_switch, cx)
     }
     pub(crate) fn remove_modal(&mut self, request_id: TrustRequestId) {
         self.state
@@ -313,15 +443,21 @@ impl crate::workspace::Workspace {
         {
             return;
         }
-        self.modal_inputs.keyboard_interactive.insert(
-            prompt.request_id,
-            KeyboardInteractiveUi::from_prompt(&prompt),
-        );
+        let request_id = prompt.request_id;
+        self.modal_inputs
+            .keyboard_interactive
+            .insert(request_id, KeyboardInteractiveUi::from_prompt(&prompt));
         self.state
             .modals
             .active
             .push(ModalRequest::KeyboardInteractive(prompt));
-        window.focus(&self.modal_focus, cx);
+        if self.top_overlay(cx) == Some(OverlayKind::KeyboardInteractive)
+            && self
+                .active_keyboard_interactive_prompt()
+                .is_some_and(|active| active.request_id == request_id)
+        {
+            window.focus(&self.modal_focus, cx);
+        }
         cx.notify();
     }
 
@@ -349,7 +485,7 @@ impl crate::workspace::Workspace {
             return;
         }
         self.remove_keyboard_interactive_modal(request_id);
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 
@@ -363,7 +499,7 @@ impl crate::workspace::Workspace {
             return;
         }
         self.remove_keyboard_interactive_modal(request_id);
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
     pub(crate) fn remove_conflict_modal(
@@ -405,7 +541,7 @@ impl crate::workspace::Workspace {
             return;
         }
         self.remove_conflict_modal(prompt.request_id, cx);
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
     pub(crate) fn submit_transfer_rename(
@@ -462,22 +598,37 @@ impl crate::workspace::Workspace {
         ) {
             return;
         }
+        let target_tab_id = self
+            .state
+            .modals
+            .active
+            .iter()
+            .find_map(|modal| match modal {
+                ModalRequest::HostKey(prompt) if prompt.request_id == request_id => {
+                    Some(prompt.tab_id)
+                }
+                _ => None,
+            });
         self.remove_modal(request_id);
         // Handshake continues; show Connecting until TabConnected lands.
-        if let Some(tab) = self.active_tab_mut()
+        if let Some(tab_id) = target_tab_id
+            && let Some(remote) = self
+                .state
+                .find_tab_mut(tab_id)
+                .and_then(|tab| tab.remote_mut())
             && let ConnectionState::AwaitingHostKey {
                 session_id,
                 session_epoch,
                 request_id: pending_request,
-            } = tab.connection
+            } = remote.connection
             && pending_request == request_id
         {
-            tab.connection = ConnectionState::Connecting {
+            remote.connection = ConnectionState::Connecting {
                 session_id,
                 session_epoch,
             };
         }
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
     pub(crate) fn reject_host_key(
@@ -489,24 +640,40 @@ impl crate::workspace::Workspace {
         if !self.send_command(AppCommand::RejectHostKey { request_id }, cx) {
             return;
         }
+        let target_tab_id = self
+            .state
+            .modals
+            .active
+            .iter()
+            .find_map(|modal| match modal {
+                ModalRequest::HostKey(prompt) if prompt.request_id == request_id => {
+                    Some(prompt.tab_id)
+                }
+                _ => None,
+            });
         self.remove_modal(request_id);
         // The user declined — reflect it immediately. The actor's own
         // TabDisconnected for this session is dropped by the guard once
         // the state no longer matches, which is fine: same outcome.
-        if let Some(tab) = self.active_tab_mut()
-            && let ConnectionState::AwaitingHostKey {
-                request_id: pending_request,
-                ..
-            } = tab.connection
-            && pending_request == request_id
+        if let Some(tab_id) = target_tab_id
+            && let Some(tab) = self.state.find_tab_mut(tab_id)
+            && tab.remote().is_some_and(|remote| {
+                matches!(
+                    remote.connection,
+                    ConnectionState::AwaitingHostKey {
+                        request_id: pending_request,
+                        ..
+                    } if pending_request == request_id
+                )
+            })
         {
             tab.disconnect(DisconnectReason::UserRequested);
         }
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
     pub(crate) fn cancel_active_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(top) = self.top_overlay() else {
+        let Some(top) = self.top_overlay(cx) else {
             return;
         };
         match top {
@@ -516,17 +683,31 @@ impl crate::workspace::Workspace {
             OverlayKind::About => self.close_about(window, cx),
             OverlayKind::ProfileDeleteConfirm => self.cancel_delete_profile(window, cx),
             OverlayKind::SettingsSurface => self.leave_settings(window, cx),
+            OverlayKind::EditConflict => {
+                if let Some(id) = self.active_edit_conflict_session(cx) {
+                    self.resolve_edit_conflict(
+                        id,
+                        crate::workspace::remote_edit::ConflictChoice::Later,
+                        cx,
+                    );
+                    self.restore_focus_after_modal(window, cx);
+                }
+            }
             OverlayKind::DeleteConfirm => self.cancel_delete_confirm(window, cx),
             OverlayKind::InlineEdit => {
                 self.cancel_inline_edit(cx);
-                self.focus_pane(self.focused_side, window, cx);
+                self.restore_focus_after_modal(window, cx);
             }
-            OverlayKind::LargeEditConfirm => self.cancel_large_edit(cx),
+            OverlayKind::LargeEditConfirm => {
+                self.cancel_large_edit(cx);
+                self.restore_focus_after_modal(window, cx);
+            }
             OverlayKind::ConnectProfilePicker => {
                 if let Some(form) = &mut self.connect_form_ui.form {
                     form.close_profile_picker();
-                    cx.notify();
                 }
+                self.restore_focus_after_modal(window, cx);
+                cx.notify();
             }
             OverlayKind::ConnectForm => self.close_connect_form(window, cx),
             OverlayKind::KeyboardInteractive => {
@@ -555,26 +736,31 @@ impl crate::workspace::Workspace {
     }
 
     pub(crate) fn open_go_to_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.any_overlay_blocking(OverlayKind::blocks_go_to_path) {
+        if self.any_overlay_blocking(OverlayKind::blocks_go_to_path, cx) {
             return;
         }
+        let target_slot = self.state.focused_slot;
+        let Some(tab) = self.active_tab(target_slot) else {
+            return;
+        };
+        let target_tab_id = tab.id;
+        let current = match &tab.target {
+            PaneTarget::Empty => {
+                self.show_status("Open a folder or connect to a server first.".into(), cx);
+                return;
+            }
+            PaneTarget::Local(local) => local.path.as_ref().map(|path| path.as_str().to_string()),
+            PaneTarget::Remote(remote) => remote
+                .pane
+                .path
+                .as_ref()
+                .map(|path| path.as_str().to_string()),
+        };
         self.modal_inputs.about_open = false;
         self.text_inputs.remove(&TextInputTarget::GoToPath);
         self.go_to_path.open = true;
-        // Pre-fill with the folder being shown so editing one segment (a
-        // sibling directory, a version bump) does not mean retyping the whole
-        // path. The selection turns the prefill into an affordance: typing
-        // replaces it, an arrow key keeps it for editing.
-        let current = match self.focused_side {
-            PaneSide::Local => self
-                .active_tab()
-                .and_then(|tab| tab.local.path.clone())
-                .map(|path| path.as_str().to_string()),
-            PaneSide::Remote => self
-                .active_tab()
-                .and_then(|tab| tab.remote.path.clone())
-                .map(|path| path.as_str().to_string()),
-        };
+        self.go_to_path.target_tab_id = Some(target_tab_id);
+        self.go_to_path.target_slot = Some(target_slot);
         match current {
             Some(current) => {
                 self.go_to_path.input.set_value(current);
@@ -592,19 +778,21 @@ impl crate::workspace::Workspace {
 
     pub(crate) fn close_go_to_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.go_to_path.open = false;
+        self.go_to_path.target_tab_id = None;
+        self.go_to_path.target_slot = None;
         self.go_to_path.input.clear();
         self.go_to_path.error = None;
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 
-    /// Dismiss About and restore keyboard-usable pane focus.
+    /// Dismiss About and restore keyboard-usable focus.
     pub(crate) fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.modal_inputs.about_open {
             return;
         }
         self.modal_inputs.about_open = false;
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 
@@ -615,9 +803,28 @@ impl crate::workspace::Workspace {
             cx.notify();
             return;
         }
+        let Some(target_tab_id) = self.go_to_path.target_tab_id else {
+            self.close_go_to_path(window, cx);
+            return;
+        };
+        let Some(target_side) = self
+            .state
+            .find_tab(target_tab_id)
+            .and_then(|tab| tab.fs_side())
+        else {
+            self.go_to_path.open = false;
+            self.go_to_path.target_tab_id = None;
+            self.go_to_path.target_slot = None;
+            self.go_to_path.input.clear();
+            self.go_to_path.error = None;
+            self.show_status("The target tab was closed.".into(), cx);
+            self.restore_focus_after_modal(window, cx);
+            cx.notify();
+            return;
+        };
 
-        match self.focused_side {
-            PaneSide::Local => {
+        match target_side {
+            macsftp_core::FsSide::Local => {
                 let expanded = expand_home(&raw);
                 let path = LocalPath::new(expanded);
                 let fs_path = Path::new(path.as_str());
@@ -633,18 +840,22 @@ impl crate::workspace::Workspace {
                     return;
                 }
                 self.go_to_path.open = false;
+                self.go_to_path.target_tab_id = None;
+                self.go_to_path.target_slot = None;
                 self.go_to_path.input.clear();
                 self.go_to_path.error = None;
-                self.navigate_pane_local(path, HistoryOp::Push, window, cx);
+                self.navigate_tab_local(target_tab_id, path, HistoryOp::Push, window, cx);
             }
-            PaneSide::Remote => {
+            macsftp_core::FsSide::Remote => {
                 self.go_to_path.open = false;
+                self.go_to_path.target_tab_id = None;
+                self.go_to_path.target_slot = None;
                 self.go_to_path.input.clear();
                 self.go_to_path.error = None;
-                self.navigate_pane_remote(RemotePath::new(raw), HistoryOp::Push, cx);
+                self.navigate_tab_remote(target_tab_id, RemotePath::new(raw), HistoryOp::Push, cx);
             }
         }
-        self.focus_pane(self.focused_side, window, cx);
+        self.restore_focus_after_modal(window, cx);
         cx.notify();
     }
 
@@ -674,9 +885,15 @@ impl crate::workspace::Workspace {
             return None;
         }
         let theme = cx.theme().clone();
-        let side_label = match self.focused_side {
-            PaneSide::Local => "My Mac",
-            PaneSide::Remote => "Server",
+        let side_label = match self
+            .go_to_path
+            .target_tab_id
+            .and_then(|tab_id| self.state.find_tab(tab_id))
+            .and_then(|tab| tab.fs_side())
+        {
+            Some(macsftp_core::FsSide::Local) => "My Mac",
+            Some(macsftp_core::FsSide::Remote) => "Server",
+            None => "Folder",
         };
 
         Some(
@@ -1504,6 +1721,7 @@ impl crate::workspace::Workspace {
             .get(&prompt.request_id)?;
         let theme = cx.theme().clone();
         let request_id = prompt.request_id;
+        let target_label = self.modal_target_context(prompt.scope.tab_id);
         let mut card = modal_card(&theme, 520.0)
             .id("keyboard-interactive-card")
             .key_context("KeyboardInteractive")
@@ -1517,7 +1735,10 @@ impl crate::workspace::Workspace {
                 } else {
                     prompt.name.clone()
                 },
-            ));
+            ))
+            .when_some(target_label, |card, context| {
+                card.child(modal_secondary_text(&theme, context))
+            });
         if !prompt.instruction.is_empty() {
             card = card.child(modal_secondary_text(&theme, prompt.instruction.clone()));
         }
@@ -1628,6 +1849,7 @@ impl crate::workspace::Workspace {
                 )
         };
 
+        let target_label = self.modal_target_context(prompt.tab_id);
         Some(
             modal_scrim("host-key-scrim", &theme, fade.opacity())
                 .child(
@@ -1635,6 +1857,9 @@ impl crate::workspace::Workspace {
                         .key_context("HostKeyModal")
                         .track_focus(&self.modal_focus)
                         .child(modal_title(&theme, "Verify Server"))
+                        .when_some(target_label, |card, context| {
+                            card.child(modal_secondary_text(&theme, context))
+                        })
                         .child(modal_secondary_text(
                             &theme,
                             "This server’s identity isn’t verified. Check its fingerprint with your administrator before trusting it.",
