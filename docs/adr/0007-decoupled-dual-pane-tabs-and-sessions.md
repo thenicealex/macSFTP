@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-12-05
 - **Scope:** `macsftp-core`, `macsftp-app`, `macsftp-storage`, and `macsftp-sftp` tab/pane state model, session routing, transfers, and session persistence
-- **Related:** `docs/architecture.md` §3, §5–8, §11–12; ADR-0001; ADR-0003; ADR-0004
+- **Related:** `docs/architecture.md` §3, §5–8, §11–12; ADR-0001; ADR-0003; ADR-0004; ADR-0008
 
 ## Context
 
@@ -79,7 +79,7 @@ This prevents users from placing a remote server on the left pane, browsing two 
   - `⌘U` (`UploadSelection`) and `⌘D` (`DownloadSelection`) remain as smart-compatibility shortcuts that resolve the `Local` and `Remote` sides automatically when the two active tabs form a `Local ↔ Remote` pair.
 - **Phase 1** supports `Local ↔ Remote` transfers in either orientation (Local left / Remote right, or Remote left / Local right), reusing `TransferManager`, `TransferSessionSlot`, and `StartTransferCommand` without altering SFTP transfer scheduling or concurrency invariants.
 - When both active tabs are `Local` or both are `Remote` in Phase 1, browsing and single-pane file operations remain fully available, while cross-pane transfer controls are disabled with a clear tooltip and drag/paste reports an explicit status-bar message.
-- **Phase 2** will extend `TransferManager` and `StartTransferCommand` for `Local ↔ Local` local copy and `Remote ↔ Remote` client-relayed streaming transfers.
+- **Phase 2** (`Local ↔ Local` local copy and `Remote ↔ Remote` client-relayed streaming transfers) has since been designed and shipped in ADR-0008.
 
 ### 5. Per-tab sort and hidden files (`macsftp-core`, `macsftp-app`, `macsftp-storage`)
 
@@ -113,12 +113,12 @@ This prevents users from placing a remote server on the left pane, browsing two 
 
 ## Out of scope
 
-- Phase 2 `Local ↔ Local` and `Remote ↔ Remote` transfer execution engines.
+- Phase 2 `Local ↔ Local` and `Remote ↔ Remote` transfer execution engines (subsequently delivered in ADR-0008).
 - Single-pane collapse mode or >2 pane splits.
 - Dragging tabs between separate OS windows.
 - Background browsing sessions that outlive all tabs.
 
 ## Revisit when
 
-- Phase 2 begins (`Local ↔ Local` and `Remote ↔ Remote` transfers), requiring `StartTransferCommand` and `TransferJob` to carry dual endpoint connection identities.
+- ~~Phase 2 begins (`Local ↔ Local` and `Remote ↔ Remote` transfers)~~ — completed in ADR-0008.
 - Users request dragging tabs across separate macOS windows (which would require migrating `TabId` / actor ownership between windows' `RuntimeClient` handles).

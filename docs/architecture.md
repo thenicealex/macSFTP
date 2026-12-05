@@ -126,22 +126,24 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 
 ## 8. 传输模型
 
-目录传输必须使用 `TransferPlan`，不能伪装成单文件 job。planning 流式发布 child jobs；首个 child 立即可见，后续批量发布。`TransferManager` 是唯一的进程级传输调度 owner，runtime 将传输、取消、重试和冲突决定交给它；browsing actor 只提供连接 lease 与远端下载 planning 所需的独立 channel，不维护另一条传输队列（ADR-0004）。传输状态至少区分 planning、queued、running、waiting-for-conflict、completed、skipped、cancelled 和 failed。
+目录传输必须使用 `TransferPlan`，不能伪装成单文件 job。planning 流式发布 child jobs；首个 child 立即可见，后续批量发布。`TransferManager` 是唯一的进程级传输调度 owner，统一承接四类传输方向（`Upload`、`Download`、`LocalCopy`、`RemoteTransfer`，见 ADR-0004、ADR-0008），runtime 将传输、取消、重试和冲突决定交给它；browsing actor 只提供连接 lease 与远端规划（`PlanRemoteDownload`）所需的独立 channel，不维护另一条传输队列。传输状态至少区分 planning、queued、running、waiting-for-conflict、completed、skipped、cancelled 和 failed。
 
-传输 session 按 plan + 方向复用，不为每个文件新开 channel。channel open、subsystem、SFTP INIT 和 limits 协商要 4 个 RTT，在大量小文件的目录传输里比数据本身更贵：`TransferManager` 在 plan 内保留 idle 的 `TransferSessionSlot`，job 正常完成或上传在冲突判定阶段跳过后才归还；下载冲突、传输过程中取消或失败的 session 不复用。plan 没有 pending/running/retry 时立即丢弃（server 端的 sftp 进程随之退出）。session 必须在 job task 内打开，禁止在调度循环里 await——否则每个 start 串行付出 4 个 RTT，小文件吞吐会被钉在一组 RTT 一个文件。
+传输 session 按 plan + 方向复用，不为每个文件新开 channel（`RemoteTransfer` 为源读/目标写按各自方向分桶复用，互不挤占槽位）。channel open、subsystem、SFTP INIT 和 limits 协商要 4 个 RTT，在大量小文件的目录传输里比数据本身更贵：`TransferManager` 在 plan 内保留 idle 的 `TransferSessionSlot`，job 正常完成或在冲突判定阶段跳过后才归还；下载/中转过程中取消或失败的 session 不复用。plan 没有 pending/running/retry 时立即丢弃（server 端的 sftp 进程随之退出）。session 必须在 job task 内打开，禁止在调度循环里 await——否则每个 start 串行付出 4 个 RTT，小文件吞吐会被钉在一组 RTT 一个文件。
 
-复用的 session 同时携带本 plan 已确认的远端事实，只减少 RTT、不改变冲突与失败语义：已验证存在的目录（后续文件用一次完整路径 stat 代替逐段 stat）和已证明支持 atomic hardlink commit 的目标目录（按目录而非按 session 记录，因为子目录可能是另一个 mount）。session 数量受三条上限约束：单 plan 8 个 job、全局 12 个、每条物理连接 9 条 channel（OpenSSH 默认 `MaxSessions=10`，browsing session 占一条）。下载的 SSH receive window 为 8 MiB、读取管道 16 × 256 KiB；upload 使用 `PipelinedUploadWriter` 保持滑动窗口并发写入（16 个在途 `SSH_FXP_WRITE`，分块根据 OpenSSH `limits@openssh.com` 的 `max_write_len` 协商，默认 256 KiB），高延迟网络下免于逐包 RTT 串行等待。
+复用的 session 同时携带本 plan 已确认的远端事实，只减少 RTT、不改变冲突与失败语义：已验证存在的目录（后续文件用一次完整路径 stat 代替逐段 stat）和已证明支持 atomic hardlink commit 的目标目录（按目录而非按 session 记录，因为子目录可能是另一个 mount）。session 数量受三条上限约束：单 plan 8 个 job、全局 12 个、每条物理连接默认上限 9 条 channel（OpenSSH 默认 `MaxSessions=10`，browsing session 占一条）。`SharedConnection` 将 `active_transfer_channels` 与 `active_channels` 分开计数，并通过 `TransferChannelBudget::{Ready, Wait, ExceedsCeiling}` 评估单/双通道预算：同服 `RemoteTransfer` 需要同时持有 2 条传输 channel（1 读 + 1 写），当无其他传输在途且 `browsing + 2 <= transfer_channel_ceiling` 时允许绕过初始慢启动上限（2）直接启动以避免死锁；若 `browsing + needed > transfer_channel_ceiling`（例如受限堡垒机 `ceiling = 2`），`TransferManager::fail_unsatisfiable_pending` 会立即返回可重试的 `Server Channel Limit Reached`，防止队列永久挂起。下载的 SSH receive window 为 8 MiB、读取管道 16 × 256 KiB；upload 使用 `PipelinedUploadWriter` 保持滑动窗口并发写入（16 个在途 `SSH_FXP_WRITE`，分块根据 OpenSSH `limits@openssh.com` 的 `max_write_len` 协商，默认 256 KiB）；`RemoteTransfer` 使用严格有界内存（≤ 8 MiB 在途窗口）的 `source RawSftpSession -> dest RawSftpSession` 本机直连流式中转，不落本地临时盘，目标端通过 `.macsftp-part-<id>` 与 ADR-0006 `hardlink`→`rename` 回退原子提交。
+
+`LocalCopy`（`Local ↔ Local`）以 `TransferTarget::LocalOnly` / `RetryConnection::LocalOnly` 在 `TransferManager` 内离线调度，不依赖任何 SSH 连接；规划阶段执行软链感知的祖先包含防护（拒绝将目录复制到自身或子孙目录），写入前通过 Unix `(dev, ino)` 校验拒绝原地覆盖截断同一文件（允许 `Rename` / `AppendCopySuffix`），同样走 `.macsftp-part-<id>` 原子落盘。`RemoteTransfer` 在同服场景下同样执行归一化路径的自目录/子孙目录防护与单文件 `src == dst` 覆盖拒绝（`AppendCopySuffix` 允许生成副本）。macOS `com.apple.quarantine` 仅对 `TransferDirection::Download` 执行，`LocalCopy` 与 `RemoteTransfer` 永不打隔离属性，也不参与 `RemoteEditLifecycle`。
 
 传输状态归约必须与 job 数量线性：`finalize_plan_for_job`、`set_plan_terminal_state` 与 `set_plan_cancelled` 都用 id 集合 + 单次遍历，禁止按 child id 逐个线性查找 job——目录传输的完成事件数等于文件数，按次扫描会让 UI 线程在整个传输期间冻结（2000 个 child 时实测超过两分钟）。plan 的终态转换由 reducer 记录在 `TransferStore::just_finished_plan`（每个 event 开头清空），UI 直接读这一位，不要自己再推导一次。冲突判定优先检查目标是否存在（`!destination_exists` 早期短路退出），避免无冲突传输中多余的网络 RTT 与并发子文件父目录创建导致的虚假冲突；文件列表索引映射提供针对空过滤+显示隐藏文件的恒等零分配快路，在万级目录长按键盘导航与平滑滚动时完全避免逐帧分配万级索引缓冲。
 
-传输完成后必须让文件列表跟上磁盘事实：`StartTransferCommand`、`TransferPlanSnapshot` 与 `TransferPlan` 均携带 `remote_connection_key: Option<ConnectionKey>`（包括 `RemoteEditLifecycle` 的三条传输构造路径）。一个 plan 进入任意终态（`Completed` / `Skipped` / `Failed` 且 `just_finished_plan` 置位，或 `PlanFailed` / `PlanCancelled`）时，`AppEventCoordinator::reload_panes_for_finished_plan` 取该 plan 根 job 与全部 child job 目标路径的父目录，扫描左右两栏的**所有 tab**（含非活动 tab）：本地 tab 按目录路径匹配，远端 tab 必须同时匹配 `connection_key` 与目录路径，确保向 Server A 上传不会误刷新 Server B 的同路径目录。重读走 `reload_local_directory` / `reload_remote_directory`，保留 selection、scroll 与状态文案，且不推送导航历史；禁止用 `request_local_directory` / `request_remote_directory` 直接做这件事。此外，本地文件变更会自动刷新跨窗口同路径的其他本地 tab，远端 `RemoteDirLoaded` 会将已加载条目零额外 RTT 扇出到同 `(connection_key, path)` 的其余已连接远端 tab 并按各自 `FileSort` 重排。
+传输完成后必须让文件列表跟上磁盘事实：`StartTransferCommand`、`TransferPlanSnapshot` 与 `TransferPlan` 均携带 `remote_connection_key: Option<ConnectionKey>`（`RemoteTransfer` 顶层 `tab_id`/`session_epoch`/`profile_id` 指向源端，`destination_remote` 与 `remote_connection_key` 指向目标端；`RemoteEditLifecycle` 的三条传输构造路径同样填充该键）。一个 plan 进入任意终态（`Completed` / `Skipped` / `Failed` 且 `just_finished_plan` 置位，或 `PlanFailed` / `PlanCancelled`）时，`AppEventCoordinator::reload_panes_for_finished_plan` 取该 plan 根 job 与全部 child job 目标路径的父目录，扫描左右两栏的**所有 tab**（含非活动 tab）：本地 tab 按目录路径匹配，远端 tab 必须同时匹配 `connection_key` 与目录路径，确保向 Server A 写入不会误刷新 Server B 的同路径目录。重读走 `reload_local_directory` / `reload_remote_directory`，保留 selection、scroll 与状态文案，且不推送导航历史；禁止用 `request_local_directory` / `request_remote_directory` 直接做这件事。此外，本地文件变更会自动刷新跨窗口同路径的其他本地 tab，远端 `RemoteDirLoaded` 会将已加载条目零额外 RTT 扇出到同 `(connection_key, path)` 的其余已连接远端 tab 并按各自 `FileSort` 重排。
 
 - conflict 是等待用户决定的状态，不是普通失败；
 - `apply_to_all` 只绑定当前 `TransferPlanId`；
 - running transfer 使用显式 cancellation token；
-- retry 重新获得可用连接，不长期强持有失败连接；
+- retry 重新获得可用连接（`DualRemote` 同时解析源/目标两端，`LocalOnly` 离线直接重试），不长期强持有失败连接；
 - `.macsftp-part-*` 不是正常目标冲突；
-- temp cleanup 失败写入 `ResidualTempStore`，后续只清理由 macSFTP 记录的路径；同服多 tab 并发连接时通过 `in_flight_residual_cleanups` 按 `(transfer_id, path)` 去重，收到 `ResidualTempCleared` 后移除去重项；
+- temp cleanup 失败写入 `ResidualTempStore`（`remote_records_for` 覆盖 `Upload` 与 `RemoteTransfer`，按目标主机清理），后续只清理由 macSFTP 记录的路径；同服多 tab 并发连接时通过 `in_flight_residual_cleanups` 按 `(transfer_id, path)` 去重，收到 `ResidualTempCleared` 后移除去重项；
 - residual cleanup command 无法路由到 live actor 时保留记录并写结构化 WARN，等待下一次连接重试，不能静默当作成功；
 - 权限或 mtime 保留失败通常产生 warning，不推翻已成功的数据传输；
 - symlink 默认复制 link 本身，不解引用；下载时 target 为空、绝对路径、含 `\`、Windows 盘符前缀、控制/Bidi 字符、前导 `..` 层数越出下载根目录，或在任意普通路径段之后再出现 `..`（例如 `hop/..`，若 `hop` 本身是软链会引发链式逃逸）的符号链接一律拒绝（`UnsupportedSymlink`）；仅允许前导 `..` 严格落在真实父目录深度内且后续段不含 `..` 的相对符号链接作为 link 复制；
@@ -227,7 +229,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - transfer drawer 默认位于底部，可以折叠，不能遮挡主文件列表；折叠后 status bar 仍须简要提示 active 或 failed transfer。
 - 空文件夹、加载和无匹配状态填满列表 viewport 后居中；`Empty` 与未连接的远端 pane 居中显示入口及说明，最近连接列表保持靠上以便扫描，并用各栏独立的 scrollbar（`PaneUi::empty_scroll`）保证短窗口中仍可访问全部入口。
 - 调整 pane 或窗口尺寸时，双栏 Tab Bar（横向滚动 + 固定右侧 `+` 按钮）、路径栏、表头、滚动区域和空状态布局必须保持完整且零溢出。
-- 路径栏按功能成组：导航（后退、前进、上级、刷新）、面包屑、文件操作（复制路径、隐藏文件切换 `eye.svg` / `eye_off.svg`、新建文件夹、删除）、方向传输（左栏 `→`、右栏 `←`，Phase 1 仅在两侧为已连接的 `Local ↔ Remote` 组合时启用，同类型组合禁用并给出清晰 tooltip 与状态栏提示）；组间用 1px 竖线分隔，图标命中区保持冻结的 26×22，窄 pane（含 300pt 分栏边界与 720×480 窗口）下优先保证面包屑末段（当前目录）可见。
+- 路径栏按功能成组：导航（后退、前进、上级、刷新）、面包屑、文件操作（复制路径、隐藏文件切换 `eye.svg` / `eye_off.svg`、新建文件夹、删除）、方向传输（左栏 `→`、右栏 `←`，覆盖全部四种可用双栏组合：`Local ↔ Remote` 显示 Upload/Download、`Local ↔ Local` 显示 `"Copy to Right/Left Pane"`、双侧已连接 `Remote ↔ Remote` 显示 `"Transfer to Right/Left Pane"`；未连接或 `Empty` 组合禁用并给出清晰 tooltip）；组间用 1px 竖线分隔，图标命中区保持冻结的 26×22，窄 pane（含 300pt 分栏边界与 720×480 窗口）下优先保证面包屑末段（当前目录）可见。
 - 空状态只提供下一步操作（如 `Open Connection`、`Choose Local Folder`、`Retry`），不含长篇功能说明。
 - 文件列表、传输列表、tab、路径栏和状态栏保持紧凑；组件高度稳定，hover、loading、progress 不引发布局变化。
 - 状态栏消息是单次动作的瞬时结果，必须过期（`StatusLine::LIFETIME`，6s）：`show_status` 在写入时启动一次性 timer，到点用 generation guard 清除自己的那条，更晚的消息不能被更早的 timer 清掉。后台目录读取只允许退役自己设置的 "Loading files on your Mac…" 行，不得清除用户在加载期间得到的其它消息。
@@ -239,7 +241,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - 菜单栏由 `app_menus::menu_bar()` 单一定义，菜单项只能引用与快捷键、palette 相同的 action，禁止在菜单里另造一套；`app_menus` 的一致性测试把「菜单项 ↔ 快捷键绑定 ↔ palette id」三者钉在一起，改名或删除命令时三处必须同时更新。
 - 菜单文案遵循 HIG 省略号：会打开需要输入或确认的面板的命令带省略号（New Folder…、Rename…、Delete…、Go to Folder…），即时完成的命令不带。右键菜单与菜单栏对同一命令使用同一写法。
 - Edit 菜单使用 `MenuItem::os_action` 走 AppKit 标准 selector（`cut:`/`copy:`/`paste:`/`selectAll:`/`undo:`/`redo:`），dispatch 的仍是 `gpui-base` input action，不得自造文本编辑 action（§12.14）。
-- 焦点与传输命令按槽位解耦：`FocusLeftPane`（`⌘1`）/ `FocusRightPane`（`⌘2`）；主传输命令为 `TransferSelection`（源栏 → 对侧栏），`UploadSelection`（`⌘U`）与 `DownloadSelection`（`⌘D`）保留为兼容快捷键并自动识别任意左右方向上的 `Local ↔ Remote` 组合；新增 `MoveTabToOppositePane` 与 `SwapActiveTabs`。Command Palette 门禁区分 `FocusedRemoteConnected`（如 `UploadEditedFile`）与 `ActivePairTransferReady`（跨栏传输类命令）。
+- 焦点与传输命令按槽位解耦：`FocusLeftPane`（`⌘1`）/ `FocusRightPane`（`⌘2`）；主传输命令为 `TransferSelection`（源栏 → 对侧栏，覆盖 `Local ↔ Remote`、`Local ↔ Local` 与双侧已连接 `Remote ↔ Remote`），`UploadSelection`（`⌘U`）与 `DownloadSelection`（`⌘D`）保持严格绑定 `Local ↔ Remote` 组合并自动识别任意左右方向；新增 `MoveTabToOppositePane` 与 `SwapActiveTabs`。Command Palette 门禁区分 `FocusedRemoteConnected`（如 `UploadEditedFile`）、`ActivePairTransferReady`（仅 `Local ↔ Remote` 的 `UploadSelection`/`DownloadSelection`）与 `CanTransferBetweenPanes`（全部四种可传输双栏组合的 `TransferSelection`）。
 - 平台支持 `MenuItem::checked`，但菜单栏是应用级的一份，在启动时构建一次（`main.rs` 的 `set_menus(menu_bar())`），而排序状态独立属于每个 `PaneTabState`，单个 checkmark 无法表达多 tab 下的当前状态——要显示它就必须在排序、tab 或窗口焦点变化时重建整个菜单栏，目前不做。有状态的命令因此写成显式取值（例如 Sort By ▸ Name (A→Z)/(Z→A)）；当前排序状态的显示位置只有文件列表表头（§12.3）。
 - command palette 不得暴露 runtime、channel、actor、crate 等内部实现细节；用户忘记快捷键时必须能用 command palette 完成同一操作。
 - command palette 的每一行携带并 dispatch 与菜单栏、快捷键相同的 action，不得直接调用 Workspace 的处理函数；新增或修改 palette 命令只需登记行与它对应的 action handler，不维护第二条执行路径（ADR-0001）。
@@ -253,12 +255,12 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - 文件行遵循 macOS 原生列表规范：行选中与悬浮采用圆角嵌入式胶囊（inset pill，5px 圆角，内嵌 4px 边距与表头对齐线精确匹配），选中行采用系统强调色浅透明高亮背景且文件名呈现 Medium 字重，未选中行支持即时微弱圆角悬浮背景；文件大小与修改时间列采用等宽字体保持列内严格对齐。
 - 键盘导航覆盖上/下、page up/down、home/end、shift 多选和 enter 默认动作；directory、file、symlink 和 hidden row 有可区分但克制的 icon 或 marker；hover action 易于发现但不改变列宽或 row 高度。
 - 聚焦的 pane 里键入字母是 Finder 式 type-select：前缀累积约 1 秒（连续按键继续同一前缀；超时、导航、切 tab、Escape 后重置），跳到第一个匹配项并滚动到它，从当前 selection 之后扫描并在末尾回绕，所以重复按同一字母会依次跳过匹配项；前缀匹配不到时退回最后键入的字符、不改变 selection。列表不缩小、不出现筛选栏。筛选只保留显式入口：⌘F（Filter Files）、菜单/palette 命令或筛选字段本身，筛选栏出现后键入才进入筛选。
-- ⌘C / ⌘V 作用于文件，采用 Finder 语义：⌘C 记住当前 pane 的选区（同时把路径写入系统剪贴板，方便粘到终端），⌘V 在**另一侧** pane 粘贴即触发对应的上传或下载。同一个 pane 内粘贴不做任何搬动，只给出说明——同侧复制需要服务端 copy 能力，当前不提供，不能假装成功。
+- ⌘C / ⌘V 作用于文件，采用 Finder 语义：⌘C 记住当前 pane 的选区（同时把路径写入系统剪贴板，方便粘到终端），⌘V 在**另一侧** pane 粘贴即触发对应的上传、下载、本地复制（`LocalCopy`）或远端流式中转（`RemoteTransfer`）。同一个 tab 内粘贴不做搬动并给出清晰状态提示；需要同目录复制时可在对侧打开同一路径。
 - Enter 打开选中项、F2 重命名，不采用 Finder 的 Return=重命名：行内编辑需要 macOS 完整键盘访问的路径，且会让 Enter 的语义随 selection 状态漂移；重命名另有 File 菜单项与 palette 命令，F2 不是唯一入口。
 - 可滚动 surface 使用统一的 theme-aware scrollbar：虚拟列表和普通 scroll container 各自绑定 handle，但共享 overflow、drag、track paging 和 resize 语义。
 - 只在内容溢出时显示 track/thumb，thumb 必须可拖动、track 点击按 viewport 翻页、滚轮与键盘滚动后位置同步；隐藏原生滚动条避免双滚动条。
 - 窄 pane、短窗口和动态内容变化后，thumb 大小与位置必须重新反映真实 viewport，不能遮挡主要操作或造成列表宽度跳变。
-- 跨 pane 拖拽携带 `source_tab_id`、`source_slot` 与整个选区，而不是被抓住的那一行：拖拽 payload 在抓取行属于当前选区时展开为分区的全部选中路径，否则只携带该行。同槽位释放直接忽略；拖到对侧 pane 时按两侧活动 tab 的实际端类型校验（Phase 1 支持任意左右方向的 `Local ↔ Remote`，同类型组合在状态栏给出明确提示），搬走全部路径。上传把整组交给同一个 plan（本地遍历不需要连接）；下载因为远端 planner 只解析一棵远端树，必须**每个源各发一个单源 plan**，目标为「本地目录/源名」。
+- 跨 pane 拖拽携带 `source_tab_id`、`source_slot` 与整个选区，而不是被抓住的那一行：拖拽 payload 在抓取行属于当前选区时展开为分区的全部选中路径，否则只携带该行。同槽位释放直接忽略；拖到对侧 pane 时按两侧活动 tab 的实际端类型分派（支持任意左右方向的 `Local ↔ Remote`、`Local ↔ Local` 与双侧已连接 `Remote ↔ Remote`），搬走全部路径。上传与本地复制把整组交给同一个 plan（本地遍历不需要远端连接）；下载与远端中转因为远端 planner 每次解析一棵远端树，必须**每个源各发一个单源 plan**，目标为「目标目录/源名」。
 
 ### 12.4 安全决策显式
 
@@ -307,7 +309,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 
 - transfer drawer 是传输任务的唯一主视图，不得在多个无关位置分别显示完整进度；active、queued、completed、failed 分组，completed/failed 默认可折叠。
 - 分组标题（In Progress, Waiting, Complete, Failed）与抽屉主标题采用加粗/中等字重，并遵循 macOS 抽屉/分节标题排版规范。
-- 每个 transfer row 显示方向、源、目标、状态、进度、速度、ETA 和主操作；cancel 和 retry 使用 icon button 与 tooltip，危险操作要求确认或支持撤销；行条目支持圆角悬浮高亮反馈。
+- 每个 transfer row 显示方向图标（`Upload` / `Download` / `Copy` / `Transfers`）、源、目标、状态（无字节总量时 `LocalCopy` 显示 `"Copying…"`，远端传输显示 `"Transferring…"`）、进度、速度、ETA 和主操作；cancel 和 retry 使用 icon button 与 tooltip，危险操作要求确认或支持撤销；行条目支持圆角悬浮高亮反馈。
 - progress 更新节流，视觉变化平滑，但不得用动画隐藏真实停滞；planning 阶段持续显示已发现数量和估算总字节。
 - conflict 不是错误；等待用户决策时 row 状态必须是 `WaitingForConflictDecision`，不能显示为 failed。
 - 面板默认展开 160px，保留手动调整、最小高度和全局队列所有权；面板内提供收起按钮，底部常驻 Transfers 入口，不改变传输执行或连接安全语义。
