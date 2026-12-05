@@ -23,6 +23,7 @@ fi
 first_party_manifests=(
     crates/app/Cargo.toml
     crates/core/Cargo.toml
+    crates/native-menu/Cargo.toml
     crates/platform/Cargo.toml
     crates/sftp/Cargo.toml
     crates/storage/Cargo.toml
