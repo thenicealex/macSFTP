@@ -45,7 +45,10 @@ test_support -> core
 
 ## 3. 状态所有权
 
-每个 `Workspace` 拥有一个窗口的 `AppState`/`TabStore`、window-local modal 队列，以及 focus、popover、filter、scroll handle 等 view state。`TabStore` 同时维护 tab 的创建顺序、活动 tab 和最近使用顺序，并在打开、激活、关闭时更新；关闭活动 tab 时选择创建顺序中的第一个剩余 tab。session 恢复按快照顺序重建最近使用顺序，再将恢复的活动 tab 移到最前。tab switcher 的展开、选中项和焦点仍属于窗口 view state。
+每个 `Workspace` 拥有一个窗口的 `AppState`（持有相互独立的 `left` / `right` 两个 `PaneTabStore` 与 `focused_slot: PaneSlot`）、window-local modal 队列，以及按 `PaneSlot` 隔离的 `PaneUi`（focus、scroll、empty_scroll、selection_anchor、filter、type-select）等 view state（见 ADR-0007）。
+
+- 每个 `PaneTabState` 表示单个单端 tab（`PaneTarget::Empty | Local | Remote`），独立持有 `sort`、`show_hidden`、`nav`、`selection` 以及顶层单调递增的 `session_epoch` 与 `local_read_epoch`（永不随原地切换端类型而归零）。
+- `PaneTabStore` 分别在左/右栏内维护创建顺序、活动 tab 和最近使用顺序（MRU），并在打开、激活、关闭、跨栏移动和交换时更新；两栏均保证非空，关闭或移走某栏最后一个内容 tab 时，必须分配全新 `TabId` 插入替换 `Empty` tab（绝不复用旧 `TabId`）。session 恢复按快照顺序重建两侧最近使用顺序，再将恢复的活动 tab 移到最前。tab switcher 的展开、选中项和焦点仍属于窗口 view state，作用域绑定当前 `focused_slot`。
 
 进程级 GPUI globals 拥有 Profile、配置、最近连接和 residual-temp stores、全局 `TransferStore` 与速率采样、远程编辑 session（`RemoteEditLifecycle`）、runtime event receiver 和多窗口 session checkpoint 协调。
 
@@ -82,7 +85,7 @@ GPUI action
 `AppEvent` 是 runtime 产出的扁平 wire enum。事件所有权只在 `AppEvent::route()` 一处派生，返回 `RoutedEvent::Process(ProcessEvent)` 或 `RoutedEvent::Window(WindowEvent)`（见 ADR-0003）。
 
 - `ProcessEvent` 由 `AppEventCoordinator` 在进程内应用一次：`Transfer(TransferEvent)` 交给全局 `TransferStore` 与速率采样，`EditCheck(EditCheckEvent)` 交给远程编辑校验 sink，另有残余临时文件记录和本地编辑通知。这些事件不依赖 tab 存活，不经过窗口的 stale-event guard。
-- `WindowEvent` 广播给每个 `Workspace`，携带 `RemoteEventScope` 的 browsing-session event 先经过 `AppState::should_accept_event`。只按 tab/epoch/check-id 相关联、尚未到达 actor 的 dispatch failure 没有 `SessionId`，由自己的 handler 做 epoch 校验。
+- `WindowEvent` 广播给每个 `Workspace`，携带 `RemoteEventScope` 的 browsing-session event 先经过 `AppState::accepts_remote_event`。只按 tab/epoch/check-id 相关联、尚未到达 actor 的 dispatch failure 没有 `SessionId`，由自己的 handler 做 epoch 校验；本地文件操作失败携带 `FsScope::Local { tab_id, read_epoch }`，仅在目标 tab 仍为 `Local` 且 `local_read_epoch` 匹配时生效。
 
 新增 `AppEvent` variant 必须先更新 `route()`，否则编译失败；`Workspace::handle_window_event` 必须穷尽 `WindowEvent`，禁止用兜底分支或 `debug_assert!(false)` 接收 process-owned event。`TransferStore::apply_event` 与 edit-check handler 接收各自类型的 enum，不得用 `_ =>` 吞掉新增 variant。
 
@@ -90,19 +93,21 @@ GPUI action
 
 ## 6. ID 与陈旧事件
 
-跨线程对象使用稳定 ID：`TabId`、`SessionId`、`TransferId`、`TransferPlanId`、`TrustRequestId`、`ConflictRequestId` 和远程编辑 check ID。
+跨线程对象使用稳定 ID：`TabId`、`SessionId`、`TransferId`、`TransferPlanId`、`TrustRequestId`、`ConflictRequestId` 和远程编辑 check ID。`TabId` 从全局唯一计数器分配，跨左右两栏唯一，且随 tab 跨栏移动或交换保持不变。
 
-`SessionId` 和 `session_epoch` 的唯一分配方是 UI/core；runtime 和 actor 只能回显 command 中的值。
+`SessionId`、`session_epoch` 和 `local_read_epoch` 的唯一分配方是 UI/core；runtime 和 actor 只能回显 command 中的值。`session_epoch` 与 `local_read_epoch` 直接位于 `PaneTabState` 顶层，保证原地切换 `Remote -> Local -> Remote` 或 `Local -> Remote -> Local` 时单调递增而不重置。
 
 远端事件只有同时满足以下条件才能修改 tab：
 
 ```text
-tab 仍存在
+tab 仍存在且目标为 Remote
 AND event.session_id == 当前连接尝试
 AND event.session_epoch == tab.session_epoch
 ```
 
-reconnect 必须递增 epoch；tab 关闭后的迟到 event 必须被忽略。host-key 和 keyboard-interactive modal 还必须绑定各自 request ID，过期确认不能作用于替换 session。
+- 原地切换 `Remote -> Local/Empty` 必须断开旧远端 actor（channel 满时异步重试）、递增 `session_epoch`、清理该 tab 的远程编辑会话、排空过期 modal 并清理所有绑定该 `tab_id` 的浮层（`ConnectForm`、`GoToPath`、`InlineEdit`、`DeleteConfirm`、`LargeEditConfirm`、`PendingLinkCheck`）；原地切换 `Local -> Remote/Empty` 必须递增 `local_read_epoch` 并清理 tab 绑定浮层，后台本地目录读取与 `FsScope::Local` 失败回调据此拒绝陈旧结果。
+- reconnect 必须递增 epoch；关闭最后内容 tab 时分配全新 `TabId` 作为替换 `Empty` tab，旧 `TabId` 的迟到 event 必须被忽略。`SessionCoordinator` 在每次 `ConnectTab` 时幂等登记 `TabId`，并在 `DisconnectTab`/`CloseTab` 入队后释放。
+- host-key 和 keyboard-interactive modal 还必须绑定各自 request ID，过期确认不能作用于替换 session。同连接池 key 并发握手失败（含 `AuthFailed`、`HostKeyRejected` 等）必须按每个等待 tab 各自的 `RemoteEventScope` 扇出终态事件，禁止只通知 leader 而遗漏 follower。
 
 ## 7. SSH 连接与认证
 
@@ -129,14 +134,14 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 
 传输状态归约必须与 job 数量线性：`finalize_plan_for_job`、`set_plan_terminal_state` 与 `set_plan_cancelled` 都用 id 集合 + 单次遍历，禁止按 child id 逐个线性查找 job——目录传输的完成事件数等于文件数，按次扫描会让 UI 线程在整个传输期间冻结（2000 个 child 时实测超过两分钟）。plan 的终态转换由 reducer 记录在 `TransferStore::just_finished_plan`（每个 event 开头清空），UI 直接读这一位，不要自己再推导一次。冲突判定优先检查目标是否存在（`!destination_exists` 早期短路退出），避免无冲突传输中多余的网络 RTT 与并发子文件父目录创建导致的虚假冲突；文件列表索引映射提供针对空过滤+显示隐藏文件的恒等零分配快路，在万级目录长按键盘导航与平滑滚动时完全避免逐帧分配万级索引缓冲。
 
-传输完成后必须让文件列表跟上磁盘事实：一个 plan 进入终态（completed / failed / cancelled，单文件 plan 由 `TransferCompleted` 触发）时，`AppEventCoordinator::reload_panes_for_finished_plan` 取该 plan 根 job 与全部 child job 的目标路径的父目录，重读**所有 tab**（不只是活动 tab）中仍显示在那些目录的 pane——后台 tab 保留旧列表会让用户切回来时看到过期内容；不匹配的 tab 只付出一次路径比较。重读走 `reload_local_directory` / `reload_remote_directory`，与用户主动导航的区别是保留 selection、scroll 与状态文案，且不推送导航历史。禁止用 `request_local_directory` / `request_remote_directory` 直接做这件事——它们会清空 selection 并重置滚动位置，用户刚看到结果就丢了上下文。pane 显示其它目录时不得被拉回文件落地的目录。
+传输完成后必须让文件列表跟上磁盘事实：`StartTransferCommand`、`TransferPlanSnapshot` 与 `TransferPlan` 均携带 `remote_connection_key: Option<ConnectionKey>`（包括 `RemoteEditLifecycle` 的三条传输构造路径）。一个 plan 进入任意终态（`Completed` / `Skipped` / `Failed` 且 `just_finished_plan` 置位，或 `PlanFailed` / `PlanCancelled`）时，`AppEventCoordinator::reload_panes_for_finished_plan` 取该 plan 根 job 与全部 child job 目标路径的父目录，扫描左右两栏的**所有 tab**（含非活动 tab）：本地 tab 按目录路径匹配，远端 tab 必须同时匹配 `connection_key` 与目录路径，确保向 Server A 上传不会误刷新 Server B 的同路径目录。重读走 `reload_local_directory` / `reload_remote_directory`，保留 selection、scroll 与状态文案，且不推送导航历史；禁止用 `request_local_directory` / `request_remote_directory` 直接做这件事。此外，本地文件变更会自动刷新跨窗口同路径的其他本地 tab，远端 `RemoteDirLoaded` 会将已加载条目零额外 RTT 扇出到同 `(connection_key, path)` 的其余已连接远端 tab 并按各自 `FileSort` 重排。
 
 - conflict 是等待用户决定的状态，不是普通失败；
 - `apply_to_all` 只绑定当前 `TransferPlanId`；
 - running transfer 使用显式 cancellation token；
 - retry 重新获得可用连接，不长期强持有失败连接；
 - `.macsftp-part-*` 不是正常目标冲突；
-- temp cleanup 失败写入 `ResidualTempStore`，后续只清理由 macSFTP 记录的路径；
+- temp cleanup 失败写入 `ResidualTempStore`，后续只清理由 macSFTP 记录的路径；同服多 tab 并发连接时通过 `in_flight_residual_cleanups` 按 `(transfer_id, path)` 去重，收到 `ResidualTempCleared` 后移除去重项；
 - residual cleanup command 无法路由到 live actor 时保留记录并写结构化 WARN，等待下一次连接重试，不能静默当作成功；
 - 权限或 mtime 保留失败通常产生 warning，不推翻已成功的数据传输；
 - symlink 默认复制 link 本身，不解引用；下载时 target 为空、绝对路径、含 `\`、Windows 盘符前缀、控制/Bidi 字符、前导 `..` 层数越出下载根目录，或在任意普通路径段之后再出现 `..`（例如 `hop/..`，若 `hop` 本身是软链会引发链式逃逸）的符号链接一律拒绝（`UnsupportedSymlink`）；仅允许前导 `..` 严格落在真实父目录深度内且后续段不含 `..` 的相对符号链接作为 link 复制；
@@ -165,7 +170,7 @@ Editing
 
 结果应用前必须完整匹配 edit session、tab、session epoch、check ID、remote path 和发起检查时的本地 mtime。检查完成后还要再次 stat 本地文件；若用户在检查期间再次保存，本次结果不能授权上传，必须回到 Editing 等待用户再次点击。
 
-文件软链的编辑是写穿透：session 的 `remote_path` 保留用户看到的链接路径（选择、dirty 标记、状态文案），`io_path` 保存服务端解析后的目标路径，下载、`CheckRemoteEditSnapshot`、冲突比较下载和上传全部使用 `io_path`。目标路径的来源按服务端能力分三种：`REALPATH` 返回绝对路径时直接使用；返回相对路径（不符合 SFTP v3）时拒绝；不支持 `REALPATH` 时退回 `readlink` + 词法拼接，但 target 含 `..` 时拒绝。去重键是 `(connection_key, io_path)`，因此先后打开链接和它的目标只会得到一个编辑 session；若同一链接在会话存活期间被重新指向不同目标，再次打开会被拒绝并提示先结束已有编辑，而不是静默产生两个共享 `remote_path` 的会话。目录刷新不会用链接自身的 lstat `(size, mtime)` 覆盖写穿透 session 的 baseline。
+文件软链的编辑是写穿透：session 的 `remote_path` 保留用户看到的链接路径（选择、dirty 标记、状态文案），`io_path` 保存服务端解析后的目标路径，下载、`CheckRemoteEditSnapshot`、冲突比较下载和上传全部使用 `io_path`。目标路径的来源按服务端能力分三种：`REALPATH` 返回绝对路径时直接使用；返回相对路径（不符合 SFTP v3）时拒绝；不支持 `REALPATH` 时退回 `readlink` + 词法拼接，但 target 含 `..` 时拒绝。去重键是 `(connection_key, io_path)`，因此先后打开链接和它的目标只会得到一个编辑 session；若同一链接在会话存活期间被重新指向不同目标，再次打开会被拒绝并提示先结束已有编辑，而不是静默产生两个共享 `remote_path` 的会话。目录刷新不会用链接自身的 lstat `(size, mtime)` 覆盖写穿透 session 的 baseline。同服兄弟 tab 重开同一已编辑文件时，`OpenEditor` 通知路由回发起动作的 `pending.tab_id`；兄弟 tab 通过 `EditSessionStore::find_active_for_connection_remote_path` 识别归属其他存活 tab 的活跃编辑，在文件行和底部状态栏显示只读 `"Editing in another tab"` 提示，不暴露归属其他 tab 的 **Upload Changes** 按钮。
 
 已知限制：远端快照只比较 size 和整秒 mtime。同一秒内发生、且 size 不变的并发远端修改无法识别。没有内容哈希或服务端版本号前，不得声称已解决这一限制。
 
@@ -188,8 +193,9 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - Profile 写入只有一个产品入口：Settings → Saved Connections 将编辑草稿转换为 `ProfileSaveRequest`，storage 通过 `ProfileStore::save_request` 提交。Connect 表单只选择已有 Profile 或建立临时连接，并通过 “Manage Connections…” 进入 Settings；禁止为 Connect 或其他 UI 增加并行的保存适配器。从 `~/.ssh/config` 预填 Connect 表单只填充内存草稿，不自动保存；Settings → Saved Connections 从 `~/.ssh/config` 导入时同样经 `ProfileStore::save_request` 提交。读取与解析 `~/.ssh/config` 由 `platform` 在后台线程执行（不阻塞 GPUI 主线程），解析出的 `IdentityFile` / `IdentityAgent` 路径不进入默认日志。
 - `ProfileStore::save_request` 是唯一公开保存入口；更底层的 profile-file 写入只允许 storage 内部调用，测试夹具只能使用 `#[cfg(test)]` helper。Connect 中手工输入的 credential 只用于当前连接，不得因曾选择 Profile 而回写持久化状态。
 - `profiles.json` v5 删除了从未有生产消费者的 `group_id` 预留字段；读取 v4 时忽略该字段，并在下一次成功写入时升级为 v5。未来真正实现 Profile group/folder 时必须重新设计模型和 migration，不能复用历史占位语义。
-- 损坏或未来版本文件不能被空默认值静默覆盖。session 文件恢复失败时必须先保存原始 corrupt backup，成功后才重新开放 checkpoint。
-- 跨启动只恢复窗口、tab、非敏感连接元数据和窗口布局（分栏比例、transfer drawer 高度）；不恢复 transfer catalog 或 secret。布局字段一律 `serde(default)` 可缺省，旧 session 文件不得因此失效；恢复时按当前窗口尺寸重新 clamp，不能把上次的大高度套到小窗口上。
+- 损坏或不支持的未来版本（`> CURRENT_VERSION`）文件不能被空默认值静默覆盖。session 文件恢复失败时必须先保存原始 corrupt backup，成功后才重新开放 checkpoint。
+- `session.json` 当前版本为 v3：每个窗口快照保存独立的 `left_pane` 与 `right_pane`（`SessionPaneGroupSnapshot { active_tab_index, tabs }`），每个 tab 记录 `kind`（`empty`/`local`/`remote`）、非敏感连接元数据、`path`、`sort`（`FileSort`）和 `show_hidden`，并保存窗口布局（分栏比例、transfer drawer 高度）；不恢复 transfer catalog 或 secret。已知旧版 v1/v2 文件加载时干净重置为默认双栏（左 Local、右 Empty），不生成 `.corrupt` 备份。布局字段一律 `serde(default)` 可缺省，恢复时按当前窗口尺寸重新 clamp，不能把上次的大高度套到小窗口上。
+- `config.json` 中的 `show_local_hidden_files` 与 `show_remote_hidden_files` 作为新建或切换为 `Local`/`Remote` tab 时的初始默认值；在工作区面板中切换隐藏文件只修改当前活动 tab，不反向覆盖全局 `config.json`。
 - Connect 表单的 password / passphrase 字段默认掩码，但提供 Show/Hide 切换供用户核对长口令与跳板机口令。切换只影响渲染（`TextFieldModel::masked`），secret 值的存储、zeroize 与 Keychain 路径不变；每次打开表单一律回到掩码态，不继承上一次的显示状态。
 
 ## 12. UI 与 UX 约束
@@ -198,30 +204,30 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 
 ### 12.1 布局与信息密度
 
-布局固定为：顶部 tab bar、左右文件 pane、底部 transfer drawer、底部 status bar。
+布局固定为：极简顶栏（Window Chrome）、左右独立文件 Pane（各自拥有独立 Tab Bar）、底部 Transfer Drawer、底部 Status Bar。
 
 ```text
 +------------------------------------------------------+
-| Tab Bar                                              |
-+----------------------+-------------------------------+
-| Local Pane           | Remote Pane                   |
-| path bar             | path bar                      |
-| table/list           | table/list                    |
-+----------------------+-------------------------------+
+| Window Chrome (traffic lights | drag | Swap Tabs)    |
++--------------------------+---------------------------+
+| Left Pane Tab Bar (+)    | Right Pane Tab Bar (+)    |
+| path bar (when non-Empty)| path bar (when non-Empty) |
+| table/list or launcher   | table/list or launcher    |
++--------------------------+---------------------------+
 | Transfer Drawer                                      |
 +------------------------------------------------------+
 | Status Bar                                           |
 +------------------------------------------------------+
 ```
 
-- 第一屏必须是可操作的文件工作区，优先显示连接 tab、local pane、remote pane、transfer drawer；不得出现欢迎页、hero 区、说明卡片或大面积品牌展示。
-- local pane 默认在左、remote pane 默认在右，两者视觉结构对称但可以处于不同状态；当前聚焦 pane 有清晰而克制的 active indicator。
+- 第一屏必须是可操作的文件工作区：新窗口默认左栏打开 Local（默认本地目录），右栏打开 `Empty` 位置启动器（提供 Local Files、Recent Connections、Saved Connections 与 Connect 入口）；`Empty` 空态隐藏禁用态路径栏与列表表头，不得出现营销页或说明墙。
+- 任意一栏都可独立打开 Local、Remote 或 Empty tab，两侧视觉结构对称但彼此解耦；当前聚焦槽位（`PaneSlot::Left` / `Right`）有清晰而克制的 active indicator。
 - 两个 pane 之间有可拖动的分隔条：分栏以比例存储（不是像素），窗口改变尺寸后两侧保持同样的相对平衡；拖动 1:1 跟随指针，任一侧不得小于内容区的 20%，**并且不得窄于 300pt**——20% 在 720pt 窗口下只有 142pt，装不下路径栏的四组控件。窗口窄到两个 pane 都达不到 300pt 时退回 50/50，而不是把一侧压扁。pane 的 flex 三属性必须与 `flex_1()` 同义（grow 带比例、shrink 1、basis 0），否则长路径会挤动另一个 pane。
 - 拖拽的锚点是分隔条**自身**在窗口中的位置，不是指针位置：指针可能落在分隔条盒内的任何一点，用指针当锚点会让分隔条在第一次移动时跳到指针一侧。位移量按指针自抓取点起的行程计算。
 - transfer drawer 默认位于底部，可以折叠，不能遮挡主文件列表；折叠后 status bar 仍须简要提示 active 或 failed transfer。
-- 空文件夹、加载和无匹配状态填满列表 viewport 后居中；首次未连接的远端 pane 居中显示连接入口及说明，最近连接列表保持靠上以便扫描，并用统一的 scrollbar 保证短窗口中仍可访问全部入口。
-- 调整 pane 或窗口尺寸时，路径栏、表头、滚动区域和空状态布局必须保持完整。
-- 路径栏按功能成组：导航（后退、前进、上级、刷新）、面包屑、文件操作（复制路径、隐藏文件切换 `eye.svg` / `eye_off.svg`、新建文件夹、删除）、传输（上传或下载）；组间用 1px 竖线分隔，图标命中区保持冻结的 26×22，窄 pane 下优先保证面包屑的末段（当前目录）可见。
+- 空文件夹、加载和无匹配状态填满列表 viewport 后居中；`Empty` 与未连接的远端 pane 居中显示入口及说明，最近连接列表保持靠上以便扫描，并用各栏独立的 scrollbar（`PaneUi::empty_scroll`）保证短窗口中仍可访问全部入口。
+- 调整 pane 或窗口尺寸时，双栏 Tab Bar（横向滚动 + 固定右侧 `+` 按钮）、路径栏、表头、滚动区域和空状态布局必须保持完整且零溢出。
+- 路径栏按功能成组：导航（后退、前进、上级、刷新）、面包屑、文件操作（复制路径、隐藏文件切换 `eye.svg` / `eye_off.svg`、新建文件夹、删除）、方向传输（左栏 `→`、右栏 `←`，Phase 1 仅在两侧为已连接的 `Local ↔ Remote` 组合时启用，同类型组合禁用并给出清晰 tooltip 与状态栏提示）；组间用 1px 竖线分隔，图标命中区保持冻结的 26×22，窄 pane（含 300pt 分栏边界与 720×480 窗口）下优先保证面包屑末段（当前目录）可见。
 - 空状态只提供下一步操作（如 `Open Connection`、`Choose Local Folder`、`Retry`），不含长篇功能说明。
 - 文件列表、传输列表、tab、路径栏和状态栏保持紧凑；组件高度稳定，hover、loading、progress 不引发布局变化。
 - 状态栏消息是单次动作的瞬时结果，必须过期（`StatusLine::LIFETIME`，6s）：`show_status` 在写入时启动一次性 timer，到点用 generation guard 清除自己的那条，更晚的消息不能被更早的 timer 清掉。后台目录读取只允许退役自己设置的 "Loading files on your Mac…" 行，不得清除用户在加载期间得到的其它消息。
@@ -233,7 +239,8 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - 菜单栏由 `app_menus::menu_bar()` 单一定义，菜单项只能引用与快捷键、palette 相同的 action，禁止在菜单里另造一套；`app_menus` 的一致性测试把「菜单项 ↔ 快捷键绑定 ↔ palette id」三者钉在一起，改名或删除命令时三处必须同时更新。
 - 菜单文案遵循 HIG 省略号：会打开需要输入或确认的面板的命令带省略号（New Folder…、Rename…、Delete…、Go to Folder…），即时完成的命令不带。右键菜单与菜单栏对同一命令使用同一写法。
 - Edit 菜单使用 `MenuItem::os_action` 走 AppKit 标准 selector（`cut:`/`copy:`/`paste:`/`selectAll:`/`undo:`/`redo:`），dispatch 的仍是 `gpui-base` input action，不得自造文本编辑 action（§12.14）。
-- 平台支持 `MenuItem::checked`，但菜单栏是应用级的一份，在启动时构建一次（`main.rs` 的 `set_menus(menu_bar())`），而排序状态属于每个 tab（两个 pane 共用），单个 checkmark 无法表达多 tab 下的当前状态——要显示它就必须在排序、tab 或窗口焦点变化时重建整个菜单栏，目前不做。有状态的命令因此写成显式取值（例如 Sort By ▸ Name (A→Z)/(Z→A)）；当前排序状态的显示位置只有文件列表表头（§12.3）。
+- 焦点与传输命令按槽位解耦：`FocusLeftPane`（`⌘1`）/ `FocusRightPane`（`⌘2`）；主传输命令为 `TransferSelection`（源栏 → 对侧栏），`UploadSelection`（`⌘U`）与 `DownloadSelection`（`⌘D`）保留为兼容快捷键并自动识别任意左右方向上的 `Local ↔ Remote` 组合；新增 `MoveTabToOppositePane` 与 `SwapActiveTabs`。Command Palette 门禁区分 `FocusedRemoteConnected`（如 `UploadEditedFile`）与 `ActivePairTransferReady`（跨栏传输类命令）。
+- 平台支持 `MenuItem::checked`，但菜单栏是应用级的一份，在启动时构建一次（`main.rs` 的 `set_menus(menu_bar())`），而排序状态独立属于每个 `PaneTabState`，单个 checkmark 无法表达多 tab 下的当前状态——要显示它就必须在排序、tab 或窗口焦点变化时重建整个菜单栏，目前不做。有状态的命令因此写成显式取值（例如 Sort By ▸ Name (A→Z)/(Z→A)）；当前排序状态的显示位置只有文件列表表头（§12.3）。
 - command palette 不得暴露 runtime、channel、actor、crate 等内部实现细节；用户忘记快捷键时必须能用 command palette 完成同一操作。
 - command palette 的每一行携带并 dispatch 与菜单栏、快捷键相同的 action，不得直接调用 Workspace 的处理函数；新增或修改 palette 命令只需登记行与它对应的 action handler，不维护第二条执行路径（ADR-0001）。
 - path bar 必须支持复制当前路径，local 和 remote 都保留 back、up、refresh；路径过长从中间省略，当前所在目录以加粗突出显示（MEDIUM 字重与主文本色），上级路径以次要文本色呈现；loading 时不得消失，只增加局部 spinner 或 progress indicator。Copy Path 复制的是选中条目自身的完整路径（多选时每行一条），只有没有选中任何条目时才回落到当前目录路径——右键菜单会先选中指针下的行，因此右键某个文件再 Copy Path 得到的必须是该文件的路径，而不是它所在目录。
@@ -251,7 +258,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - 可滚动 surface 使用统一的 theme-aware scrollbar：虚拟列表和普通 scroll container 各自绑定 handle，但共享 overflow、drag、track paging 和 resize 语义。
 - 只在内容溢出时显示 track/thumb，thumb 必须可拖动、track 点击按 viewport 翻页、滚轮与键盘滚动后位置同步；隐藏原生滚动条避免双滚动条。
 - 窄 pane、短窗口和动态内容变化后，thumb 大小与位置必须重新反映真实 viewport，不能遮挡主要操作或造成列表宽度跳变。
-- 跨 pane 拖拽携带的是整个选区，而不是被抓住的那一行：拖拽 payload 在抓取行属于当前选区时展开为分区的全部选中路径，否则只携带该行。拖到对侧 pane 时必须搬走全部路径，不能只传第一个文件；资源管理器里拖一个已选项就是搬整组选中项。上传把整组交给同一个 plan（本地遍历不需要连接）；下载因为远端 planner 只解析一棵远端树，必须**每个源各发一个单源 plan**，目标为「本地目录/源名」。
+- 跨 pane 拖拽携带 `source_tab_id`、`source_slot` 与整个选区，而不是被抓住的那一行：拖拽 payload 在抓取行属于当前选区时展开为分区的全部选中路径，否则只携带该行。同槽位释放直接忽略；拖到对侧 pane 时按两侧活动 tab 的实际端类型校验（Phase 1 支持任意左右方向的 `Local ↔ Remote`，同类型组合在状态栏给出明确提示），搬走全部路径。上传把整组交给同一个 plan（本地遍历不需要连接）；下载因为远端 planner 只解析一棵远端树，必须**每个源各发一个单源 plan**，目标为「本地目录/源名」。
 
 ### 12.4 安全决策显式
 
@@ -285,15 +292,16 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 
 ### 12.7 Tab 设计
 
-- tab 显示连接名称或 host，需要区分时可以附加路径上下文。
-- tab 显示连接状态：empty、connecting、awaiting host key、connected、disconnected、failed；错误 indicator 支持键盘 focus 并能打开详情。
+- 左右两栏各自渲染独立的 Tab Bar 与右侧 `+` 新建按钮；所有 tab 快捷键（`⌘T`、`⌘W`、`⌘⇧[`、`⌘⇧]`、MRU `Ctrl-Tab` switcher）均作用于当前 `focused_slot`。
+- tab 显示本地目录名、连接名称/host 或 `New Tab`，并显示对应状态圆点：empty、local、connecting、awaiting host key、connected、disconnected、failed；错误 indicator 支持键盘 focus 并能打开详情。
+- 支持三种不中断连接的跨栏会话重排：Tab 原生右键菜单（`Move to Right/Left Pane`、`Switch to Local Files`、`New Tab`、`Close Tab`，源侧唯一 `Empty` tab 禁用移动与关闭，且操作参数化绑定目标 `TabId`/`PaneSlot`）、顶栏与 Command Palette 的 **Swap Active Tabs**，以及独立于文件拖放的跨栏 Tab 拖拽（`TabDragPayload`，源侧唯一 `Empty` tab 不可拖拽，同侧释放为 no-op，对侧释放保持原 `TabId` / `session_epoch` / 活跃连接不断开）。
 - 关闭 tab 的行为必须符合传输状态：会取消 transfer 时必须要求明确确认，transfer 独立继续时不得显示错误暗示。
 - 非活动 tab 的关闭钮只在指针位于该 tab 上时出现（Safari 习惯），隐藏时不可点击，避免误关；活动 tab 常显；26×22 的关闭钮槽位恒定占位，出现或消失不得引起标题位移；关闭按钮悬浮时呈圆形悬浮背景（Safari 风格）。
 - 活动 tab 采用 `elevated_surface`、1px 边框、28px 高度与 chip 阴影的嵌入式分段外观；非活动 tab 保持无缝平铺并在 hover 时显示微弱背景。
 - 路径栏中的面包屑放在 24px 高度的凹陷输入框容器（`input_background` + 1px 边框 + 6px 圆角）内，与左右导航/操作按钮区明确分离。
 - 文件列表选中行、命令面板选中项、Tab Switcher 选中项及 Settings 侧边栏激活项均使用 2px `accent` 左侧指示条搭配 `element_selected` 底色。
-- tab switcher 按最近使用时间排序，不能只按创建顺序。
-- 窗口标题跟随活动 tab 的标题（无 tab 时用 app 名）：标题栏透明不显示标题，但 Mission Control 和 Window 菜单用它命名窗口，不得留空标题或让非活动 tab 的名字覆盖它。
+- tab switcher 按所在栏的最近使用时间（MRU）排序，不能只按创建顺序。
+- 窗口标题显示 `LeftTitle — RightTitle`（省略 `Empty` 侧，双侧皆为 `Empty` 时回退到 app 名）：标题栏透明不显示标题，但 Mission Control 和 Window 菜单用它命名窗口，不得留空标题或让非活动 tab 的名字覆盖它。
 
 ### 12.8 Transfer Drawer
 
@@ -308,7 +316,9 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 
 ### 12.9 Modal 与 Popover
 
-- modal 只用于 host key、credential、transfer conflict、destructive confirm 和 error details；必须有标题、简短说明、主操作、取消/关闭操作和 request 绑定。
+- modal 只用于 host key、credential、transfer conflict、edit conflict、destructive confirm 和 error details；必须有标题、简短说明、主操作、取消/关闭操作和 request 绑定。`OverlayKind::ALL` 覆盖含 `EditConflict` 在内的全部阻塞浮层；阻塞浮层显示期间必须拦截 Workspace 级 tab/pane 导航快捷键以防穿透。
+- 双栏并发 modal（HostKey、KeyboardInteractive、EditConflict）按优先级解析可见顶层：当前聚焦栏活动 tab 优先，其次对侧活动 tab；后台 tab 入队的 modal 只有真正成为当前可见 `top_overlay()` 时才抢占 `modal_focus`，所有 modal 关闭/提交均收敛到统一 `restore_focus_after_modal` 焦点恢复栈（队列非空时把焦点移到下一个顶层浮层，清空后才还给当前 `focused_slot`）。
+- 面向具体 tab 的浮层（`ConnectForm`、`GoToPathUi`、`InlineEdit`、`DeleteConfirmState`、`LargeEditConfirm`）打开时捕获不可变 `target_tab_id`，提交时显式按 `target_tab_id` 寻址，禁止读取隐式活动 tab。
 - modal 卡片统一采用 `theme.sizes.modal_radius`（10px）圆角与 `theme.shadow_modal()`，主标题采用 SEMIBOLD 字重突出视觉层级；卡片内部详情面板（指纹、冲突比对等）采用 `surface` 底色与小圆角区分，不在卡片内嵌套带边框的子卡片。
 - 主操作位于固定位置，具有危险性时使用危险语义色。
 - transfer conflict modal 显示源、目标、大小、mtime、决策选项和 apply-to-all 作用域。
@@ -320,7 +330,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - Settings 可通过 `macSFTP > Settings…`、`⌘,` 和 `OpenSettings` action 打开，并通过 Done 或 Escape 返回工作区。
 - Settings 固定为三个分类：General（外观、行为、传输偏好、诊断）、Editor（外部编辑器与关联规则）、Saved Connections（Profile 管理）；不按单项设置拆分更多分类。
 - 外观选择立即预览；`System` 跟随窗口 appearance，固定为 Light 或 Dark 时不被系统外观变化覆盖。
-- General 中的 `Confirm before delete` 是删除 modal 里 “Don’t ask again” 的唯一恢复入口；`Show hidden local files` 与 `Show hidden server files` 分别读写 `show_local_hidden_files` / `show_remote_hidden_files`（加载旧版 `config.json` 时兼容迁移 `show_hidden_files`），与左右路径栏按钮、右键菜单、View 菜单和 `⌘⇧.`（作用于当前聚焦面板）共享同一份配置；本地隐藏判定覆盖点文件与 macOS `UF_HIDDEN` 标志（`LocalEntry::is_hidden`）。
+- General 中的 `Confirm before delete` 是删除 modal 里 “Don’t ask again” 的唯一恢复入口；`Show hidden local files` 与 `Show hidden server files` 分别读写 `show_local_hidden_files` / `show_remote_hidden_files`（加载旧版 `config.json` 时兼容迁移 `show_hidden_files`），作为新建或切换到 `Local`/`Remote` tab 时的初始默认值；工作区路径栏按钮、右键菜单、View 菜单和 `⌘⇧.` 只切换当前活动 tab 的 `show_hidden`，不反向覆盖全局 `config.json`；本地隐藏判定覆盖点文件与 macOS `UF_HIDDEN` 标志（`LocalEntry::is_hidden`）。
 - 传输元数据偏好（保留 mtime / permissions）适用于用户发起的上传和下载；remote-edit 回传固定保留 mtime，因为其冲突基线由本地临时文件的 mtime 推导。
 - 配置保存失败必须在 Settings 内行内展示，且每个分类都要能看到该错误，不能使用 toast，也不能静默丢弃错误。
 - 离散配置写入统一经过 `Workspace::finish_config_change`：成功后清除错误并 `refresh_windows()`，让其他窗口的开关和菜单不保留旧快照；失败时写入同一行内错误。调用点不得各自复制 `match` 和错误文案；高频的编辑器输入通过同一错误收口，但不强制跨窗口重绘。
@@ -347,7 +357,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - 所有 icon-only button 必须有 tooltip 或 label。
 - modal 有可测试的 focus order：打开后焦点移到第一个合理控件，关闭后恢复到触发控件。
 - 文件列表 selection 可以纯键盘完成；tab、pane、transfer drawer 可以通过快捷键聚焦。
-- 文件列表的可访问性结构固定且可 headless 断言：列表容器是 `Role::List`（label 为 "Local files"/"Remote files"），每个文件行是 `Role::ListItem`，label 依次读名称、类型（file/folder/symlink/item）、hidden 标记、大小、修改时间，跳过空列与 `—` 占位，并携带 selection 状态；表头三列是 `Role::Button`，label 形如 "Sort by Name, currently ascending"；状态栏是 `Role::Status`，label 汇总连接状态、选中数量和 status message。
+- 文件列表的可访问性结构固定且可 headless 断言：列表容器是 `Role::List`（按槽位 + 端类型命名，如 `"Left local files"` / `"Right remote files"` / `"Right empty pane"`），所有 pane 内部 `ElementId`、`use_keyed_state` 与 `TextInputTarget` 均以 `PaneSlot`（`left`/`right`）为命名空间前缀，避免双侧同类型时状态碰撞；每个文件行是 `Role::ListItem`，label 依次读名称、类型（file/folder/symlink/item）、hidden 标记、大小、修改时间，跳过空列与 `—` 占位，并携带 selection 状态；表头三列是 `Role::Button`，label 形如 `"Sort by Name, currently ascending"`；状态栏是 `Role::Status`，label 汇总连接状态、选中数量、兄弟 tab 编辑提示（如 `"Editing in another tab"`）和 status message。
 - 需要被测试查询的组件在构造点调用 `TestSupportExt::test_support()`（非 test-support 构建下是零成本的恒等包装），测试用 `gpui_kit::test` 的 `ElementSnapshot` 断言 `role()`/`label()`/`selected()`，不依赖 VoiceOver 手工冒烟。
 - 颜色对比满足基本可读性，低对比文本只用于次要信息。
 
@@ -368,7 +378,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 
 ### 12.14 GPUI Base 组件约束
 
-App 和 UI 通过 workspace 的 `gpui-kit = "=0.7.3"`（gpui-pre snapshot）引入 GPUI 和 `gpui-base`，不启用 Kit 的 component 和 asset 层；组件和 GPUI 类型不能来自不同版本。
+App 和 UI 通过 workspace 的 `gpui-kit = "=0.8.0"`（gpui-pre snapshot）引入 GPUI 和 `gpui-base`，不启用 Kit 的 component 和 asset 层；组件和 GPUI 类型不能来自不同版本。
 
 - 每个生产窗口以 `gpui-base::Root` 承载 `Workspace`，Root 只管理组件浮层和交互；事件分发、远程编辑清理和 session checkpoint 必须读取其中的 Workspace，不能仅按窗口根类型筛选。
 - `Theme::install` 从 macSFTP 主题 token 派生 Base 语义主题并刷新所有窗口；项目的 `WindowPresentation` Root 插件统一设置 13px rem、字体、背景和文字色，明暗切换只通过该入口更新。
@@ -377,7 +387,7 @@ App 和 UI 通过 workspace 的 `gpui-kit = "=0.7.3"`（gpui-pre snapshot）引�
 - Settings 的开关使用 `gpui-base::Toggle`：Base 负责 Tab、Enter/Space 和 `aria_toggled`，macSFTP theme 负责 track/knob 外观；不得用裸 `div().on_click` 实现设置开关。
 - Assets 只加载项目嵌入图标，未知资源返回 None，不回退到另一套控件资源。
 - 输入右键菜单使用 Base 的 `NativeMenu` 模型和编辑 action；`macsftp-native-menu` 只呈现 macOS AppKit 菜单，不持有输入 Entity 或业务草稿。NSView 在释放 GPUI Window 借用前被 retain，AppKit tracking loop 在 foreground task 中执行且不持有 GPUI update 借用；呈现前检查窗口/焦点，返回后只向仍存在且焦点未变的窗口派发 action，取消后刷新窗口；非 macOS 返回明确 Unsupported 错误。
-- 文件列表右键菜单同样走 `macsftp-native-menu`（`workspace/context_menu.rs` 构建纯数据菜单模型）：右键在 mouse-up 时先聚焦并选中指针下的行，再以指针位置弹出；菜单条目复用既有 workspace action（Open/Open for Editing、Upload、Download、Rename…、New Folder…、Delete…、Copy Path、Show in Finder、Refresh、Show/Hide Hidden Files），暂时不可用的命令以禁用态呈现而不是隐藏（Show/Hide Hidden Files 作为视图偏好在空白区与断连态下均保持可用），只有 side/kind 不适用的命令才不出现；菜单模型必须可在无窗口环境下单测。
+- 文件列表与 Tab 原生右键菜单同样走 `macsftp-native-menu`（`workspace/context_menu.rs` 构建纯数据菜单模型）：文件列表右键在 mouse-up 时先聚焦并选中指针下的行，再以指针位置弹出，复用既有 workspace action，暂时不可用的命令以禁用态呈现而不是隐藏（Show/Hide Hidden Files 在空白区与断连态下保持可用），只有 side/kind 不适用的命令才不出现；Tab 右键菜单通过参数化 action 精准作用于被点击的 `TabId`/`PaneSlot`（`Move to Right/Left Pane`、`Switch to Local Files`、`New Tab`、`Close Tab`，源侧唯一 `Empty` tab 禁用移动与关闭）；菜单模型必须可在无窗口环境下单测。
 - 用户已授权 `macsftp-native-menu` 的 `src/macos.rs` 包含必要 unsafe：该 crate 默认 deny，其余 workspace crate 继续 inherit forbid。unsafe 边界检查递归扫描其 Rust 源文件，只允许规范路径 `src/macos.rs` 和唯一 macOS-gated module 例外，拒绝其他 unsafe 语法、lint 覆盖、外部 include/path 和符号链接模块；回归 fixture 覆盖嵌套路径、unsafe fn/impl/extern/attribute、注释与字面量。菜单调度层使用真实 GPUI 窗口更新验证关闭、焦点变更及重复取消，原生界面截图见 `docs/visual-evidence/gpui-base/README.md`。
 - 表单草稿仍由 Workspace 持有；`PlainInput` 只保留选区、撤销和 IME 编辑状态，Change 事件写回草稿，程序修改草稿时只在文本不同时同步控件；关闭 surface 时释放绑定，替换表单或冲突请求后旧控件事件必须被忽略。
 - Connect/Profile 表单的 Tab 使用 scoped action 跨普通和敏感字段移动实际焦点，普通字段的 Enter 通过 Base `PressEnter` 转发原有提交入口；端口、路径、名称及认证校验仍由原有业务入口统一执行，无效提交不能清空草稿。

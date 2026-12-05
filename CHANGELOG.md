@@ -5,6 +5,21 @@ based on Keep a Changelog, and releases use semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Decoupled Dual-Pane Tabs & Position-Independent Sessions (ADR-0007)**:
+  - Replaced the single window-wide tab bar with a compact top window chrome (housing **Swap Active Tabs**) and independent Left and Right pane tab bars with dedicated `+` buttons. Any tab in either pane can open a local folder, a remote SFTP connection, or an `Empty` launcher.
+  - Added three ways to rearrange live sessions across panes without disconnecting: cross-pane tab drag-and-drop, a native Tab context menu (`Move to Right/Left Pane`, `Switch to Local Files`, `New Tab`, `Close Tab`), and **Swap Active Tabs** / **Move Tab to Opposite Pane** commands.
+  - Added bidirectional `Local ↔ Remote` transfers in either orientation (Local left / Remote right, or Remote left / Local right) via the unified `TransferSelection` command, directional path-bar transfer buttons, drag-and-drop, and `⌘C` / `⌘V`, while keeping `⌘U` and `⌘D` as smart shortcuts and surfacing clear status guidance for unsupported same-endpoint pairs.
+  - Added independent per-tab sort order and hidden-file visibility (persisted in `session.json` v3), with `Settings → General` hidden-file toggles acting as initial defaults for new tabs.
+  - Added a read-only **Editing in another tab** status bar and file-row indicator when a sibling tab on the same server selects a file currently being edited in another live tab.
+
+### Fixed
+
+- Fixed concurrent pooled connection handshakes so authentication and handshake failures fan out to every waiting tab instead of leaving secondary tabs stuck in `Connecting`.
+- Scoped post-transfer directory refreshes by `remote_connection_key` (including failed plan completions) so transfers to one server never refresh same-path directories on another server, and deduplicated concurrent same-server residual temp-file cleanups.
+- Hardened modal focus restoration, dual-pane modal priority, `EditConflict` overlay blocking, and explicit `target_tab_id` binding so background prompts never steal focus or target the wrong tab.
+
 ## [0.8.0] - 2026-11-29
 
 ### Changed
