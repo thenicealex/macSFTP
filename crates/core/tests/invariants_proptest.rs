@@ -511,6 +511,10 @@ proptest! {
                     let removed = app.tabs.close_tab(id);
                     if removed.is_some() {
                         prop_assert!(app.tabs.find_tab(id).is_none());
+                        // Regression for f145cc6: closing the active tab keeps MRU head aligned
+                        if let Some(active) = app.tabs.active_tab_id() {
+                            prop_assert_eq!(app.tabs.recent_tabs().first().copied(), Some(active));
+                        }
                     }
                 }
                 TabAction::BeginConnect(raw) => {
@@ -1318,5 +1322,127 @@ proptest! {
         let dbg_key = format!("{key_settings:?}");
         prop_assert!(!dbg_key.contains(&secret), "passphrase leaked into Debug: {dbg_key}");
         prop_assert!(!dbg_key.contains(&key_path), "private key path leaked into Debug: {dbg_key}");
+    }
+
+    /// Regression for c476909: edit sessions deduplicate by physical ConnectionKey,
+    /// never by ProfileId alone (so two distinct servers with the same profile id
+    /// or ephemeral session id never collide onto one temp copy).
+    #[test]
+    fn fix_c476909_remote_edit_dedup_keys_on_physical_connection_not_profile_id(
+        conn_a in 1u64..100,
+        conn_b in 101u64..200,
+        file_name in arb_clean_segment(),
+    ) {
+        let mut lc = RemoteEditLifecycle::new(LocalPath::new("/tmp/edits"), "run-1".to_string());
+        let remote = RemotePath::new(format!("/srv/{file_name}"));
+        let shared_profile = ProfileId(7);
+
+        let p_a = PendingEdit {
+            remote_path: remote.clone(),
+            io_path: remote.clone(),
+            size: Some(10),
+            modified_at: Some(Timestamp::from_secs_since_epoch(100)),
+            session_epoch: 1,
+            connection_key: sample_connection_key(conn_a),
+            tab_id: TabId(1),
+            profile_id: shared_profile,
+        };
+        let _ = lc.start_download(p_a).expect("start edit on conn_a");
+
+        // Same profile_id & remote_path on a different physical connection MUST start a separate edit
+        let p_b = PendingEdit {
+            remote_path: remote.clone(),
+            io_path: remote,
+            size: Some(10),
+            modified_at: Some(Timestamp::from_secs_since_epoch(100)),
+            session_epoch: 1,
+            connection_key: sample_connection_key(conn_b),
+            tab_id: TabId(2),
+            profile_id: shared_profile,
+        };
+        let decision = lc.begin(p_b, |_| true);
+        prop_assert!(
+            matches!(decision, BeginEdit::Start { .. }),
+            "different physical connection was wrongly deduplicated: {decision:?}"
+        );
+    }
+
+    /// Regression for 200151b & 7f32b5c:
+    /// - adopt_listing_baselines never mutates write-through symlink sessions
+    ///   (io_path != remote_path) and only adopts when snapshots agree at whole-second granularity
+    /// - failed initial download always removes the session and emits DeleteTempDir
+    #[test]
+    fn fix_200151b_7f32b5c_listing_adoption_and_failed_download_cleanup(
+        is_symlink in any::<bool>(),
+        listed_secs in 98u64..103u64,
+        listed_size in prop_oneof![Just(10u64), Just(99u64)],
+        download_succeeds in any::<bool>(),
+    ) {
+        let mut lc = RemoteEditLifecycle::new(LocalPath::new("/tmp/edits"), "run-1".to_string());
+        let conn = sample_connection_key(1);
+        let remote_path = RemotePath::new("/srv/link.conf");
+        let io_path = if is_symlink {
+            RemotePath::new("/srv/real/target.conf")
+        } else {
+            remote_path.clone()
+        };
+        let initial = RemoteSnapshot {
+            size: Some(10),
+            modified_at: Some(Timestamp::from_system_time(
+                UNIX_EPOCH + Duration::new(100, 500_000_000),
+            )),
+        };
+        let started = lc
+            .start_download(PendingEdit {
+                remote_path: remote_path.clone(),
+                io_path: io_path.clone(),
+                size: initial.size,
+                modified_at: initial.modified_at,
+                session_epoch: 1,
+                connection_key: conn,
+                tab_id: TabId(1),
+                profile_id: ProfileId(1),
+            })
+            .expect("start download");
+
+        let effects = lc.on_transfer_finished(
+            EditTransferFinished {
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(io_path),
+                destination: TransferEndpoint::Local(started.temp_path.clone()),
+                succeeded: download_succeeds,
+            },
+            download_succeeds.then_some(LocalFileFacts {
+                size: 10,
+                mtime: UNIX_EPOCH + Duration::from_secs(100),
+            }),
+        );
+
+        if !download_succeeds {
+            prop_assert!(lc.session(started.session_id).is_none());
+            let deleted_temp = effects.iter().any(|e| {
+                matches!(
+                    e,
+                    EditEffect::DeleteTempDir { path } if path == &started.temp_path
+                )
+            });
+            prop_assert!(deleted_temp, "failed download did not emit DeleteTempDir");
+            return Ok(());
+        }
+
+        let listed = RemoteSnapshot {
+            size: Some(listed_size),
+            modified_at: Some(Timestamp::from_secs_since_epoch(listed_secs)),
+        };
+        lc.adopt_listing_baselines(TabId(1), &[(remote_path, listed)]);
+        let after = lc
+            .session(started.session_id)
+            .expect("session exists")
+            .remote_snapshot;
+        if is_symlink || !initial.agrees_at_second_granularity(listed) {
+            prop_assert_eq!(after, initial);
+        } else {
+            prop_assert_eq!(after, listed);
+        }
     }
 }

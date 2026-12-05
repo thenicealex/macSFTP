@@ -3833,6 +3833,48 @@ mod tests {
                     new_name
                 );
             }
+
+            /// Regression for f5c5773:
+            /// Special files (FIFO/socket/char/block) are skipped ONLY when the
+            /// server actually reported mode bits; regular files, directories,
+            /// symlinks, and unreported permissions are never skipped.
+            #[test]
+            fn fix_f5c5773_special_file_detection_matches_posix_file_type_bits(
+                perms in prop::option::of(prop_oneof![
+                    Just(0o100644u32), // regular
+                    Just(0o040755u32), // dir
+                    Just(0o120777u32), // symlink
+                    Just(0o010644u32), // FIFO
+                    Just(0o020600u32), // char device
+                    Just(0o060600u32), // block device
+                    Just(0o140755u32), // socket
+                    any::<u32>(),
+                ]),
+            ) {
+                let attrs = FileAttributes {
+                    permissions: perms,
+                    ..Default::default()
+                };
+                let skipped = is_unsupported_remote_file(&attrs);
+                match perms {
+                    None => prop_assert!(!skipped, "unreported mode must never be skipped"),
+                    Some(mode) => {
+                        let file_type_bits = mode & 0o170000;
+                        let is_standard = matches!(
+                            file_type_bits,
+                            0o100000 | 0o040000 | 0o120000
+                        );
+                        prop_assert_eq!(
+                            skipped,
+                            !is_standard,
+                            "mode {:#o} (type {:#o}) produced unexpected skip={}",
+                            mode,
+                            file_type_bits,
+                            skipped
+                        );
+                    }
+                }
+            }
         }
 
         #[test]
