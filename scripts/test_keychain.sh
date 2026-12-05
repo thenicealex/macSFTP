@@ -43,6 +43,6 @@ security list-keychains -d user -s "$keychain"
 security default-keychain -d user -s "$keychain"
 
 cargo test --manifest-path "$repo_root/Cargo.toml" \
-    -p macsftp-storage \
+    --workspace --lib \
     keychain::tests::os_backend_stores_loads_and_deletes \
     -- --ignored --exact

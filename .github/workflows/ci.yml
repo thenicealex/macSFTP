@@ -6,15 +6,12 @@ on:
     tags: ["v*"]
   pull_request:
     branches: ["master", "main"]
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -27,6 +24,7 @@ jobs:
     timeout-minutes: 45
     env:
       MACSFTP_REQUIRE_SSHD: "1"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
     steps:
       - name: Check out repository
@@ -41,8 +39,14 @@ jobs:
           toolchain: 1.96.1
           components: rustfmt, clippy
 
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Remove unused preinstalled Rust toolchains
+        run: |
+          for tc in $(rustup toolchain list | awk '{print $1}'); do
+            case "$tc" in
+              1.96.1*) ;;
+              *) rustup toolchain uninstall "$tc" ;;
+            esac
+          done
 
       - name: Set up Python for architecture checks
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -50,12 +54,21 @@ jobs:
           python-version: "3.13"
 
       - name: Install ripgrep
-        run: brew install ripgrep
+        run: command -v rg >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ripgrep
+
+      - name: Run fast static checks
+        run: |
+          cargo fmt --all --check
+          python3 -B scripts/test_sensitive_logs.py
+          bash scripts/check_sensitive_logs.sh
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Run quality gate
-        run: |
-          python3 -B scripts/test_sensitive_logs.py
-          bash scripts/check.sh
+        run: bash scripts/check.sh
 
       - name: Run isolated Keychain gate
         run: bash scripts/test_keychain.sh
@@ -92,6 +105,8 @@ jobs:
     name: Password authentication
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
     steps:
       - name: Check out repository
@@ -104,8 +119,19 @@ jobs:
         with:
           toolchain: 1.96.1
 
+      - name: Remove unused preinstalled Rust toolchains
+        run: |
+          for tc in $(rustup toolchain list | awk '{print $1}'); do
+            case "$tc" in
+              1.96.1*) ;;
+              *) rustup toolchain uninstall "$tc" ;;
+            esac
+          done
+
       - name: Cache dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: Run Docker-backed password and keyboard-interactive gate
         run: bash scripts/test_password_auth.sh
