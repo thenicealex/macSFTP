@@ -133,11 +133,15 @@ impl ResidualTempStore {
     }
 
     /// All local residual records (cleaned at launch without a connection).
-    /// Local records use the `"local"` connection-key sentinel or have download direction.
+    /// Local records use the `"local"` connection-key sentinel or have download/local-copy direction.
     pub fn local_records(&self) -> impl Iterator<Item = &ResidualTempRecord> {
         self.records.iter().filter(|record| {
             record.connection_key == "local"
-                || record.direction == macsftp_core::TransferDirection::Download
+                || matches!(
+                    record.direction,
+                    macsftp_core::TransferDirection::Download
+                        | macsftp_core::TransferDirection::LocalCopy
+                )
         })
     }
 

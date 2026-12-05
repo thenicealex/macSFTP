@@ -22,6 +22,7 @@ pub enum PaletteWhen {
     HasActiveTab,
     FocusedRemoteConnected,
     CanTransferBetweenPanes,
+    LocalRemoteTransferReady,
 }
 
 /// One command exposed in the command palette.
@@ -43,6 +44,7 @@ pub struct PaletteContext {
     pub has_active_tab: bool,
     pub focused_remote_connected: bool,
     pub can_transfer_between_panes: bool,
+    pub local_remote_transfer_ready: bool,
 }
 
 static PALETTE_COMMANDS: &[PaletteCommand] = &[
@@ -130,7 +132,7 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Upload",
         keywords: &["put", "send", "transfer", "upload selection"],
         keybinding: Some("⌘U"),
-        when: PaletteWhen::CanTransferBetweenPanes,
+        when: PaletteWhen::LocalRemoteTransferReady,
         action: || Box::new(UploadSelection),
     },
     PaletteCommand {
@@ -146,7 +148,7 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         title: "Download",
         keywords: &["get", "receive", "transfer", "download selection"],
         keybinding: Some("⌘D"),
-        when: PaletteWhen::CanTransferBetweenPanes,
+        when: PaletteWhen::LocalRemoteTransferReady,
         action: || Box::new(DownloadSelection),
     },
     PaletteCommand {
@@ -410,6 +412,7 @@ fn when_matches(when: PaletteWhen, ctx: &PaletteContext) -> bool {
         PaletteWhen::HasActiveTab => ctx.has_active_tab,
         PaletteWhen::FocusedRemoteConnected => ctx.focused_remote_connected,
         PaletteWhen::CanTransferBetweenPanes => ctx.can_transfer_between_panes,
+        PaletteWhen::LocalRemoteTransferReady => ctx.local_remote_transfer_ready,
     }
 }
 
@@ -434,6 +437,7 @@ mod tests {
             has_active_tab: true,
             focused_remote_connected: false,
             can_transfer_between_panes: false,
+            local_remote_transfer_ready: false,
         };
         let hits = filter_palette_commands("new ta", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewTab"));
@@ -446,6 +450,7 @@ mod tests {
             has_active_tab: false,
             focused_remote_connected: false,
             can_transfer_between_panes: false,
+            local_remote_transfer_ready: false,
         };
         let hits = filter_palette_commands("download", &ctx);
         assert!(!hits.iter().any(|c| c.id == "DownloadSelection"));
@@ -460,6 +465,7 @@ mod tests {
             has_active_tab: false,
             focused_remote_connected: false,
             can_transfer_between_panes: false,
+            local_remote_transfer_ready: false,
         };
         let hits = filter_palette_commands("", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewTab"));
@@ -470,12 +476,28 @@ mod tests {
     }
 
     #[test]
+    fn local_pair_exposes_transfer_selection_without_upload_or_download() {
+        let ctx = PaletteContext {
+            has_tabs: true,
+            has_active_tab: true,
+            focused_remote_connected: false,
+            can_transfer_between_panes: true,
+            local_remote_transfer_ready: false,
+        };
+        let hits = filter_palette_commands("", &ctx);
+        assert!(hits.iter().any(|c| c.id == "TransferSelection"));
+        assert!(!hits.iter().any(|c| c.id == "UploadSelection"));
+        assert!(!hits.iter().any(|c| c.id == "DownloadSelection"));
+    }
+
+    #[test]
     fn filter_matches_keywords() {
         let ctx = PaletteContext {
             has_tabs: true,
             has_active_tab: true,
             focused_remote_connected: true,
             can_transfer_between_panes: true,
+            local_remote_transfer_ready: true,
         };
         let hits = filter_palette_commands("mkdir", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewFolder"));

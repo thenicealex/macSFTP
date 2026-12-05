@@ -17,9 +17,9 @@ use crate::pool::{ConnectionManager, SharedConnection};
 use crate::session_actor::RemoteSessionRequest;
 use crate::transfer_job::{
     ConflictWaiter, PlanTransferFacts, TransferConflictContext, TransferJobOutcome,
-    TransferSessionSlot, open_transfer_session, run_transfer_job,
+    TransferSessionSlot, open_transfer_session, run_local_copy_job, run_transfer_job,
 };
-use crate::transfer_planner::{new_plan, plan_local_upload};
+use crate::transfer_planner::{new_plan, plan_local_copy, plan_local_upload};
 
 pub(crate) const MAX_CONCURRENT_TRANSFERS: usize = 12;
 pub(crate) const MAX_CONCURRENT_PER_PLAN: usize = 8;
@@ -75,6 +75,20 @@ struct PlanningFinished {
     outcome: PlanningOutcome,
 }
 
+#[derive(Clone)]
+enum TransferTarget {
+    Remote(Arc<SharedConnection>),
+    LocalOnly,
+}
+
+enum RetryConnection {
+    Remote {
+        connection_key: ConnectionKey,
+        connection: Weak<SharedConnection>,
+    },
+    LocalOnly,
+}
+
 enum PlanningOutcome {
     Cancelled,
     Failed,
@@ -83,13 +97,13 @@ enum PlanningOutcome {
         error: UserFacingError,
     },
     Ready {
-        connection: Arc<SharedConnection>,
+        target: TransferTarget,
         jobs: Vec<TransferJob>,
     },
 }
 
 pub(crate) struct QueuedTransfer {
-    connection: Arc<SharedConnection>,
+    target: TransferTarget,
     plan_id: TransferPlanId,
     job: TransferJob,
     backoff_retries: u8,
@@ -113,8 +127,7 @@ struct CompletedTransfer {
 }
 
 struct RetryRoute {
-    connection_key: ConnectionKey,
-    connection: Weak<SharedConnection>,
+    target: RetryConnection,
     plan_id: TransferPlanId,
     job: TransferJob,
 }
@@ -274,37 +287,53 @@ impl TransferManager {
                     return;
                 }
                 if let Some(route) = self.retry_routes.remove(&transfer_id) {
-                    let connection = route
-                        .connection
-                        .upgrade()
-                        .filter(|connection| !connection.connection_lost.is_cancelled())
-                        .or_else(|| self.connection_manager.connected(&route.connection_key));
-                    if let Some(connection) = connection {
-                        self.enqueue(
+                    match &route.target {
+                        RetryConnection::LocalOnly => {
+                            self.enqueue(
+                                TransferTarget::LocalOnly,
+                                route.plan_id,
+                                vec![route.job],
+                                false,
+                                &HashSet::new(),
+                            )
+                            .await;
+                        }
+                        RetryConnection::Remote {
+                            connection_key,
                             connection,
-                            route.plan_id,
-                            vec![route.job],
-                            false,
-                            &HashSet::new(),
-                        )
-                        .await;
-                    } else {
-                        self.retry_routes.insert(transfer_id, route);
-                        let error = UserFacingError::new(
-                            ErrorCode::ChannelClosed,
-                            "Reconnect before retrying",
-                            "The previous connection is no longer available. Reconnect this profile and retry the transfer.",
-                        )
-                        .with_retryable(true);
-                        if let Err(send_error) = self
-                            .event_tx
-                            .send_async(AppEvent::TransferFailed(TransferFailure {
-                                transfer_id,
-                                error,
-                            }))
-                            .await
-                        {
-                            warn!(error = %send_error, "transfer retry failure event dropped");
+                        } => {
+                            let resolved = connection
+                                .upgrade()
+                                .filter(|connection| !connection.connection_lost.is_cancelled())
+                                .or_else(|| self.connection_manager.connected(connection_key));
+                            if let Some(connection) = resolved {
+                                self.enqueue(
+                                    TransferTarget::Remote(connection),
+                                    route.plan_id,
+                                    vec![route.job],
+                                    false,
+                                    &HashSet::new(),
+                                )
+                                .await;
+                            } else {
+                                self.retry_routes.insert(transfer_id, route);
+                                let error = UserFacingError::new(
+                                    ErrorCode::ChannelClosed,
+                                    "Reconnect before retrying",
+                                    "The previous connection is no longer available. Reconnect this profile and retry the transfer.",
+                                )
+                                .with_retryable(true);
+                                if let Err(send_error) = self
+                                    .event_tx
+                                    .send_async(AppEvent::TransferFailed(TransferFailure {
+                                        transfer_id,
+                                        error,
+                                    }))
+                                    .await
+                                {
+                                    warn!(error = %send_error, "transfer retry failure event dropped");
+                                }
+                            }
                         }
                     }
                 }
@@ -328,9 +357,13 @@ impl TransferManager {
         command: StartTransferCommand,
         planning_tx: Option<&flume::Sender<PlanningFinished>>,
     ) {
-        let request_tx = self
-            .session_source
-            .session_request_tx(command.tab_id, command.session_epoch);
+        let is_local_only = command.direction == TransferDirection::LocalCopy;
+        let request_tx = if is_local_only {
+            None
+        } else {
+            self.session_source
+                .session_request_tx(command.tab_id, command.session_epoch)
+        };
         let transfer_connection_rx = request_tx.as_ref().and_then(|request_tx| {
             let (responder, response) = oneshot::channel();
             request_tx
@@ -384,6 +417,16 @@ impl TransferManager {
                     planning_cancel,
                 )
             }),
+            TransferDirection::LocalCopy => tokio::task::spawn_blocking(move || {
+                plan_local_copy(
+                    command,
+                    plan_id,
+                    root_job,
+                    next_transfer_id,
+                    event_tx,
+                    planning_cancel,
+                )
+            }),
             TransferDirection::Download => tokio::spawn(async move {
                 let Some(request_tx) = request_tx else {
                     emit_download_preparation_failed(&event_tx, plan_id).await;
@@ -414,11 +457,19 @@ impl TransferManager {
                 Ok(Some(jobs)) => {
                     if cancel_after_task.is_cancelled() {
                         PlanningOutcome::Cancelled
+                    } else if is_local_only {
+                        PlanningOutcome::Ready {
+                            target: TransferTarget::LocalOnly,
+                            jobs,
+                        }
                     } else if let Some(connection_rx) = transfer_connection_rx {
                         tokio::select! {
                             _ = cancel_after_task.cancelled() => PlanningOutcome::Cancelled,
                             res = connection_rx => match res {
-                                Ok(connection) => PlanningOutcome::Ready { connection, jobs },
+                                Ok(connection) => PlanningOutcome::Ready {
+                                    target: TransferTarget::Remote(connection),
+                                    jobs,
+                                },
                                 Err(_) => PlanningOutcome::HandoffFailed {
                                     jobs,
                                     error: transfer_handoff_error(
@@ -481,18 +532,12 @@ impl TransferManager {
                     fail_planned_jobs(&self.event_tx, jobs, error).await;
                 }
             }
-            PlanningOutcome::Ready { connection, jobs } => {
+            PlanningOutcome::Ready { target, jobs } => {
                 if planning.cancel.is_cancelled() {
                     emit_plan_cancelled(&self.event_tx, plan_id).await;
                 } else {
-                    self.enqueue(
-                        connection,
-                        plan_id,
-                        jobs,
-                        true,
-                        &planning.cancelled_children,
-                    )
-                    .await;
+                    self.enqueue(target, plan_id, jobs, true, &planning.cancelled_children)
+                        .await;
                 }
             }
         }
@@ -500,7 +545,7 @@ impl TransferManager {
 
     async fn enqueue(
         &mut self,
-        connection: Arc<SharedConnection>,
+        target: TransferTarget,
         plan_id: TransferPlanId,
         jobs: Vec<TransferJob>,
         record_root: bool,
@@ -529,7 +574,7 @@ impl TransferManager {
                 continue;
             }
             self.push_pending(QueuedTransfer {
-                connection: connection.clone(),
+                target: target.clone(),
                 plan_id,
                 job,
                 backoff_retries: 0,
@@ -744,14 +789,16 @@ impl TransferManager {
         if running >= MAX_CONCURRENT_PER_PLAN {
             return false;
         }
-        let channel_cap = queued
-            .connection
-            .max_transfer_channels
-            .load(Ordering::Relaxed);
-        if queued.connection.active_channels.load(Ordering::Relaxed) >= channel_cap {
-            return false;
+        if let TransferTarget::Remote(connection) = &queued.target {
+            let channel_cap = connection.max_transfer_channels.load(Ordering::Relaxed);
+            if connection.active_channels.load(Ordering::Relaxed) >= channel_cap {
+                return false;
+            }
         }
-        if queued.job.direction != TransferDirection::Download {
+        if !matches!(
+            queued.job.direction,
+            TransferDirection::Download | TransferDirection::LocalCopy
+        ) {
             return true;
         }
         let Some(root_id) = self.plan_root_jobs.get(&queued.plan_id) else {
@@ -870,111 +917,169 @@ impl TransferManager {
                 next_id: self.next_conflict_id.clone(),
                 plan_policies: self.plan_policies.clone(),
             };
-            let connection_key = queued.connection.host_port_string.clone();
-            let connection = queued.connection;
-            let retry_connection = connection.clone();
             let retry_job = job.clone();
             let backoff_retries = queued.backoff_retries;
             let plan_id = queued.plan_id;
-            let idle_session = self.take_idle_session(plan_id, job.direction);
             let facts = self.plan_facts.entry(plan_id).or_default().clone();
-            let active_at_start = connection.active_channels.fetch_add(1, Ordering::Relaxed) + 1;
-            std::mem::drop(tokio::spawn(async move {
-                // Opening a transfer channel costs several round trips (channel
-                // open, subsystem, SFTP init, limits). Awaiting it here would
-                // serialize every start behind the previous one and cap
-                // small-file throughput at roughly one file per setup latency,
-                // so a job only opens a session when the plan has none idle
-                // and reports the failure through the same completion path as
-                // a job.
-                let transfer_session = match idle_session {
-                    Some(session) => session,
-                    None => match open_transfer_session(&connection.handle, job.direction).await {
-                        Ok((session, single_channel_only)) => {
-                            if single_channel_only {
-                                connection.cap_transfer_concurrency(
-                                    crate::pool::MIN_CHANNELS_PER_CONNECTION,
-                                );
-                            }
-                            Arc::new(TransferSessionSlot::with_facts(session, facts))
-                        }
-                        Err(error) => {
-                            connection.active_channels.fetch_sub(1, Ordering::Relaxed);
-                            if let Ok(mut last_used) = connection.last_used.lock() {
-                                *last_used = std::time::Instant::now();
-                            }
-                            let completed = finish_failed_transfer(
-                                &event_tx,
-                                &retry_connection,
-                                plan_id,
-                                retry_job,
-                                backoff_retries,
-                                active_at_start,
-                                cancel.is_cancelled(),
-                                error,
-                            )
-                            .await;
-                            if let Err(send_error) = complete_tx.send_async(completed).await {
-                                warn!(
-                                    error = %send_error,
-                                    "transfer completion bookkeeping dropped"
-                                );
-                            }
-                            return;
-                        }
-                    },
-                };
-                let outcome = run_transfer_job(
-                    transfer_session.clone(),
-                    job,
-                    plan_id,
-                    event_tx.clone(),
-                    cancel.clone(),
-                    conflict_context,
-                    connection_key,
-                    may_clear_destination,
-                )
-                .await;
-                connection.active_channels.fetch_sub(1, Ordering::Relaxed);
-                if let Ok(mut last_used) = connection.last_used.lock() {
-                    *last_used = std::time::Instant::now();
-                }
-                let completed = match outcome {
-                    TransferJobOutcome::Failed { error } => {
-                        finish_failed_transfer(
-                            &event_tx,
-                            &retry_connection,
+            match queued.target {
+                TransferTarget::LocalOnly => {
+                    std::mem::drop(tokio::spawn(async move {
+                        let outcome = run_local_copy_job(
+                            job,
                             plan_id,
-                            retry_job,
-                            backoff_retries,
-                            active_at_start,
-                            cancel.is_cancelled(),
-                            error,
+                            event_tx.clone(),
+                            cancel.clone(),
+                            conflict_context,
+                            facts,
+                            may_clear_destination,
                         )
-                        .await
-                    }
-                    TransferJobOutcome::Completed => {
-                        connection.record_transfer_success();
-                        CompletedTransfer {
-                            transfer_id,
-                            retry_route: None,
-                            auto_requeue: None,
-                            trimmed_channel_cap: None,
-                            reusable_session: Some(transfer_session),
+                        .await;
+                        let completed = match outcome {
+                            TransferJobOutcome::Failed { error } => {
+                                let retryable = error.retryable;
+                                if let Err(send_error) = event_tx
+                                    .send_async(AppEvent::TransferFailed(TransferFailure {
+                                        transfer_id,
+                                        error,
+                                    }))
+                                    .await
+                                {
+                                    warn!(error = %send_error, "local copy failure event dropped");
+                                }
+                                CompletedTransfer {
+                                    transfer_id,
+                                    retry_route: retryable.then_some(RetryRoute {
+                                        target: RetryConnection::LocalOnly,
+                                        plan_id,
+                                        job: retry_job,
+                                    }),
+                                    auto_requeue: None,
+                                    trimmed_channel_cap: None,
+                                    reusable_session: None,
+                                }
+                            }
+                            TransferJobOutcome::Completed | TransferJobOutcome::Skipped { .. } => {
+                                CompletedTransfer {
+                                    transfer_id,
+                                    retry_route: None,
+                                    auto_requeue: None,
+                                    trimmed_channel_cap: None,
+                                    reusable_session: None,
+                                }
+                            }
+                        };
+                        if let Err(error) = complete_tx.send_async(completed).await {
+                            warn!(error = %error, "local copy completion bookkeeping dropped");
                         }
-                    }
-                    TransferJobOutcome::Skipped { reusable_session } => CompletedTransfer {
-                        transfer_id,
-                        retry_route: None,
-                        auto_requeue: None,
-                        trimmed_channel_cap: None,
-                        reusable_session: reusable_session.then_some(transfer_session),
-                    },
-                };
-                if let Err(error) = complete_tx.send_async(completed).await {
-                    warn!(error = %error, "transfer completion bookkeeping dropped");
+                    }));
                 }
-            }));
+                TransferTarget::Remote(connection) => {
+                    let connection_key = connection.host_port_string.clone();
+                    let retry_connection = connection.clone();
+                    let idle_session = self.take_idle_session(plan_id, job.direction);
+                    let active_at_start =
+                        connection.active_channels.fetch_add(1, Ordering::Relaxed) + 1;
+                    std::mem::drop(tokio::spawn(async move {
+                        // Opening a transfer channel costs several round trips (channel
+                        // open, subsystem, SFTP init, limits). Awaiting it here would
+                        // serialize every start behind the previous one and cap
+                        // small-file throughput at roughly one file per setup latency,
+                        // so a job only opens a session when the plan has none idle
+                        // and reports the failure through the same completion path as
+                        // a job.
+                        let transfer_session = match idle_session {
+                            Some(session) => session,
+                            None => match open_transfer_session(&connection.handle, job.direction)
+                                .await
+                            {
+                                Ok((session, single_channel_only)) => {
+                                    if single_channel_only {
+                                        connection.cap_transfer_concurrency(
+                                            crate::pool::MIN_CHANNELS_PER_CONNECTION,
+                                        );
+                                    }
+                                    Arc::new(TransferSessionSlot::with_facts(session, facts))
+                                }
+                                Err(error) => {
+                                    connection.active_channels.fetch_sub(1, Ordering::Relaxed);
+                                    if let Ok(mut last_used) = connection.last_used.lock() {
+                                        *last_used = std::time::Instant::now();
+                                    }
+                                    let completed = finish_failed_transfer(
+                                        &event_tx,
+                                        &retry_connection,
+                                        plan_id,
+                                        retry_job,
+                                        backoff_retries,
+                                        active_at_start,
+                                        cancel.is_cancelled(),
+                                        error,
+                                    )
+                                    .await;
+                                    if let Err(send_error) = complete_tx.send_async(completed).await
+                                    {
+                                        warn!(
+                                            error = %send_error,
+                                            "transfer completion bookkeeping dropped"
+                                        );
+                                    }
+                                    return;
+                                }
+                            },
+                        };
+                        let outcome = run_transfer_job(
+                            transfer_session.clone(),
+                            job,
+                            plan_id,
+                            event_tx.clone(),
+                            cancel.clone(),
+                            conflict_context,
+                            connection_key,
+                            may_clear_destination,
+                        )
+                        .await;
+                        connection.active_channels.fetch_sub(1, Ordering::Relaxed);
+                        if let Ok(mut last_used) = connection.last_used.lock() {
+                            *last_used = std::time::Instant::now();
+                        }
+                        let completed = match outcome {
+                            TransferJobOutcome::Failed { error } => {
+                                finish_failed_transfer(
+                                    &event_tx,
+                                    &retry_connection,
+                                    plan_id,
+                                    retry_job,
+                                    backoff_retries,
+                                    active_at_start,
+                                    cancel.is_cancelled(),
+                                    error,
+                                )
+                                .await
+                            }
+                            TransferJobOutcome::Completed => {
+                                connection.record_transfer_success();
+                                CompletedTransfer {
+                                    transfer_id,
+                                    retry_route: None,
+                                    auto_requeue: None,
+                                    trimmed_channel_cap: None,
+                                    reusable_session: Some(transfer_session),
+                                }
+                            }
+                            TransferJobOutcome::Skipped { reusable_session } => CompletedTransfer {
+                                transfer_id,
+                                retry_route: None,
+                                auto_requeue: None,
+                                trimmed_channel_cap: None,
+                                reusable_session: reusable_session.then_some(transfer_session),
+                            },
+                        };
+                        if let Err(error) = complete_tx.send_async(completed).await {
+                            warn!(error = %error, "transfer completion bookkeeping dropped");
+                        }
+                    }));
+                }
+            }
         }
     }
 }
@@ -1023,7 +1128,7 @@ async fn finish_failed_transfer(
             transfer_id,
             retry_route: None,
             auto_requeue: Some(QueuedTransfer {
-                connection: Arc::clone(connection),
+                target: TransferTarget::Remote(Arc::clone(connection)),
                 plan_id,
                 job,
                 backoff_retries: backoff_retries + 1,
@@ -1044,8 +1149,10 @@ async fn finish_failed_transfer(
         warn!(error = %send_error, "transfer failure event dropped");
     }
     let retry_route = retryable.then_some(RetryRoute {
-        connection_key: connection.connection_key.clone(),
-        connection: Arc::downgrade(connection),
+        target: RetryConnection::Remote {
+            connection_key: connection.connection_key.clone(),
+            connection: Arc::downgrade(connection),
+        },
         plan_id,
         job,
     });
@@ -1165,8 +1272,14 @@ mod tests {
             jobs: Vec<TransferJob>,
             record_root: bool,
         ) {
-            self.enqueue(connection, plan_id, jobs, record_root, &HashSet::new())
-                .await;
+            self.enqueue(
+                TransferTarget::Remote(connection),
+                plan_id,
+                jobs,
+                record_root,
+                &HashSet::new(),
+            )
+            .await;
         }
 
         async fn handle_test_request(&mut self, request: TransferManagerRequest) {
@@ -1524,13 +1637,15 @@ mod tests {
         manager.running_per_plan.insert(plan_1, 1);
 
         let retry = RetryRoute {
-            connection_key: ConnectionKey {
-                host: "127.0.0.1".to_string(),
-                port: 22,
-                username: "user".to_string(),
-                identity: ConnectionPoolIdentity::Ephemeral(SessionId(1)),
+            target: RetryConnection::Remote {
+                connection_key: ConnectionKey {
+                    host: "127.0.0.1".to_string(),
+                    port: 22,
+                    username: "user".to_string(),
+                    identity: ConnectionPoolIdentity::Ephemeral(SessionId(1)),
+                },
+                connection: Weak::new(),
             },
-            connection: Weak::new(),
             plan_id: plan_1,
             job: dummy_job(1, TransferDirection::Upload),
         };
@@ -1587,13 +1702,15 @@ mod tests {
         manager.retry_routes.insert(
             TransferId(999),
             RetryRoute {
-                connection_key: ConnectionKey {
-                    host: "localhost".to_string(),
-                    port: 22,
-                    username: "user".to_string(),
-                    identity: ConnectionPoolIdentity::Ephemeral(SessionId(1)),
+                target: RetryConnection::Remote {
+                    connection_key: ConnectionKey {
+                        host: "localhost".to_string(),
+                        port: 22,
+                        username: "user".to_string(),
+                        identity: ConnectionPoolIdentity::Ephemeral(SessionId(1)),
+                    },
+                    connection: Weak::new(),
                 },
-                connection: Weak::new(),
                 plan_id,
                 job: dummy_job(999, TransferDirection::Upload),
             },
@@ -1716,7 +1833,7 @@ mod tests {
             .handle_planning_finished(PlanningFinished {
                 plan_id,
                 outcome: PlanningOutcome::Ready {
-                    connection,
+                    target: TransferTarget::Remote(connection),
                     jobs: vec![
                         dummy_job(100, TransferDirection::Upload),
                         dummy_job(101, TransferDirection::Upload),
@@ -1785,7 +1902,7 @@ mod tests {
             .handle_planning_finished(PlanningFinished {
                 plan_id: plan_1,
                 outcome: PlanningOutcome::Ready {
-                    connection,
+                    target: TransferTarget::Remote(connection),
                     jobs: vec![
                         dummy_job(100, TransferDirection::Upload),
                         dummy_job(101, TransferDirection::Upload),
@@ -1931,13 +2048,15 @@ mod tests {
         manager.retry_routes.insert(
             TransferId(100),
             RetryRoute {
-                connection_key: ConnectionKey {
-                    host: "127.0.0.1".to_string(),
-                    port: server.port,
-                    username: server.username.clone(),
-                    identity: ConnectionPoolIdentity::Ephemeral(SessionId(1)),
+                target: RetryConnection::Remote {
+                    connection_key: ConnectionKey {
+                        host: "127.0.0.1".to_string(),
+                        port: server.port,
+                        username: server.username.clone(),
+                        identity: ConnectionPoolIdentity::Ephemeral(SessionId(1)),
+                    },
+                    connection: Arc::downgrade(&connection),
                 },
-                connection: Arc::downgrade(&connection),
                 plan_id,
                 job: dummy_job(100, TransferDirection::Upload),
             },
@@ -2004,7 +2123,7 @@ mod tests {
         // A plan that still has queued work keeps its session.
         manager.return_idle_session(plan_id, taken.clone());
         manager.push_pending(QueuedTransfer {
-            connection: connection.clone(),
+            target: TransferTarget::Remote(connection.clone()),
             plan_id,
             job: dummy_job(7, TransferDirection::Upload),
             backoff_retries: 0,
@@ -2273,5 +2392,752 @@ mod tests {
             0,
             "idle sessions must be cleared when channel cap is reduced"
         );
+    }
+
+    fn unique_local_copy_dir(label: &str) -> std::path::PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "macsftp-local-copy-{label}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create local copy test dir");
+        dir
+    }
+
+    fn spawn_offline_transfer_manager() -> (
+        flume::Sender<TransferManagerRequest>,
+        flume::Receiver<AppEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (event_tx, event_rx) = flume::bounded(256);
+        let (req_tx, req_rx) = flume::bounded(64);
+        let manager = TransferManager::new_for_test(
+            event_tx,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(ConnectionManager::new()),
+        );
+        let handle = tokio::spawn(manager.run(req_rx));
+        (req_tx, event_rx, handle)
+    }
+
+    fn local_copy_command(
+        sources: Vec<std::path::PathBuf>,
+        destination: std::path::PathBuf,
+        conflict_policy: ConflictPolicy,
+    ) -> StartTransferCommand {
+        StartTransferCommand {
+            tab_id: TabId(1),
+            session_epoch: 0,
+            profile_id: macsftp_core::ProfileId::default(),
+            remote_connection_key: None,
+            direction: TransferDirection::LocalCopy,
+            sources: sources
+                .into_iter()
+                .map(|p| TransferEndpoint::Local(LocalPath::new(p.display().to_string())))
+                .collect(),
+            destination: TransferEndpoint::Local(LocalPath::new(destination.display().to_string())),
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy,
+        }
+    }
+
+    async fn collect_until_terminal(
+        event_rx: &flume::Receiver<AppEvent>,
+        expected_children: usize,
+    ) -> Vec<AppEvent> {
+        let mut events = Vec::new();
+        let mut terminal_children = 0usize;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), event_rx.recv_async())
+                .await
+            {
+                Ok(Ok(event)) => {
+                    let is_plan_abort = matches!(
+                        event,
+                        AppEvent::TransferPlanFailed { .. }
+                            | AppEvent::TransferPlanCancelled { .. }
+                    );
+                    if matches!(
+                        event,
+                        AppEvent::TransferCompleted { .. }
+                            | AppEvent::TransferSkipped { .. }
+                            | AppEvent::TransferFailed(_)
+                    ) {
+                        terminal_children += 1;
+                    }
+                    events.push(event);
+                    if is_plan_abort
+                        || (expected_children > 0 && terminal_children >= expected_children)
+                    {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        events
+    }
+
+    #[tokio::test]
+    async fn local_copy_single_file_offline_succeeds_and_preserves_metadata() {
+        let root = unique_local_copy_dir("single-file");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).expect("create src");
+        std::fs::create_dir_all(&dst_dir).expect("create dst");
+        let src_file = src_dir.join("hello.bin");
+        let dst_file = dst_dir.join("hello.bin");
+        let payload = vec![0x5Au8; 600 * 1024]; // > 256 KiB chunk size
+        std::fs::write(&src_file, &payload).expect("write src");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o751))
+                .expect("set permissions");
+        }
+        let target_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        std::fs::File::open(&src_file)
+            .expect("open src")
+            .set_times(std::fs::FileTimes::new().set_modified(target_mtime))
+            .expect("set mtime");
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src_file.clone()],
+                dst_file.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("send start");
+
+        let events = collect_until_terminal(&event_rx, 1).await;
+        drop(req_tx);
+        let _ = handle.await;
+
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AppEvent::TransferCompleted { .. })),
+            "expected TransferCompleted, got {events:?}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AppEvent::ResidualTempCreated(rec)
+                    if rec.connection_key == "local" && rec.direction == TransferDirection::LocalCopy
+            )),
+            "must record local residual temp during copy"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AppEvent::ResidualTempCleared { .. })),
+            "must clear residual temp after commit"
+        );
+        assert_eq!(std::fs::read(&dst_file).expect("read dst"), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dst_file)
+                .expect("dst meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o751, "file permissions must be preserved");
+        }
+        let dst_mtime = std::fs::metadata(&dst_file)
+            .expect("dst meta")
+            .modified()
+            .expect("dst mtime");
+        assert_eq!(
+            dst_mtime
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("epoch")
+                .as_secs(),
+            1_700_000_000
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dst_dir)
+            .expect("read dst")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".macsftp-part-"))
+            .collect();
+        assert!(leftovers.is_empty(), "no .macsftp-part files should remain");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn local_copy_nested_directory_and_symlink_not_dereferenced() {
+        let root = unique_local_copy_dir("nested-dir");
+        let src_tree = root.join("tree");
+        let nested = src_tree.join("sub").join("deep");
+        let dst_parent = root.join("out");
+        std::fs::create_dir_all(&nested).expect("create nested");
+        std::fs::create_dir_all(&dst_parent).expect("create out");
+        std::fs::write(src_tree.join("top.txt"), b"top").expect("top");
+        std::fs::write(nested.join("leaf.txt"), b"leaf").expect("leaf");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("top.txt", src_tree.join("link-to-top")).expect("symlink");
+            std::os::unix::fs::symlink("does-not-exist", src_tree.join("dangling"))
+                .expect("dangling symlink");
+        }
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src_tree.clone()],
+                dst_parent.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("send start");
+
+        // tree, sub, deep, top.txt, leaf.txt (+ 2 symlinks on unix)
+        let expected_jobs = if cfg!(unix) { 7 } else { 5 };
+        let events = collect_until_terminal(&event_rx, expected_jobs).await;
+        drop(req_tx);
+        let _ = handle.await;
+
+        let completed = events
+            .iter()
+            .filter(|e| matches!(e, AppEvent::TransferCompleted { .. }))
+            .count();
+        assert_eq!(
+            completed, expected_jobs,
+            "all jobs must complete: {events:?}"
+        );
+
+        let copied_tree = dst_parent.join("tree");
+        assert_eq!(
+            std::fs::read_to_string(copied_tree.join("top.txt")).expect("top"),
+            "top"
+        );
+        assert_eq!(
+            std::fs::read_to_string(copied_tree.join("sub/deep/leaf.txt")).expect("leaf"),
+            "leaf"
+        );
+        #[cfg(unix)]
+        {
+            let link_meta =
+                std::fs::symlink_metadata(copied_tree.join("link-to-top")).expect("link meta");
+            assert!(link_meta.file_type().is_symlink(), "must stay symlink");
+            assert_eq!(
+                std::fs::read_link(copied_tree.join("link-to-top")).expect("read_link"),
+                std::path::PathBuf::from("top.txt")
+            );
+            let dangling_meta =
+                std::fs::symlink_metadata(copied_tree.join("dangling")).expect("dangling meta");
+            assert!(dangling_meta.file_type().is_symlink());
+            assert_eq!(
+                std::fs::read_link(copied_tree.join("dangling")).expect("read dangling"),
+                std::path::PathBuf::from("does-not-exist")
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn local_copy_conflicts_overwrite_skip_rename_keep_both_and_apply_to_all() {
+        let root = unique_local_copy_dir("conflicts");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).expect("src");
+        std::fs::create_dir_all(&dst_dir).expect("dst");
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+
+        // 1. Overwrite via Ask prompt
+        let src_a = src_dir.join("a.txt");
+        let dst_a = dst_dir.join("a.txt");
+        std::fs::write(&src_a, b"new-a").expect("src a");
+        std::fs::write(&dst_a, b"old-a").expect("dst a");
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src_a.clone()],
+                dst_a.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("start overwrite");
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), event_rx.recv_async())
+                .await
+                .expect("timeout")
+                .expect("event")
+            {
+                AppEvent::TransferConflict(prompt) => {
+                    req_tx
+                        .send_async(TransferManagerRequest::ResolveConflict {
+                            request_id: prompt.request_id,
+                            decision: ConflictDecision::Overwrite {
+                                apply_to_all: false,
+                            },
+                        })
+                        .await
+                        .expect("resolve overwrite");
+                }
+                AppEvent::TransferCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&dst_a).expect("dst a"), "new-a");
+
+        // 2. Skip via Ask prompt
+        std::fs::write(&dst_a, b"keep-old").expect("reset dst a");
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src_a.clone()],
+                dst_a.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("start skip");
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), event_rx.recv_async())
+                .await
+                .expect("timeout")
+                .expect("event")
+            {
+                AppEvent::TransferConflict(prompt) => {
+                    req_tx
+                        .send_async(TransferManagerRequest::ResolveConflict {
+                            request_id: prompt.request_id,
+                            decision: ConflictDecision::Skip {
+                                apply_to_all: false,
+                            },
+                        })
+                        .await
+                        .expect("resolve skip");
+                }
+                AppEvent::TransferSkipped { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&dst_a).expect("dst a"), "keep-old");
+
+        // 3. Explicit Rename via Ask prompt
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src_a.clone()],
+                dst_a.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("start rename");
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), event_rx.recv_async())
+                .await
+                .expect("timeout")
+                .expect("event")
+            {
+                AppEvent::TransferConflict(prompt) => {
+                    req_tx
+                        .send_async(TransferManagerRequest::ResolveConflict {
+                            request_id: prompt.request_id,
+                            decision: ConflictDecision::Rename {
+                                new_name: "renamed.txt".into(),
+                                apply_to_all: false,
+                            },
+                        })
+                        .await
+                        .expect("resolve rename");
+                }
+                AppEvent::TransferCompleted { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("renamed.txt")).expect("renamed"),
+            "new-a"
+        );
+        assert_eq!(std::fs::read_to_string(&dst_a).expect("dst a"), "keep-old");
+
+        // 4. Keep Both (AppendCopySuffix)
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src_a.clone()],
+                dst_a.clone(),
+                ConflictPolicy::RenameAll(macsftp_core::RenameStrategy::AppendCopySuffix),
+            ))))
+            .await
+            .expect("start keep-both");
+        let events = collect_until_terminal(&event_rx, 1).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AppEvent::TransferCompleted { .. }))
+        );
+        assert_eq!(
+            std::fs::read_to_string(dst_dir.join("a (copy).txt")).expect("copy"),
+            "new-a"
+        );
+
+        // 5. apply_to_all skips every remaining conflict in the same plan
+        let src_b = src_dir.join("b.txt");
+        let src_c = src_dir.join("c.txt");
+        let dst_b = dst_dir.join("b.txt");
+        let dst_c = dst_dir.join("c.txt");
+        std::fs::write(&src_b, b"new-b").expect("src b");
+        std::fs::write(&src_c, b"new-c").expect("src c");
+        std::fs::write(&dst_b, b"old-b").expect("dst b");
+        std::fs::write(&dst_c, b"old-c").expect("dst c");
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src_b, src_c],
+                dst_dir.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("start multi conflict");
+
+        let mut skipped = 0usize;
+        let mut resolved_once = false;
+        while skipped < 2 {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), event_rx.recv_async())
+                .await
+                .expect("timeout")
+                .expect("event")
+            {
+                AppEvent::TransferConflict(prompt) => {
+                    if !resolved_once {
+                        resolved_once = true;
+                        req_tx
+                            .send_async(TransferManagerRequest::ResolveConflict {
+                                request_id: prompt.request_id,
+                                decision: ConflictDecision::Skip { apply_to_all: true },
+                            })
+                            .await
+                            .expect("resolve skip all");
+                    }
+                }
+                AppEvent::TransferSkipped { .. } => skipped += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&dst_b).expect("dst b"), "old-b");
+        assert_eq!(std::fs::read_to_string(&dst_c).expect("dst c"), "old-c");
+
+        drop(req_tx);
+        let _ = handle.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn local_copy_explicit_cancel_cleans_up_part_file() {
+        let root = unique_local_copy_dir("cancel");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).expect("src");
+        std::fs::create_dir_all(&dst_dir).expect("dst");
+        let src_file = src_dir.join("large.bin");
+        let dst_file = dst_dir.join("large.bin");
+        std::fs::write(&src_file, vec![0xABu8; 4 * 1024 * 1024]).expect("write large");
+        // Seed existing destination so conflict prompt pauses the job cleanly for cancellation,
+        // and also directly test cancelling a running copy_file_chunks via CancellationToken.
+        std::fs::write(&dst_file, b"existing").expect("existing");
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src_file.clone()],
+                dst_file.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("start");
+
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(3), event_rx.recv_async())
+                .await
+                .expect("timeout")
+                .expect("event")
+            {
+                AppEvent::TransferConflict(prompt) => {
+                    req_tx
+                        .send_async(TransferManagerRequest::Cancel {
+                            transfer_id: prompt.transfer_id,
+                            plan_id: Some(prompt.plan_id),
+                        })
+                        .await
+                        .expect("cancel");
+                }
+                AppEvent::TransferSkipped { .. } => break,
+                _ => {}
+            }
+        }
+        drop(req_tx);
+        let _ = handle.await;
+
+        // Also test explicit pre-cancelled token inside run_local_copy_job after temp creation:
+        let (ev_tx, ev_rx) = flume::bounded(64);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let job = TransferJob {
+            id: TransferId(55),
+            direction: TransferDirection::LocalCopy,
+            source: TransferEndpoint::Local(LocalPath::new(src_file.display().to_string())),
+            destination: TransferEndpoint::Local(LocalPath::new(
+                dst_dir.join("cancelled.bin").display().to_string(),
+            )),
+            state: TransferState::Queued,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+            warnings: Vec::new(),
+            created_at: Timestamp::from_secs_since_epoch(1),
+        };
+        let conflict_ctx = TransferConflictContext {
+            waiters: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+            plan_policies: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let outcome = run_local_copy_job(
+            job,
+            TransferPlanId(9),
+            ev_tx,
+            cancel,
+            conflict_ctx,
+            PlanTransferFacts::default(),
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, TransferJobOutcome::Skipped { .. }));
+        let mut saw_skipped = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(
+                ev,
+                AppEvent::TransferSkipped {
+                    transfer_id: TransferId(55)
+                }
+            ) {
+                saw_skipped = true;
+            }
+        }
+        assert!(saw_skipped);
+        let leftovers: Vec<_> = std::fs::read_dir(&dst_dir)
+            .expect("read dst")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".macsftp-part-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "cancelled copy must leave no .macsftp-part files"
+        );
+        assert!(!dst_dir.join("cancelled.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn local_copy_rejects_copying_directory_into_itself_or_descendant() {
+        let root = unique_local_copy_dir("self-dir");
+        let dir = root.join("folder");
+        let sub = dir.join("nested");
+        std::fs::create_dir_all(&sub).expect("create sub");
+        std::fs::write(dir.join("a.txt"), b"hello").expect("write a");
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+        for bad_dest in [dir.clone(), sub.clone(), root.clone()] {
+            req_tx
+                .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                    vec![dir.clone()],
+                    bad_dest,
+                    ConflictPolicy::OverwriteAll,
+                ))))
+                .await
+                .expect("start bad dir copy");
+            let events = collect_until_terminal(&event_rx, 1).await;
+            assert!(
+                events.iter().any(|e| matches!(
+                    e,
+                    AppEvent::TransferPlanFailed { error, .. }
+                        if error.title.contains("Cannot Copy Folder Into Itself")
+                )),
+                "copying folder into itself/descendant must fail planning cleanly: {events:?}"
+            );
+        }
+        drop(req_tx);
+        let _ = handle.await;
+        assert!(!dir.join("folder").exists());
+        assert!(!sub.join("folder").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn local_copy_same_file_refuses_overwrite_without_truncation_but_allows_keep_both() {
+        let root = unique_local_copy_dir("same-file");
+        let file = root.join("precious.txt");
+        std::fs::write(&file, b"do-not-truncate").expect("write precious");
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+
+        // Overwrite onto self must fail safely and preserve exact original bytes.
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![file.clone()],
+                file.clone(),
+                ConflictPolicy::OverwriteAll,
+            ))))
+            .await
+            .expect("start same-file overwrite");
+        let events = collect_until_terminal(&event_rx, 1).await;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AppEvent::TransferFailed(failure)
+                    if failure.error.title.contains("Same File") && !failure.error.retryable
+            )),
+            "same-file overwrite must fail cleanly without retry loop: {events:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read precious"),
+            "do-not-truncate",
+            "source file must never be truncated or deleted"
+        );
+
+        // Keep Both onto same path creates `precious (copy).txt` safely.
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![file.clone()],
+                file.clone(),
+                ConflictPolicy::RenameAll(macsftp_core::RenameStrategy::AppendCopySuffix),
+            ))))
+            .await
+            .expect("start same-file keep both");
+        let events = collect_until_terminal(&event_rx, 1).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AppEvent::TransferCompleted { .. })),
+            "Keep Both on same path must succeed: {events:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("precious (copy).txt")).expect("read copy"),
+            "do-not-truncate"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("read original"),
+            "do-not-truncate"
+        );
+
+        drop(req_tx);
+        let _ = handle.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn local_copy_failure_retries_offline_without_ssh_connection() {
+        let root = unique_local_copy_dir("offline-retry");
+        let src = root.join("retry.txt");
+        let dst_dir = root.join("dst");
+        let dst = dst_dir.join("retry.txt");
+        std::fs::create_dir_all(&dst_dir).expect("dst");
+        std::fs::write(&src, b"retry-payload").expect("src");
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+        // Make destination directory read-only so the first attempt fails with retryable PermissionDenied.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst_dir, std::fs::Permissions::from_mode(0o555))
+                .expect("chmod 555");
+        }
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![src.clone()],
+                dst.clone(),
+                ConflictPolicy::OverwriteAll,
+            ))))
+            .await
+            .expect("start failing copy");
+
+        let events = collect_until_terminal(&event_rx, 1).await;
+        let failed_id = events
+            .iter()
+            .find_map(|e| match e {
+                AppEvent::TransferFailed(failure) => {
+                    assert!(failure.error.retryable, "I/O failure must be retryable");
+                    Some(failure.transfer_id)
+                }
+                _ => None,
+            })
+            .expect("expected initial TransferFailed");
+
+        // Restore write permissions and retry without any SSH connection.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst_dir, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod 755");
+        }
+        req_tx
+            .send_async(TransferManagerRequest::Retry {
+                transfer_id: failed_id,
+            })
+            .await
+            .expect("send retry");
+        let retry_events = collect_until_terminal(&event_rx, 1).await;
+        assert!(
+            retry_events.iter().any(|e| matches!(
+                e,
+                AppEvent::TransferCompleted { transfer_id } if *transfer_id == failed_id
+            )),
+            "offline local copy retry must succeed without SSH: {retry_events:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dst).expect("read retried dst"),
+            "retry-payload"
+        );
+
+        drop(req_tx);
+        let _ = handle.await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_copy_skips_special_file_with_unsupported_file_type_warning() {
+        let root = unique_local_copy_dir("special-fifo");
+        let fifo_path = root.join("pipe.fifo");
+        let dst_path = root.join("pipe-copy.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo must succeed");
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![fifo_path.clone()],
+                dst_path.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("start fifo copy");
+
+        let events = collect_until_terminal(&event_rx, 1).await;
+        drop(req_tx);
+        let _ = handle.await;
+
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AppEvent::TransferWarning(w) if w.code == ErrorCode::UnsupportedFileType
+            )),
+            "FIFO must emit UnsupportedFileType warning: {events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AppEvent::TransferSkipped { .. })),
+            "FIFO must transition cleanly to Skipped: {events:?}"
+        );
+        assert!(!dst_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

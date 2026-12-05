@@ -13461,7 +13461,8 @@ fn same_endpoint_combinations_disable_transfer_and_show_status_guidance(cx: &mut
     std::fs::write(fixture_a.join("a.txt"), b"a").expect("file a");
     std::fs::write(fixture_b.join("b.txt"), b"b").expect("file b");
 
-    // 1. Local ↔ Local
+    // 1. Local ↔ Local: TransferSelection & Copy/Paste initiate LocalCopy,
+    // while ⌘U (UploadSelection) / ⌘D (DownloadSelection) stay scoped to Local ↔ Remote.
     workspace.update_in(&mut cx, |workspace, window, cx| {
         set_left_local_path(workspace, dir_a.clone(), window, cx);
         let right_id = workspace.right_tab().expect("right tab").id;
@@ -13471,28 +13472,45 @@ fn same_endpoint_combinations_disable_transfer_and_show_status_guidance(cx: &mut
     cx.run_until_parked();
 
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        assert!(!workspace.can_transfer_between_active_panes());
+        assert!(
+            workspace.can_transfer_between_active_panes(),
+            "Local ↔ Local must enable cross-pane copy"
+        );
         workspace.select_index(PaneSlot::Left, 0, cx);
         workspace.transfer_selection_to_opposite_pane(PaneSlot::Left, cx);
-        assert!(
-            workspace
-                .status_message_for_test()
-                .unwrap_or_default()
-                .contains("Local-to-local transfers aren’t supported yet")
-        );
         workspace.focus_pane(PaneSlot::Left, window, cx);
     });
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd))
+                if cmd.direction == TransferDirection::LocalCopy
+                    && cmd.remote_connection_key.is_none()
+        ),
+        "TransferSelection between two Local panes must emit LocalCopy"
+    );
+
+    // ⌘U / ⌘D must NOT hijack Local ↔ Local copies.
     cx.dispatch_action(UploadSelection);
     cx.dispatch_action(DownloadSelection);
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "⌘U/⌘D must remain scoped to Local ↔ Remote pairs"
+    );
+
+    // ⌘C in Left(Local) + ⌘V in Right(Local) starts a LocalCopy.
     cx.dispatch_action(CopyFiles);
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        assert!(!workspace.can_paste_into_slot(PaneSlot::Right));
+        assert!(workspace.can_paste_into_slot(PaneSlot::Right));
         workspace.focus_pane(PaneSlot::Right, window, cx);
     });
     cx.dispatch_action(PasteFiles);
     assert!(
-        channels.command_rx.try_recv().is_err(),
-        "Local ↔ Local must not emit StartTransfer"
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd)) if cmd.direction == TransferDirection::LocalCopy
+        ),
+        "Copy + Paste across two Local panes must emit LocalCopy"
     );
 
     // 2. Remote ↔ Remote (both connected)
@@ -14887,4 +14905,154 @@ fn large_dual_pane_10k_entries_and_rapid_tab_switching_render_smoke(cx: &mut Tes
             && cx.debug_bounds("right-list-container-viewport").is_some(),
         "both virtualized 10k lists must render cleanly after rapid dual-pane tab switching (elapsed={elapsed:?})"
     );
+}
+
+#[gpui_kit::test]
+fn local_to_local_copy_entries_palette_refresh_and_no_quarantine(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let (fixture_src, src_dir) = temp_local_fixture("local-copy-app-src");
+    let (fixture_dst, dst_dir) = temp_local_fixture("local-copy-app-dst");
+    let src_script = fixture_src.join("tool.sh");
+    let dst_script = fixture_dst.join("tool.sh");
+    std::fs::write(&src_script, b"#!/bin/sh\necho hi\n").expect("write src script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&src_script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod +x");
+    }
+
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        set_left_local_path(workspace, src_dir.clone(), window, cx);
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.switch_tab_to_local(right_id, dst_dir.clone(), window, cx);
+        (left_id, right_id)
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    // 1. Command palette exposes TransferSelection, NOT UploadSelection or DownloadSelection.
+    workspace.read_with(&cx, |workspace, _| {
+        let palette = workspace.filtered_palette_commands();
+        assert!(palette.iter().any(|c| c.id == "TransferSelection"));
+        assert!(!palette.iter().any(|c| c.id == "UploadSelection"));
+        assert!(!palette.iter().any(|c| c.id == "DownloadSelection"));
+    });
+
+    // 2. DragPayload drop path (Left Local -> Right Local) via begin_local_copy_between.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let payload = DragPayload::new(
+            left_id,
+            PaneSlot::Left,
+            FsSide::Local,
+            EntryPath::Local(LocalPath::new(src_script.display().to_string())),
+            &[],
+        );
+        workspace.begin_local_copy_between(left_id, right_id, payload.local_sources(), cx);
+    });
+    let start_cmd = match channels.command_rx.try_recv() {
+        Ok(AppCommand::StartTransfer(cmd)) => cmd,
+        other => panic!("expected LocalCopy StartTransfer, got {other:?}"),
+    };
+    assert_eq!(start_cmd.direction, TransferDirection::LocalCopy);
+    assert_eq!(
+        start_cmd.destination,
+        TransferEndpoint::Local(LocalPath::new(dst_script.display().to_string()))
+    );
+
+    // 3. Simulate completed LocalCopy of an executable file into dst_dir:
+    //    - target local pane must auto-refresh to show tool.sh;
+    //    - macOS download quarantine xattr must NOT be applied.
+    std::fs::copy(&src_script, &dst_script).expect("copy script to dst");
+    let root_job = TransferJob {
+        id: TransferId(901),
+        direction: TransferDirection::LocalCopy,
+        source: TransferEndpoint::Local(LocalPath::new(src_script.display().to_string())),
+        destination: TransferEndpoint::Local(LocalPath::new(dst_script.display().to_string())),
+        state: TransferState::Planning,
+        metadata_policy: MetadataPolicy::default(),
+        conflict_policy: ConflictPolicy::Ask,
+        warnings: Vec::new(),
+        created_at: Timestamp::from_secs_since_epoch(1),
+    };
+    let child_job = TransferJob {
+        id: TransferId(902),
+        state: TransferState::Queued,
+        ..root_job.clone()
+    };
+    let plan = macsftp_core::TransferPlan {
+        id: TransferPlanId(90),
+        root_job_id: root_job.id,
+        remote_connection_key: None,
+        source_root: root_job.source.clone(),
+        destination_root: root_job.destination.clone(),
+        state: TransferPlanState::Planning,
+        planned_count: 0,
+        total_bytes: Some(0),
+        child_jobs: Vec::new(),
+        conflict_policy: ConflictPolicy::Ask,
+    };
+
+    let app_cx: &mut TestAppContext = &mut cx;
+    app_cx.update(|cx| {
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanStarted(Box::new(
+                macsftp_core::TransferPlanSnapshot { plan, root_job },
+            )),
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanProgress(macsftp_core::TransferPlanProgress {
+                plan_id: TransferPlanId(90),
+                child_jobs: vec![child_job],
+                planned_count: 1,
+                total_bytes: Some(18),
+            }),
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanCompleted {
+                plan_id: TransferPlanId(90),
+            },
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferCompleted {
+                transfer_id: TransferId(902),
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        let right_entries = &workspace
+            .right_tab()
+            .expect("right local tab")
+            .local()
+            .expect("local")
+            .entries;
+        assert!(
+            right_entries.iter().any(|entry| entry.name == "tool.sh"),
+            "completed LocalCopy must auto-reload target local pane: {right_entries:?}"
+        );
+    });
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&dst_script)
+            .output()
+            .expect("run xattr");
+        assert!(
+            !output.status.success(),
+            "LocalCopy must NEVER apply com.apple.quarantine xattr"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&fixture_src);
+    let _ = std::fs::remove_dir_all(&fixture_dst);
 }

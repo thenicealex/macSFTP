@@ -661,17 +661,20 @@ impl crate::workspace::Workspace {
                 };
                 (remote_connected && selected_count > 0, tooltip)
             }
-            (Some(FsSide::Local), Some(FsSide::Local)) => (
-                false,
-                "Local-to-local transfers aren’t supported yet".to_string(),
-            ),
+            (Some(FsSide::Local), Some(FsSide::Local)) => {
+                let tooltip = match slot {
+                    PaneSlot::Left => "Copy to Right Pane",
+                    PaneSlot::Right => "Copy to Left Pane",
+                };
+                (selected_count > 0, tooltip.to_string())
+            }
             (Some(FsSide::Remote), Some(FsSide::Remote)) => (
                 false,
                 "Server-to-server transfers aren’t supported yet".to_string(),
             ),
             _ => (
                 false,
-                "Open a local folder and a server connection to transfer".to_string(),
+                "Open local folders or a server connection to transfer".to_string(),
             ),
         };
 
@@ -1790,11 +1793,15 @@ impl crate::workspace::Workspace {
                         }
                     }
                     (Some(FsSide::Local), Some(FsSide::Local)) => {
-                        workspace.show_status(
-                            "Local-to-local transfers aren’t supported yet. Open a server connection in the opposite pane."
-                                .into(),
-                            cx,
-                        );
+                        let sources = payload.local_sources();
+                        if !sources.is_empty() {
+                            workspace.begin_local_copy_between(
+                                source_tab_id,
+                                target_tab_id,
+                                sources,
+                                cx,
+                            );
+                        }
                     }
                     (Some(FsSide::Remote), Some(FsSide::Remote)) => {
                         workspace.show_status(
@@ -1805,7 +1812,7 @@ impl crate::workspace::Workspace {
                     }
                     _ => {
                         workspace.show_status(
-                            "Open a local folder and a server connection in the two panes to transfer files."
+                            "Open local folders or a server connection in the two panes to transfer files."
                                 .into(),
                             cx,
                         );

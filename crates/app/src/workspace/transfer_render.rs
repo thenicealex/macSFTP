@@ -500,6 +500,9 @@ impl crate::workspace::Workspace {
                     Some(total) if *total > 0 => {
                         format!("{}%", bytes_done * 100 / total)
                     }
+                    _ if job.direction == macsftp_core::TransferDirection::LocalCopy => {
+                        "Copying…".to_string()
+                    }
                     _ => "Transferring…".to_string(),
                 };
                 (label.into(), theme.colors.accent)

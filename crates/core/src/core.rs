@@ -4273,6 +4273,7 @@ pub enum ModalRequestId {
 pub enum TransferDirection {
     Upload,
     Download,
+    LocalCopy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

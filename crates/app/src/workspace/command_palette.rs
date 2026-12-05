@@ -25,6 +25,7 @@ impl Workspace {
                 })
             }),
             can_transfer_between_panes: self.can_transfer_between_active_panes(),
+            local_remote_transfer_ready: self.active_connected_local_remote_pair().is_some(),
         }
     }
 

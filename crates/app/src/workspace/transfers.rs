@@ -9,10 +9,20 @@ use crate::resources::{ActiveResources, ActiveTransfers};
 use crate::workspace::helpers::*;
 
 impl crate::workspace::Workspace {
-    /// Whether the two active panes currently form a connected `Local ↔ Remote`
-    /// pair that can transfer files in Phase 1.
+    /// Whether the two active panes currently form a transferable pair
+    /// (connected `Local ↔ Remote` or `Local ↔ Local`).
     pub(crate) fn can_transfer_between_active_panes(&self) -> bool {
-        self.active_connected_local_remote_pair().is_some()
+        self.active_connected_local_remote_pair().is_some() || self.active_local_pair().is_some()
+    }
+
+    /// Resolve `(left_id, right_id)` when both active panes show local folders.
+    pub(crate) fn active_local_pair(&self) -> Option<(TabId, TabId)> {
+        let left = self.left_tab()?;
+        let right = self.right_tab()?;
+        match (left.fs_side(), right.fs_side()) {
+            (Some(FsSide::Local), Some(FsSide::Local)) => Some((left.id, right.id)),
+            _ => None,
+        }
     }
 
     /// Resolve `(local_tab_id, remote_tab_id)` when the left and right active
@@ -76,11 +86,16 @@ impl crate::workspace::Workspace {
                 self.begin_download_between(source_id, target_id, sources, cx);
             }
             (Some(FsSide::Local), Some(FsSide::Local)) => {
-                self.show_status(
-                    "Local-to-local transfers aren’t supported yet. Open a server connection in the opposite pane."
-                        .into(),
-                    cx,
-                );
+                let sources = source_tab
+                    .selection
+                    .selected_paths
+                    .iter()
+                    .filter_map(|path| match path {
+                        EntryPath::Local(path) => Some(path.clone()),
+                        EntryPath::Remote(_) => None,
+                    })
+                    .collect();
+                self.begin_local_copy_between(source_id, target_id, sources, cx);
             }
             (Some(FsSide::Remote), Some(FsSide::Remote)) => {
                 self.show_status(
@@ -91,11 +106,74 @@ impl crate::workspace::Workspace {
             }
             _ => {
                 self.show_status(
-                    "Open a local folder and a server connection in the two panes to transfer files."
+                    "Open local folders or a server connection in the two panes to transfer files."
                         .into(),
                     cx,
                 );
             }
+        }
+    }
+
+    pub(crate) fn begin_local_copy_between(
+        &mut self,
+        source_tab_id: TabId,
+        target_tab_id: TabId,
+        sources: Vec<LocalPath>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_tab) = self.state.find_tab(source_tab_id) else {
+            return;
+        };
+        let Some(target_tab) = self.state.find_tab(target_tab_id) else {
+            return;
+        };
+        let Some(target_directory) = target_tab.local().and_then(|local| local.path.clone()) else {
+            self.show_status("Choose a destination folder on your Mac.".into(), cx);
+            cx.notify();
+            return;
+        };
+        if sources.is_empty() {
+            self.show_status("Select files or folders on your Mac to copy.".into(), cx);
+            cx.notify();
+            return;
+        }
+
+        let source_is_dir = sources.len() == 1
+            && (source_tab.local().is_some_and(|local| {
+                local
+                    .entries
+                    .iter()
+                    .any(|entry| entry.path == sources[0] && entry.kind == FileKind::Directory)
+            }) || std::fs::symlink_metadata(sources[0].as_str())
+                .is_ok_and(|metadata| metadata.file_type().is_dir()));
+        let destination = if sources.len() == 1 && !source_is_dir {
+            match append_local_copy_name(&target_directory, &sources[0]) {
+                Ok(path) => path,
+                Err(message) => {
+                    self.show_status(message.into(), cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            target_directory
+        };
+        let metadata_policy = cx.resources().config.config().metadata_policy.clone();
+        let command = AppCommand::StartTransfer(macsftp_core::StartTransferCommand {
+            tab_id: source_tab_id,
+            session_epoch: 0,
+            profile_id: macsftp_core::ProfileId::default(),
+            remote_connection_key: None,
+            direction: macsftp_core::TransferDirection::LocalCopy,
+            sources: sources.into_iter().map(TransferEndpoint::Local).collect(),
+            destination: TransferEndpoint::Local(destination),
+            metadata_policy,
+            conflict_policy: Default::default(),
+        });
+        if self.send_command(command, cx) {
+            self.transfer_drawer.open = true;
+            self.show_status("Preparing copy…".into(), cx);
+            cx.notify();
         }
     }
 

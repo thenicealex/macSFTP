@@ -14,7 +14,7 @@ use crate::app_actions::{
     CloseTabContextAction, ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, DeleteSelection,
     DownloadSelection, ForgetRecent, MoveTabContextAction, NewFolder, NewTabInSlotAction,
     OpenSelectedEntry, PasteFiles, RefreshPane, RenameEntry, ShowInFinder, SwitchTabToLocalAction,
-    ToggleHiddenFiles, UploadSelection,
+    ToggleHiddenFiles, TransferSelection, UploadSelection,
 };
 use crate::workspace::Workspace;
 use crate::workspace::helpers::connected_transfer_session;
@@ -42,6 +42,7 @@ pub(crate) fn file_context_menu(
     target: ContextMenuTarget,
     self_connected: bool,
     can_transfer_to_opposite: bool,
+    opposite_is_local: bool,
     can_paste: bool,
     show_hidden_files: bool,
 ) -> NativeMenu {
@@ -60,27 +61,37 @@ pub(crate) fn file_context_menu(
                 .separator()
                 .menu(hidden_label, Box::new(ToggleHiddenFiles))
         }
-        (FsSide::Local, ContextMenuTarget::Entry(_)) => NativeMenu::new()
-            .menu("Open", Box::new(OpenSelectedEntry))
-            .separator()
-            .menu_with_disabled(
-                "Upload",
-                !can_transfer_to_opposite,
-                Box::new(UploadSelection),
-            )
-            .separator()
-            .menu("Rename…", Box::new(RenameEntry))
-            .menu("New Folder…", Box::new(NewFolder))
-            .separator()
-            .menu("Delete…", Box::new(DeleteSelection))
-            .separator()
-            .menu("Copy", Box::new(CopyFiles))
-            .menu_with_disabled("Paste", !can_paste, Box::new(PasteFiles))
-            .separator()
-            .menu("Copy Path", Box::new(CopyPath))
-            .menu("Show in Finder", Box::new(ShowInFinder))
-            .separator()
-            .menu(hidden_label, Box::new(ToggleHiddenFiles)),
+        (FsSide::Local, ContextMenuTarget::Entry(_)) => {
+            let menu = NativeMenu::new()
+                .menu("Open", Box::new(OpenSelectedEntry))
+                .separator();
+            let menu = if opposite_is_local {
+                menu.menu_with_disabled(
+                    "Copy to Opposite Pane",
+                    !can_transfer_to_opposite,
+                    Box::new(TransferSelection),
+                )
+            } else {
+                menu.menu_with_disabled(
+                    "Upload",
+                    !can_transfer_to_opposite,
+                    Box::new(UploadSelection),
+                )
+            };
+            menu.separator()
+                .menu("Rename…", Box::new(RenameEntry))
+                .menu("New Folder…", Box::new(NewFolder))
+                .separator()
+                .menu("Delete…", Box::new(DeleteSelection))
+                .separator()
+                .menu("Copy", Box::new(CopyFiles))
+                .menu_with_disabled("Paste", !can_paste, Box::new(PasteFiles))
+                .separator()
+                .menu("Copy Path", Box::new(CopyPath))
+                .menu("Show in Finder", Box::new(ShowInFinder))
+                .separator()
+                .menu(hidden_label, Box::new(ToggleHiddenFiles))
+        }
         (FsSide::Remote, ContextMenuTarget::Entry(kind)) => {
             let open_label = match kind {
                 FileKind::Directory | FileKind::Symlink => "Open",
@@ -172,6 +183,9 @@ impl Workspace {
         let self_connected = side == FsSide::Local || connected_transfer_session(tab).is_some();
         let show_hidden_files = tab.show_hidden;
         let can_transfer_to_opposite = self.can_transfer_between_active_panes();
+        let opposite_is_local = self
+            .active_tab(slot.opposite())
+            .is_some_and(|opposite| opposite.fs_side() == Some(FsSide::Local));
         let can_paste = self.can_paste_into_slot(slot);
         let target = match entry_index.and_then(|index| self.entry_kind_at(slot, index)) {
             Some(kind) => ContextMenuTarget::Entry(kind),
@@ -182,6 +196,7 @@ impl Workspace {
             target,
             self_connected,
             can_transfer_to_opposite,
+            opposite_is_local,
             can_paste,
             show_hidden_files,
         );
@@ -292,6 +307,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::Directory),
             true,
             true,
+            false,
             true,
             false,
         );
@@ -333,6 +349,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::File),
             true,
             true,
+            false,
             true,
             false,
         );
@@ -342,10 +359,28 @@ mod tests {
     }
 
     #[test]
+    fn local_to_local_menu_offers_copy_to_opposite_pane() {
+        let menu = file_context_menu(
+            FsSide::Local,
+            ContextMenuTarget::Entry(FileKind::File),
+            true,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(layout(&menu)[0], (Some("Open"), false));
+        assert_eq!(layout(&menu)[2], (Some("Copy to Opposite Pane"), false));
+        assert_action::<TransferSelection>(&menu, "Copy to Opposite Pane");
+        assert_action::<PasteFiles>(&menu, "Paste");
+    }
+
+    #[test]
     fn remote_file_menu_opens_for_editing_and_keeps_local_only_items_out() {
         let menu = file_context_menu(
             FsSide::Remote,
             ContextMenuTarget::Entry(FileKind::File),
+            true,
             true,
             true,
             true,
@@ -390,6 +425,7 @@ mod tests {
             false,
             false,
             true,
+            true,
             false,
         );
         for (label, disabled) in layout(&menu) {
@@ -411,6 +447,7 @@ mod tests {
             FsSide::Remote,
             ContextMenuTarget::Entry(FileKind::File),
             true,
+            false,
             false,
             false,
             false,
@@ -439,6 +476,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::File),
             true,
             false,
+            false,
             true,
             false,
         );
@@ -453,6 +491,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::File),
             true,
             true,
+            false,
             false,
             false,
         );
@@ -473,6 +512,7 @@ mod tests {
             FsSide::Local,
             ContextMenuTarget::Background,
             true,
+            false,
             false,
             true,
             false,
@@ -496,6 +536,7 @@ mod tests {
             ContextMenuTarget::Background,
             false,
             false,
+            true,
             true,
             true,
         );

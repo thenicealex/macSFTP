@@ -93,6 +93,25 @@ pub(crate) fn append_local_name(
     )))
 }
 
+pub(crate) fn append_local_copy_name(
+    directory: &LocalPath,
+    source: &LocalPath,
+) -> Result<LocalPath, &'static str> {
+    let Some(name) = Path::new(source.as_str()).file_name() else {
+        return Err("The selected item has no usable name.");
+    };
+    let name = name.to_string_lossy();
+    if name.chars().any(is_bidi_or_control) {
+        return Err("The selected item has a name that cannot be saved safely.");
+    }
+    Ok(LocalPath::new(
+        Path::new(directory.as_str())
+            .join(name.as_ref())
+            .display()
+            .to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::append_local_name;
