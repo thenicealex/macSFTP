@@ -110,9 +110,13 @@ impl KnownHostsStore {
         app_path: &Path,
     ) -> Result<(), KnownHostsError> {
         if host.is_empty()
-            || host
-                .chars()
-                .any(|ch| ch.is_whitespace() || macsftp_core::is_bidi_or_control(ch))
+            || host.starts_with('@')
+            || host.starts_with('|')
+            || host.chars().any(|ch| {
+                ch.is_whitespace()
+                    || macsftp_core::is_bidi_or_control(ch)
+                    || matches!(ch, ',' | '*' | '?' | '!' | '[' | ']')
+            })
         {
             return Err(KnownHostsError::EntryFormat);
         }
@@ -121,8 +125,17 @@ impl KnownHostsStore {
         let key_str = key.to_string();
         let line = format!("{pattern} {key_str}");
 
-        // Parse back to verify the line is valid.
+        // Parse back to verify the line is valid and round-trips to this exact
+        // single literal host pattern (no multi-host list, marker, or hash).
         let entry: Entry = line.parse().map_err(|_| KnownHostsError::EntryFormat)?;
+        let roundtrips_single_literal = entry.marker().is_none()
+            && matches!(
+                entry.host_patterns(),
+                HostPatterns::Patterns(patterns) if patterns.len() == 1 && patterns[0] == pattern
+            );
+        if !roundtrips_single_literal {
+            return Err(KnownHostsError::EntryFormat);
+        }
 
         // Append under the storage advisory lock, never discarding existing
         // content.
@@ -143,16 +156,29 @@ impl KnownHostsStore {
 
     /// Fingerprint of the key currently stored for this host+port, if
     /// any — used to show the expected key in mismatch errors.
+    ///
+    /// Mirrors [`Self::check`]: skips `@cert-authority` entries and prefers a
+    /// normal pinned host key over a `@revoked` entry.
     pub fn expected_fingerprint(&self, host: &str, port: u16) -> Option<String> {
         let pattern = host_pattern(host, port);
+        let mut revoked_fallback = None;
         for entries in [&self.app_entries, &self.user_entries] {
             for entry in entries {
-                if entry_matches_host(entry, &pattern) {
-                    return Some(fingerprint_sha256(entry.public_key()));
+                if !entry_matches_host(entry, &pattern) {
+                    continue;
+                }
+                match entry.marker() {
+                    Some(Marker::CertAuthority) => continue,
+                    Some(Marker::Revoked) => {
+                        if revoked_fallback.is_none() {
+                            revoked_fallback = Some(fingerprint_sha256(entry.public_key()));
+                        }
+                    }
+                    None => return Some(fingerprint_sha256(entry.public_key())),
                 }
             }
         }
-        None
+        revoked_fallback
     }
 
     /// Total number of loaded entries (app + user).
