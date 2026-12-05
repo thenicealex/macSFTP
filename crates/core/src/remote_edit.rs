@@ -449,6 +449,7 @@ impl RemoteEditLifecycle {
                         session.pending_check_id = None;
                         session.checking_local_mtime = None;
                     }
+                    self.store.set_conflict_snapshot(result.session_id, snapshot);
                     Vec::new()
                 }
             }
@@ -550,6 +551,9 @@ impl RemoteEditLifecycle {
                         session.remote_snapshot = snapshot;
                     }
                 }
+                if finished.succeeded {
+                    self.store.clear_conflict_snapshot(session_id);
+                }
                 let mut effects = Vec::new();
                 if let Some(Some(snapshot)) = refreshed {
                     effects.push(EditEffect::RebaseListing {
@@ -606,18 +610,28 @@ impl RemoteEditLifecycle {
                 }]
             }
             ConflictChoice::DiscardLocal => {
-                let pending = PendingEdit {
-                    remote_path: session.remote_path.clone(),
-                    io_path: session.io_path.clone(),
-                    size: session.remote_snapshot.size,
-                    modified_at: session.remote_snapshot.modified_at,
-                    session_epoch: session.session_epoch,
-                    connection_key: session.connection_key.clone(),
-                    tab_id: session.tab_id,
-                    profile_id: session.profile_id,
-                };
-                let old_temp = session.local_temp_path.clone();
+                let fallback_snapshot = session.remote_snapshot;
+                let remote_path = session.remote_path.clone();
+                let io_path = session.io_path.clone();
+                let session_epoch = session.session_epoch;
+                let connection_key = session.connection_key.clone();
                 let tab_id = session.tab_id;
+                let profile_id = session.profile_id;
+                let old_temp = session.local_temp_path.clone();
+                let target_snapshot = self
+                    .store
+                    .take_conflict_snapshot(id)
+                    .unwrap_or(fallback_snapshot);
+                let pending = PendingEdit {
+                    remote_path,
+                    io_path,
+                    size: target_snapshot.size,
+                    modified_at: target_snapshot.modified_at,
+                    session_epoch,
+                    connection_key,
+                    tab_id,
+                    profile_id,
+                };
                 self.store.remove(id);
                 let mut effects = vec![EditEffect::DeleteTempDir { path: old_temp }];
                 match self.start_download(pending) {
@@ -635,6 +649,7 @@ impl RemoteEditLifecycle {
                 if let Some(session) = self.store.get_mut(id) {
                     session.phase = EditPhase::Editing;
                 }
+                self.store.clear_conflict_snapshot(id);
                 Vec::new()
             }
         }
@@ -835,11 +850,23 @@ impl RemoteEditLifecycle {
     }
 }
 
-/// The comparison copy lives in `<session>/compare/` so it can never collide
-/// with the user's edited copy.
+/// The comparison copy lives in a dedicated subdirectory inside `<session>/`
+/// so it stays cleaned up with the session dir, ignored by the top-level
+/// FSEvents edit watcher, and never collides with the user's edited copy —
+/// even when the remote file is named `compare` (or `Compare` on
+/// case-insensitive APFS).
 pub fn conflict_remote_path(local_temp_path: &LocalPath) -> LocalPath {
     let path = std::path::Path::new(local_temp_path.as_str());
     let parent = path.parent().unwrap_or(path);
+    let compare_dir = if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("compare"))
+    {
+        ".macsftp-compare"
+    } else {
+        "compare"
+    };
     let ext = path.extension().and_then(|e| e.to_str());
     let file_name = match ext {
         Some(e) if !e.is_empty() && !e.chars().any(is_bidi_or_control) => {
@@ -849,7 +876,7 @@ pub fn conflict_remote_path(local_temp_path: &LocalPath) -> LocalPath {
     };
     LocalPath::new(
         parent
-            .join("compare")
+            .join(compare_dir)
             .join(file_name)
             .to_string_lossy()
             .to_string(),

@@ -3181,6 +3181,13 @@ pub struct EditSession {
 #[derive(Debug, Default)]
 pub(crate) struct EditSessionStore {
     sessions: Vec<EditSession>,
+    /// Authoritative remote snapshot observed when a session enters
+    /// `RemoteConflict`. Kept separate from `EditSession::remote_snapshot` so
+    /// `ConflictChoice::Later` preserves the pre-conflict baseline (and keeps
+    /// detecting divergence on the next upload) while
+    /// `ConflictChoice::DiscardLocal` seeds the replacement download with the
+    /// latest observed server snapshot instead of looping on the stale one.
+    conflict_snapshots: std::collections::HashMap<EditSessionId, RemoteSnapshot>,
     next_id: u64,
     next_check_id: u64,
 }
@@ -3189,9 +3196,22 @@ impl EditSessionStore {
     pub fn new() -> Self {
         Self {
             sessions: Vec::new(),
+            conflict_snapshots: std::collections::HashMap::new(),
             next_id: 1,
             next_check_id: 1,
         }
+    }
+
+    pub fn set_conflict_snapshot(&mut self, id: EditSessionId, snapshot: RemoteSnapshot) {
+        self.conflict_snapshots.insert(id, snapshot);
+    }
+
+    pub fn take_conflict_snapshot(&mut self, id: EditSessionId) -> Option<RemoteSnapshot> {
+        self.conflict_snapshots.remove(&id)
+    }
+
+    pub fn clear_conflict_snapshot(&mut self, id: EditSessionId) {
+        self.conflict_snapshots.remove(&id);
     }
 
     pub fn next_id(&mut self) -> EditSessionId {
@@ -3285,6 +3305,7 @@ impl EditSessionStore {
 
     pub fn remove(&mut self, id: EditSessionId) -> Option<EditSession> {
         let index = self.sessions.iter().position(|s| s.id == id)?;
+        self.conflict_snapshots.remove(&id);
         Some(self.sessions.remove(index))
     }
 
@@ -3300,7 +3321,9 @@ impl EditSessionStore {
         let mut index = 0;
         while index < self.sessions.len() {
             if self.sessions[index].tab_id == tab_id {
-                removed.push(self.sessions.remove(index));
+                let session = self.sessions.remove(index);
+                self.conflict_snapshots.remove(&session.id);
+                removed.push(session);
             } else {
                 index += 1;
             }
