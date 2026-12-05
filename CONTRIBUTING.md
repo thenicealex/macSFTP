@@ -55,13 +55,15 @@ commands and events and must never retain GPUI contexts or entities.
 
 Keep these current ownership rules intact:
 
-- **Settings → Profiles** is the only product UI that creates, updates, or
-  deletes profiles. The Connect dialog only selects a profile or creates a
+- **Settings → Saved Connections** is the only product UI that creates, updates,
+  or deletes profiles. The Connect dialog only selects a profile or creates a
   temporary connection.
 - `ProfileStore::save_request` is the only public profile-save API. Do not add
   UI-specific storage adapters around it.
-- Remote editing never watches local saves. **Upload Modified File** explicitly
-  starts the authoritative remote metadata check and upload flow.
+- Remote editing watches the session's temporary directory only to display dirty
+  state (`●`) — it never auto-uploads on save. **Upload Changes** /
+  **Upload Edited File** explicitly starts the authoritative remote metadata
+  check and upload flow.
 - Production runtime constructors always use the real SSH backend. Mock actors
   and mock constructors remain private and test-only.
 

@@ -12,7 +12,7 @@ A native macOS SFTP client written in Rust — dual-pane file browsing, keyboard
 
 ## What it does
 
-macSFTP puts local and remote files side by side in one window. Connection tabs run across the top; two file panes fill the middle; a transfer drawer runs across the bottom. Every consequential action — trusting a host key, resolving a file conflict, uploading an edited file — is an explicit step, not a silent default.
+macSFTP puts two independent file panes side by side in one window. Each pane has its own tab bar and can open local folders, remote servers, or an empty launcher in any combination (`Local ↔ Remote`, `Local ↔ Local`, or `Remote ↔ Remote`). A compact top bar holds window controls and **Swap Active Tabs**; a shared transfer drawer runs across the bottom. Every consequential action — trusting a host key, resolving a file conflict, uploading an edited file — is an explicit step, not a silent default.
 
 | | |
 |---|---|
@@ -25,7 +25,7 @@ macSFTP puts local and remote files side by side in one window. Connection tabs 
 
 ### Connections
 
-- **Multiple tabs and windows** — each tab holds an independent connection
+- **Multiple windows and dual-pane tabs** — left and right panes each maintain an independent tab bar; tabs can be moved across panes (drag-and-drop, tab context menu, or **Move Tab to Opposite Pane**) or swapped (**Swap Active Tabs**) without disconnecting
 - **Saved profiles and ad-hoc connections** — one-off connections appear in Recent but are never persisted
 - **SSH config import** — prefill host, user, port, jump host, and proxy command from `~/.ssh/config` in one click
 - **Authentication** — password, keyboard-interactive, SSH agent, and private keys (Ed25519, ECDSA, RSA-SHA2 via AWS-LC)
@@ -34,16 +34,17 @@ macSFTP puts local and remote files side by side in one window. Connection tabs 
 
 ### File browsing
 
-- **Dual-pane layout** — back/forward history, breadcrumbs, and go-to-path in both panes
+- **Decoupled dual-pane layout** — open local folders or remote servers in either pane with independent back/forward history, breadcrumbs, and go-to-path
 - **Virtualized lists** — stays responsive at 10 000 entries
-- **Filtering, sorting, multi-select** — Finder-style type-select, per-pane hidden files (including macOS `UF_HIDDEN`)
+- **Filtering, sorting, multi-select** — Finder-style type-select, plus per-tab sorting and hidden-file visibility (including macOS `UF_HIDDEN`; Settings controls defaults for new tabs)
 - **File actions** — rename, new folder, delete, copy path; Show in Finder for local files
-- **Native context menus** — presented through AppKit
+- **Native context menus** — presented through AppKit for file lists, tabs, and text inputs
 
 ### Transfers
 
-- **Directory plans** — uploads and downloads modeled as plans with streamed progress
-- **Pipelined downloads** — 16 in-flight reads, 256 KiB chunks, up to 4 concurrent jobs per plan
+- **Four-way dual-pane transfers** — supports `Local ↔ Remote` uploads and downloads (in either left/right orientation), offline `Local ↔ Local` copies, and `Remote ↔ Remote` streaming relays (same-server or cross-server, bounded ≤ 8 MiB in memory without staging to local disk)
+- **Directory plans** — directory transfers modeled as plans with streamed progress
+- **Pipelined I/O** — 16 in-flight 256 KiB reads/writes, up to 8 concurrent jobs per plan and 12 globally (default 9 channels per physical SSH connection)
 - **Bastion-compatible** — adaptive per-connection channel concurrency and automatic `hardlink → rename` fallback for gateways that reject `hardlink@openssh.com`
 - **Conflict handling** — per-file decisions with "apply to all" scoped to the current plan; cancellation and retry at any stage
 - **Transfer drawer** — process-wide, shared across every window
@@ -55,11 +56,12 @@ macSFTP puts local and remote files side by side in one window. Connection tabs 
 - A `●` marker tracks unsaved copies; uploads are always an explicit action
 - **Upload Changes** checks live remote metadata first and offers a conflict decision when it detects a change
 - Per-glob editor rules and dirty-state tracking in the status bar
+- Sibling tabs connected to the same server show a read-only `Editing in another tab` indicator for files already open for editing elsewhere
 
 ### Interface
 
-- One Light and One Dark themes, following the system or pinned
-- Command palette (`⌘K`) for app-level actions
+- Light and Dark themes (macOS native palette, compatible with One Light / One Dark aliases), following the system or pinned
+- Command palette (`⌘⇧P`) for app-level actions
 - Full keyboard navigation — lists, modals, tabs, and Settings
 
 ---
@@ -79,8 +81,10 @@ Requires Rust (see `rust-toolchain.toml`) and Xcode Command Line Tools.
 
 ### Connect to a server
 
-1. Press `⌘T` to open a new connection tab.
-2. Click **Connect…** in the server pane.
+A fresh window opens with a local folder on the left and an empty launcher on the right. Either pane can connect to a server:
+
+1. Press `⌘T` (or click `+`) to open a new tab in the focused pane.
+2. Click **Connect…** in the launcher — or choose from **Recent Connections** or **Saved Connections**.
 3. Enter server details — or click **Import from SSH Config** to prefill from `~/.ssh/config`.
 4. Choose a sign-in method and connect.
 
@@ -90,15 +94,29 @@ The first connection to an unknown host shows the key type and SHA-256 fingerpri
 
 | Action | Key |
 |---|---|
-| New connection tab | `⌘T` |
-| Connect / disconnect | `⌘K` (command palette) |
-| Go to path | `⌘L` |
-| Toggle hidden files | `⌘⇧.` |
-| New folder | `⌘⇧N` |
-| Upload / download selected | `⌘⇧U` / `⌘⇧D` |
-| Open in editor | `↩` |
-| Upload Changes | `⌘⇧↩` |
-| Toggle transfer drawer | `⌘⇧T` |
+| New / close window | `⌘N` / `⌘⇧W` |
+| New / close tab (focused pane) | `⌘T` / `⌘W` |
+| Next / previous tab (focused pane) | `⌘⇧]` / `⌘⇧[` |
+| MRU tab switcher (focused pane) | `⌃Tab` |
+| Focus left / right pane | `⌘1` / `⌘2` |
+| Parent directory | `⌘↑` |
+| Back / forward | `⌘[` / `⌘]` |
+| Go to path | `⌘⇧G` |
+| Filter files | `⌘F` |
+| Toggle hidden files (active tab) | `⌘⇧.` |
+| Open / rename | `↩` / `F2` |
+| New folder / delete | `⌘⇧N` / `⌘⌫` |
+| Copy path | `⌘⇧C` |
+| Copy / paste across panes | `⌘C` / `⌘V` |
+| Upload / download selected (`Local ↔ Remote`) | `⌘U` / `⌘D` |
+| Upload edited file | `⌘⇧U` |
+| Cancel all transfers | `⌘.` |
+| Toggle transfer drawer | `⌘J` |
+| Refresh / reconnect | `⌘R` / `⌘⇧R` |
+| Command palette | `⌘⇧P` |
+| Settings | `⌘,` |
+
+Most commands also appear in the menu bar and command palette (`⌘⇧P`), including **Transfer to Opposite Pane**, **Move Tab to Opposite Pane**, and **Swap Active Tabs**.
 
 ---
 
@@ -112,7 +130,8 @@ macSFTP is organized as a Cargo workspace. The main crates:
 | `macsftp-core` | Business models and state machines (no GPUI, no russh) |
 | `macsftp-sftp` | `russh` / `russh-sftp` adapter, Tokio runtime, transfer engine |
 | `macsftp-ui` | Reusable GPUI components and theme |
-| `macsftp-storage` | Profiles, `known_hosts`, Keychain references |
+| `macsftp-native-menu` | Isolated macOS AppKit context menu presenter |
+| `macsftp-storage` | Profiles, `known_hosts`, Keychain references, session persistence |
 | `macsftp-platform` | macOS filesystem seam, `~/.ssh/config` parser |
 
 See [`docs/architecture.md`](docs/architecture.md) for the full design.
