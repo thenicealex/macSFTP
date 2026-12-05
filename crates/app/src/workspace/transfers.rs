@@ -48,11 +48,13 @@ impl crate::workspace::Workspace {
             remote_directory
         };
         let tab_id = tab.id;
+        let remote_connection_key = tab.connection_key.as_deref().cloned();
         let metadata_policy = cx.resources().config.config().metadata_policy.clone();
         let command = AppCommand::StartTransfer(macsftp_core::StartTransferCommand {
             tab_id,
             session_epoch,
             profile_id,
+            remote_connection_key,
             direction: macsftp_core::TransferDirection::Upload,
             sources: sources.into_iter().map(TransferEndpoint::Local).collect(),
             destination: TransferEndpoint::Remote(destination),
@@ -95,6 +97,7 @@ impl crate::workspace::Workspace {
             append_local_name(&local_directory, source)
         };
         let tab_id = tab.id;
+        let remote_connection_key = tab.connection_key.as_deref().cloned();
         let metadata_policy = cx.resources().config.config().metadata_policy.clone();
 
         // Download planning is per-source: the remote planner resolves a single
@@ -121,6 +124,7 @@ impl crate::workspace::Workspace {
                 tab_id,
                 session_epoch,
                 profile_id,
+                remote_connection_key: remote_connection_key.clone(),
                 direction: macsftp_core::TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(source)],
                 destination: TransferEndpoint::Local(destination),

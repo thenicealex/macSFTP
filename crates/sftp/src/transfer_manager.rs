@@ -48,7 +48,7 @@ pub(crate) trait TransferSessionSource: Send + Sync + 'static {
 }
 
 pub(crate) enum TransferManagerRequest {
-    Start(StartTransferCommand),
+    Start(Box<StartTransferCommand>),
     Cancel {
         transfer_id: TransferId,
         /// Plan the cancelled job belongs to, when the runtime knows it.
@@ -226,7 +226,7 @@ impl TransferManager {
     ) {
         match request {
             TransferManagerRequest::Start(command) => {
-                self.start_transfer(command, planning_tx).await;
+                self.start_transfer(*command, planning_tx).await;
             }
             TransferManagerRequest::Cancel {
                 transfer_id,
@@ -392,7 +392,7 @@ impl TransferManager {
                 let (responder, response) = oneshot::channel();
                 if request_tx
                     .send_async(RemoteSessionRequest::PlanRemoteDownload {
-                        command,
+                        command: Box::new(command),
                         plan_id,
                         created_at: root_job.created_at,
                         next_transfer_id,
@@ -1670,6 +1670,7 @@ mod tests {
             tab_id: TabId(1),
             session_epoch: 1,
             profile_id: macsftp_core::ProfileId(1),
+            remote_connection_key: None,
             direction: TransferDirection::Upload,
             sources: vec![TransferEndpoint::Local(LocalPath::new("/tmp/source"))],
             destination: TransferEndpoint::Remote(RemotePath::new("/remote/dest")),

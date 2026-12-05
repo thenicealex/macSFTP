@@ -94,7 +94,7 @@ pub enum RemoteSessionRequest {
         responder: oneshot::Sender<Arc<crate::pool::SharedConnection>>,
     },
     PlanRemoteDownload {
-        command: StartTransferCommand,
+        command: Box<StartTransferCommand>,
         plan_id: TransferPlanId,
         created_at: Timestamp,
         next_transfer_id: Arc<AtomicU64>,
@@ -265,7 +265,7 @@ impl RemoteSessionActor {
                     std::mem::drop(tokio::spawn(async move {
                         let jobs = plan_remote_download(
                             planning_sftp,
-                            command,
+                            *command,
                             plan_id,
                             created_at,
                             next_transfer_id,

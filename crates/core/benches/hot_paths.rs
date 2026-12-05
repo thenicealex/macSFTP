@@ -88,6 +88,7 @@ fn build_single_plan_store(child_count: usize, now: Timestamp) -> (TransferStore
             plan: TransferPlan {
                 id: plan_id,
                 root_job_id: root.id,
+                remote_connection_key: None,
                 source_root: root.source.clone(),
                 destination_root: root.destination.clone(),
                 state: TransferPlanState::Planning,
@@ -140,6 +141,7 @@ fn build_interleaved_two_plan_store(
                 plan: TransferPlan {
                     id: TransferPlanId(p),
                     root_job_id: root.id,
+                    remote_connection_key: None,
                     source_root: root.source.clone(),
                     destination_root: root.destination.clone(),
                     state: TransferPlanState::Planning,

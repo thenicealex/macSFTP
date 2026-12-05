@@ -204,6 +204,7 @@ fn start_transfer(
             tab_id: TAB,
             session_epoch: EPOCH,
             profile_id: ProfileId(1),
+            remote_connection_key: None,
             direction,
             sources: vec![source],
             destination,
@@ -1527,6 +1528,7 @@ async fn runtime_plans_and_executes_single_file_upload_and_download() {
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Upload,
                 sources: vec![TransferEndpoint::Local(macsftp_core::LocalPath::new(
                     upload_source.display().to_string(),
@@ -1554,6 +1556,7 @@ async fn runtime_plans_and_executes_single_file_upload_and_download() {
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     download_source.display().to_string(),
@@ -1632,6 +1635,7 @@ async fn runtime_directory_upload_survives_browsing_tab_close() {
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Upload,
                 sources: vec![TransferEndpoint::Local(macsftp_core::LocalPath::new(
                     source_root.display().to_string(),
@@ -1747,6 +1751,7 @@ async fn runtime_streams_and_executes_directory_download() {
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     source_root.display().to_string(),
@@ -1865,6 +1870,7 @@ async fn runtime_downloads_directory_with_in_tree_relative_symlinks_and_rejects_
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     source_root.display().to_string(),
@@ -1916,6 +1922,7 @@ async fn runtime_downloads_directory_with_in_tree_relative_symlinks_and_rejects_
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     escape_source_root.display().to_string(),
@@ -2025,6 +2032,7 @@ async fn runtime_downloads_multi_directory_tree_with_pipelined_planning() {
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     source_root.display().to_string(),
@@ -2140,6 +2148,7 @@ async fn remote_download_failure_after_progress_emits_plan_failure() {
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     source_root.display().to_string(),
@@ -2447,6 +2456,7 @@ async fn runtime_handles_in_flight_transfer_cancellation_and_temp_cleanup() {
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Upload,
                 sources: vec![TransferEndpoint::Local(macsftp_core::LocalPath::new(
                     source_file.display().to_string(),
@@ -2538,6 +2548,7 @@ async fn runtime_handles_in_flight_transfer_cancellation_and_temp_cleanup() {
                 tab_id: TAB,
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
+                remote_connection_key: None,
                 direction: TransferDirection::Upload,
                 sources: vec![TransferEndpoint::Local(macsftp_core::LocalPath::new(
                     small_source.display().to_string(),

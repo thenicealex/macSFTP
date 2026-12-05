@@ -42,6 +42,7 @@ fn sample_plan(plan_id: u64, root_job_id: u64) -> TransferPlanSnapshot {
         plan: TransferPlan {
             id: TransferPlanId(plan_id),
             root_job_id: TransferId(root_job_id),
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new(format!("/tmp/plan-{plan_id}"))),
             destination_root: TransferEndpoint::Remote(RemotePath::new(format!(
                 "/srv/plan-{plan_id}"

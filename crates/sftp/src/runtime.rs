@@ -964,7 +964,7 @@ async fn command_dispatch_loop(
 
             Ok(AppCommand::StartTransfer(command)) => {
                 if let Err(error) = transfer_manager_tx
-                    .send_async(TransferManagerRequest::Start(command))
+                    .send_async(TransferManagerRequest::Start(Box::new(command)))
                     .await
                 {
                     warn!(error = %error, "transfer start could not reach transfer manager");
@@ -1677,6 +1677,7 @@ mod tests {
                     tab_id: TabId(1),
                     session_epoch: 1,
                     profile_id: ProfileId(1),
+                    remote_connection_key: None,
                     direction: TransferDirection::Upload,
                     sources: vec![TransferEndpoint::Local(LocalPath::new(
                         fixture_path.display().to_string(),
@@ -1738,6 +1739,7 @@ mod tests {
                     tab_id: TabId(1),
                     session_epoch: 1,
                     profile_id: ProfileId(1),
+                    remote_connection_key: None,
                     direction: TransferDirection::Upload,
                     sources: vec![TransferEndpoint::Local(LocalPath::new(
                         fixture_path.display().to_string(),
@@ -1829,6 +1831,7 @@ mod tests {
                     tab_id: TabId(1),
                     session_epoch: 1,
                     profile_id: ProfileId(1),
+                    remote_connection_key: None,
                     direction: TransferDirection::Upload,
                     sources: vec![TransferEndpoint::Local(LocalPath::new(
                         fixture_path.display().to_string(),
@@ -1902,6 +1905,7 @@ mod tests {
                     tab_id: TabId(1),
                     session_epoch: 1,
                     profile_id: ProfileId(1),
+                    remote_connection_key: None,
                     direction: TransferDirection::Upload,
                     sources: vec![TransferEndpoint::Local(LocalPath::new(
                         fixture_path.display().to_string(),

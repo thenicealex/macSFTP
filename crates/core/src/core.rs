@@ -2168,7 +2168,8 @@ pub enum EntryPath {
     Remote(RemotePath),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FileSort {
     pub field: FileSortField,
     pub direction: SortDirection,
@@ -2185,7 +2186,8 @@ impl Default for FileSort {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FileSortField {
     Name,
     Kind,
@@ -2193,7 +2195,8 @@ pub enum FileSortField {
     ModifiedAt,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SortDirection {
     Ascending,
     Descending,
@@ -2535,6 +2538,7 @@ pub struct StartTransferCommand {
     pub tab_id: TabId,
     pub session_epoch: u64,
     pub profile_id: ProfileId,
+    pub remote_connection_key: Option<ConnectionKey>,
     pub direction: TransferDirection,
     pub sources: Vec<TransferEndpoint>,
     pub destination: TransferEndpoint,
@@ -3716,6 +3720,7 @@ impl TransferJob {
 pub struct TransferPlan {
     pub id: TransferPlanId,
     pub root_job_id: TransferId,
+    pub remote_connection_key: Option<ConnectionKey>,
     pub source_root: TransferEndpoint,
     pub destination_root: TransferEndpoint,
     pub state: TransferPlanState,
@@ -4434,6 +4439,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4506,6 +4512,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4563,6 +4570,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4659,6 +4667,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4729,6 +4738,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Queued,
@@ -4776,6 +4786,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Queued,
@@ -4851,6 +4862,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -4947,6 +4959,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -5051,6 +5064,7 @@ mod tests {
                 plan: super::TransferPlan {
                     id: plan_1_id,
                     root_job_id: root_1.id,
+                    remote_connection_key: None,
                     source_root: root_1.source.clone(),
                     destination_root: root_1.destination.clone(),
                     state: super::TransferPlanState::Planning,
@@ -5099,6 +5113,7 @@ mod tests {
                 plan: super::TransferPlan {
                     id: plan_2_id,
                     root_job_id: root_2.id,
+                    remote_connection_key: None,
                     source_root: root_2.source.clone(),
                     destination_root: root_2.destination.clone(),
                     state: super::TransferPlanState::Planning,
@@ -5188,6 +5203,7 @@ mod tests {
                 plan: super::TransferPlan {
                     id: plan_1_id,
                     root_job_id: root_1.id,
+                    remote_connection_key: None,
                     source_root: root_1.source.clone(),
                     destination_root: root_1.destination.clone(),
                     state: super::TransferPlanState::Planning,
@@ -5219,6 +5235,7 @@ mod tests {
                 plan: super::TransferPlan {
                     id: plan_2_id,
                     root_job_id: root_2.id,
+                    remote_connection_key: None,
                     source_root: root_2.source.clone(),
                     destination_root: root_2.destination.clone(),
                     state: super::TransferPlanState::Planning,
@@ -5283,6 +5300,7 @@ mod tests {
         let plan = super::TransferPlan {
             id: plan_id,
             root_job_id: root_job.id,
+            remote_connection_key: None,
             source_root: root_job.source.clone(),
             destination_root: root_job.destination.clone(),
             state: super::TransferPlanState::Planning,
@@ -6426,6 +6444,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(1),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
                 state: TransferPlanState::Completed,
@@ -6483,6 +6502,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(9),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
                 state: TransferPlanState::Queued,
@@ -6772,6 +6792,7 @@ mod tests {
         store.plans.push(super::TransferPlan {
             id: plan_id,
             root_job_id: TransferId(1),
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
             destination_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
             state: super::TransferPlanState::Queued,
@@ -6845,6 +6866,7 @@ mod tests {
         store.plans.push(super::TransferPlan {
             id: plan_id,
             root_job_id: TransferId(1),
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
             destination_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
             state: super::TransferPlanState::Queued,
@@ -6879,5 +6901,75 @@ mod tests {
             elapsed < std::time::Duration::from_millis(500),
             "cancelling {CHILDREN} children took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn file_sort_serde_round_trip_and_defaults() {
+        let sort = super::FileSort {
+            field: super::FileSortField::ModifiedAt,
+            direction: super::SortDirection::Descending,
+            directories_first: false,
+        };
+        let json = serde_json::to_string(&sort).expect("FileSort must serialize");
+        assert!(
+            json.contains("\"modified_at\"") && json.contains("\"descending\""),
+            "enum variants must use snake_case: {json}"
+        );
+        let decoded: super::FileSort =
+            serde_json::from_str(&json).expect("FileSort must deserialize");
+        assert_eq!(decoded, sort);
+
+        let from_empty: super::FileSort =
+            serde_json::from_str("{}").expect("empty object must use FileSort::default()");
+        assert_eq!(from_empty, super::FileSort::default());
+
+        let partial: super::FileSort =
+            serde_json::from_str(r#"{"field":"size"}"#).expect("partial object must fill defaults");
+        assert_eq!(
+            partial,
+            super::FileSort {
+                field: super::FileSortField::Size,
+                direction: super::SortDirection::Ascending,
+                directories_first: true,
+            }
+        );
+    }
+
+    #[test]
+    fn transfer_store_preserves_plan_remote_connection_key() {
+        let now = Timestamp::from_secs_since_epoch(100);
+        let plan_id = TransferPlanId(77);
+        let key = sample_connection_key();
+        let root_job = super::TransferJob {
+            id: TransferId(77),
+            direction: super::TransferDirection::Upload,
+            source: TransferEndpoint::Local(LocalPath::new("/tmp/a.txt")),
+            destination: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+            state: super::TransferState::Planning,
+            metadata_policy: super::MetadataPolicy::default(),
+            conflict_policy: super::ConflictPolicy::default(),
+            warnings: Vec::new(),
+            created_at: now,
+        };
+        let plan = super::TransferPlan {
+            id: plan_id,
+            root_job_id: root_job.id,
+            remote_connection_key: Some(key.clone()),
+            source_root: root_job.source.clone(),
+            destination_root: root_job.destination.clone(),
+            state: super::TransferPlanState::Planning,
+            planned_count: 0,
+            total_bytes: None,
+            child_jobs: Vec::new(),
+            conflict_policy: super::ConflictPolicy::default(),
+        };
+        let mut store = super::TransferStore::default();
+        store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(super::TransferPlanSnapshot { plan, root_job })),
+            now,
+        );
+
+        let stored = store.find_plan(plan_id).expect("plan must be stored");
+        assert_eq!(stored.remote_connection_key, Some(key));
     }
 }

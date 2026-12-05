@@ -8021,6 +8021,7 @@ fn completed_child_jobs_finalize_root_plan(cx: &mut TestAppContext) {
         let plan = macsftp_core::TransferPlan {
             id: plan_id,
             root_job_id,
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new("/tmp/src")),
             destination_root: TransferEndpoint::Remote(RemotePath::new("/tmp/dest")),
             state: TransferPlanState::Planning,
@@ -8073,6 +8074,7 @@ fn completed_child_jobs_finalize_root_plan(cx: &mut TestAppContext) {
         let plan = macsftp_core::TransferPlan {
             id: plan_id,
             root_job_id,
+            remote_connection_key: None,
             source_root: TransferEndpoint::Local(LocalPath::new("/tmp/src2")),
             destination_root: TransferEndpoint::Remote(RemotePath::new("/tmp/dest2")),
             state: TransferPlanState::Planning,
@@ -11175,6 +11177,7 @@ fn seed_finished_transfer(
     let plan = TransferPlan {
         id: TransferPlanId(id.0),
         root_job_id: id,
+        remote_connection_key: None,
         source_root: job.source.clone(),
         destination_root: job.destination.clone(),
         state: TransferPlanState::Queued,
@@ -11867,6 +11870,7 @@ fn a_long_transfer_section_pages_its_rows(cx: &mut TestAppContext) {
             let plan = TransferPlan {
                 id: macsftp_core::TransferPlanId(id.0),
                 root_job_id: id,
+                remote_connection_key: None,
                 source_root: job.source.clone(),
                 destination_root: job.destination.clone(),
                 state: TransferPlanState::Queued,
@@ -11989,6 +11993,7 @@ fn cancel_all_transfers_is_reachable_from_chord_menu_and_palette(cx: &mut TestAp
         let plan = macsftp_core::TransferPlan {
             id: macsftp_core::TransferPlanId(id.0),
             root_job_id: id,
+            remote_connection_key: None,
             source_root: job.source.clone(),
             destination_root: job.destination.clone(),
             state: macsftp_core::TransferPlanState::Queued,
@@ -12053,6 +12058,7 @@ fn retry_failed_transfers_dispatches_only_retryable_visible_jobs(cx: &mut TestAp
         let plan = macsftp_core::TransferPlan {
             id: macsftp_core::TransferPlanId(id),
             root_job_id: TransferId(id),
+            remote_connection_key: None,
             source_root: job.source.clone(),
             destination_root: job.destination.clone(),
             state: plan_state,

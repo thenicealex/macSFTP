@@ -866,14 +866,16 @@ impl crate::workspace::Workspace {
         &mut self,
         local_directories: &[LocalPath],
         remote_directories: &[RemotePath],
+        remote_connection_key: Option<&macsftp_core::ConnectionKey>,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Every tab, not just the active one: a tab in the background can be
         // showing the folder that received the files, and returning to a stale
         // listing after a transfer finished is exactly the confusion this
-        // reload exists to prevent. The comparison is two path reads per tab,
-        // and a tab that does not match costs nothing else.
+        // reload exists to prevent. Remote reloads are scoped by the plan's
+        // `remote_connection_key` when present so an upload to Server A never
+        // refreshes a Server B tab that happens to display the same path.
         let matches: Vec<(TabId, Option<LocalPath>, Option<RemotePath>, bool)> = self
             .state
             .tabs
@@ -885,11 +887,18 @@ impl crate::workspace::Workspace {
                     .path
                     .clone()
                     .filter(|path| local_directories.contains(path));
-                let remote = tab
-                    .remote
-                    .path
-                    .clone()
-                    .filter(|path| remote_directories.contains(path));
+                let remote_connection_matches = match remote_connection_key {
+                    Some(plan_key) => tab.connection_key.as_deref() == Some(plan_key),
+                    None => true,
+                };
+                let remote = if remote_connection_matches {
+                    tab.remote
+                        .path
+                        .clone()
+                        .filter(|path| remote_directories.contains(path))
+                } else {
+                    None
+                };
                 let connected = matches!(tab.connection, ConnectionState::Connected { .. });
                 (tab.id, local, remote, connected)
             })

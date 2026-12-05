@@ -104,6 +104,7 @@ pub fn new_plan(
     let plan = TransferPlan {
         id: plan_id,
         root_job_id,
+        remote_connection_key: command.remote_connection_key.clone(),
         source_root: source_root.clone(),
         destination_root: command.destination.clone(),
         state: TransferPlanState::Planning,
@@ -463,6 +464,14 @@ mod tests {
             tab_id: macsftp_core::TabId(1),
             session_epoch: 1,
             profile_id: ProfileId(1),
+            remote_connection_key: Some(macsftp_core::ConnectionKey {
+                host: "planner.example.com".to_string(),
+                port: 22,
+                username: "alice".to_string(),
+                identity: macsftp_core::ConnectionPoolIdentity::Ephemeral(macsftp_core::SessionId(
+                    1,
+                )),
+            }),
             direction: TransferDirection::Upload,
             sources: vec![TransferEndpoint::Local(source)],
             destination: TransferEndpoint::Remote(macsftp_core::RemotePath::new(destination)),
@@ -490,6 +499,7 @@ mod tests {
             macsftp_core::Timestamp::from_secs_since_epoch(1),
         );
         assert_eq!(plan.planned_count, 0);
+        assert_eq!(plan.remote_connection_key, command.remote_connection_key);
         let (event_tx, event_rx) = flume::bounded(8);
         let planned = plan_local_upload(
             command,
@@ -687,6 +697,7 @@ mod tests {
             tab_id: macsftp_core::TabId(1),
             session_epoch: 1,
             profile_id: ProfileId(1),
+            remote_connection_key: None,
             direction: TransferDirection::Upload,
             sources: vec![
                 TransferEndpoint::Local(LocalPath::new(ok_file.display().to_string())),
@@ -763,6 +774,7 @@ mod tests {
             tab_id: macsftp_core::TabId(1),
             session_epoch: 1,
             profile_id: ProfileId(1),
+            remote_connection_key: None,
             direction: TransferDirection::Upload,
             sources: vec![TransferEndpoint::Local(LocalPath::new(
                 fixture_root.display().to_string(),

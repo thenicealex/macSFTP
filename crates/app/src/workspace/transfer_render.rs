@@ -924,6 +924,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(1),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp/file.txt")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/file.txt")),
                 state: plan_state,
@@ -1023,6 +1024,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(1),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp/dir")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/dir")),
                 state: TransferPlanState::Completed,
@@ -1055,6 +1057,7 @@ mod tests {
             plans: vec![TransferPlan {
                 id: TransferPlanId(1),
                 root_job_id: TransferId(1),
+                remote_connection_key: None,
                 source_root: TransferEndpoint::Local(LocalPath::new("/tmp/dir")),
                 destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/dir")),
                 state: TransferPlanState::Planning,
