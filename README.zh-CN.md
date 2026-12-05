@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md) | [한국어](README.ko.md)
 
-使用 Rust 构建的原生 macOS SFTP 客户端。macSFTP 把本地和远端文件放在同一个窗口里：顶部是连接标签页，中间是左右两个文件面板，底部是传输抽屉。界面由 GPUI 与 GPUI Base 绘制，SSH 和 SFTP 通过 `russh`、`russh-sftp` 在 Tokio 上运行。
+使用 Rust 构建的原生 macOS SFTP 客户端。macSFTP 在同一个窗口中并排放置两个独立的文件面板：左右两栏各自拥有独立标签栏，每栏均可自由打开本地目录、远端服务器或空启动器（支持 `Local ↔ Remote`、`Local ↔ Local` 与 `Remote ↔ Remote` 任意组合）；顶部是极简窗口栏（含 **Swap Active Tabs**），底部是全局传输抽屉。界面由 GPUI 与 GPUI Base 绘制，SSH 和 SFTP 通过 `russh`、`russh-sftp` 在 Tokio 上运行。
 
 macSFTP 仍处于预发布阶段。它可以构建未签名的应用包供本地使用，公开发布只提供源码。Developer ID 签名、公证、自动更新以及 SFTP 之外的协议都不在当前范围内。
 
@@ -26,8 +26,9 @@ macSFTP 仍处于预发布阶段。它可以构建未签名的应用包供本地
 
 **连接与安全**
 
-- 多窗口，每个窗口拥有独立的连接标签页
+- 多窗口，每个窗口的左右双栏各自拥有独立标签栏；支持跨栏拖拽、右键菜单（**Move Tab to Opposite Pane**）或 **Swap Active Tabs** 重排标签页且不断开连接
 - 已保存的连接配置，以及不会进入配置列表的临时连接
+- 按需从 `~/.ssh/config` 一键预填连接表单或导入为已保存配置
 - 密码、多轮 keyboard-interactive、SSH agent 和私钥认证
 - 支持 Ed25519、ECDSA 与 RSA-SHA2 客户端密钥；RSA 直接签名使用 AWS-LC
 - 已保存配置的单跳 jump host，以及显式配置的 OpenSSH 风格 `ProxyCommand`
@@ -37,16 +38,17 @@ macSFTP 仍处于预发布阶段。它可以构建未签名的应用包供本地
 
 **文件浏览**
 
-- 本地与远端面板，支持前进/后退历史、面包屑与路径跳转
+- 解耦双栏布局：左右任意一栏均可独立打开本地或远端标签页，支持前进/后退历史、面包屑与路径跳转
 - 虚拟化文件列表，1 万条记录下仍保持响应
-- 筛选、排序、多选、Finder 式键入跳转，以及本地/远端独立隐藏文件开关（本地同时识别 macOS `UF_HIDDEN` 隐藏项）
+- 筛选、多选、Finder 式键入跳转，以及每标签页独立的排序与隐藏文件显示（Settings 中配置新建标签页的默认值；本地同时识别 macOS `UF_HIDDEN` 隐藏项）
 - 重命名、新建文件夹、删除、复制路径；本地文件还可「在 Finder 中显示」
-- 文件列表与输入框的右键菜单由原生 AppKit 菜单呈现
+- 文件列表、标签页与输入框的右键菜单由原生 AppKit 菜单呈现
 
 **传输**
 
-- 目录上传/下载以 plan 建模，并流式发布进度
-- 流水线下载：16 个在途读取请求、256 KiB 分块，每个 plan 最多 4 个并发任务，全局最多 6 个
+- 四向双栏传输：支持任意左右方向的 `Local ↔ Remote` 上传/下载、离线 `Local ↔ Local` 本地复制，以及 `Remote ↔ Remote` 本机流式中转（支持同服或跨服，有界内存 ≤ 8 MiB，不落本地临时盘）
+- 目录传输以 plan 建模，并流式发布进度
+- 流水线读写：16 个在途 256 KiB 请求，每个 plan 最多 8 个并发任务，全局最多 12 个（每条物理连接默认上限 9 条通道）；自适应通道并发，并针对拒绝 `hardlink@openssh.com` 的堡垒机自动回退 `hardlink → rename`
 - 冲突处理支持按 plan 生效的「全部应用」、取消与重试
 - 进程级传输队列，所有窗口共享同一个传输抽屉
 - 元数据保留失败以警告呈现，已传输的数据仍视为成功
@@ -59,19 +61,20 @@ macSFTP 仍处于预发布阶段。它可以构建未签名的应用包供本地
 - 明确执行 **Upload Changes**，上传前先读取实时远端元数据
 - 远端发生变化时进入冲突决策，可执行 **Compare Changes…**
 - 支持按通配符/扩展名指定编辑器，状态栏显示编辑状态
+- 多标签页连接同一服务器时，兄弟标签页会为已在其他标签页编辑的文件显示只读 `Editing in another tab` 提示
 
 **界面**
 
-- One Light 与 One Dark 两套主题，可跟随系统或固定指定
-- 命令面板覆盖应用级操作；窗口与应用生命周期命令保留在标准菜单位置
+- 深色与浅色两套主题（macOS 原生风格，兼容 One Dark / One Light 别名），可跟随系统或固定指定
+- 命令面板（`⌘⇧P`）覆盖应用级操作；窗口与应用生命周期命令保留在标准菜单位置
 - 文件列表、modal、标签页与设置均可用键盘操作
 - 传输进度、错误与空态都会说明下一步该做什么
 
 ## 连接服务器
 
-按 `⌘T` 新建连接标签页，然后在服务器面板点击 **Connect…**，填写服务器、端口、用户名与登录方式。选择 **Enter Details** 时，连接保持临时状态：不会保存为配置，也不会保存凭据，但该端点会出现在 Recent Connections 中。若要将其保存为配置，请选择已有配置或打开 **Manage Connections…**；连接配置在 **Settings → Saved Connections** 中创建和编辑。
+新窗口默认左栏打开本地目录，右栏打开空标签页启动器，任意一栏都可以连接服务器。按 `⌘T`（或点击标签栏的 `+`）在当前聚焦栏新建空标签页，点击 **Connect…**（或直接选择 **Recent Connections** / **Saved Connections**），填写服务器、端口、用户名与登录方式，或点击 **Import from SSH Config** 从 `~/.ssh/config` 预填。选择 **Enter Details** 时，连接保持临时状态：不会保存为配置，也不会保存凭据，但该端点会出现在 Recent Connections 中。若要将其保存为配置，请选择已有配置或打开 **Manage Connections…**；连接配置在 **Settings → Saved Connections** 中创建和编辑。
 
-成功连接后会记录在服务器面板的 **Recent Connections** 列表中（最多 6 条），包含显示名称、`user@host:port` 与上次的远端目录。若对应的已保存配置仍有可用凭据，选择后会直接重连；否则会打开已预填的 Connect 表单。
+成功连接后会记录在空启动器与未连接面板的 **Recent Connections** 列表中（最多 6 条），包含显示名称、`user@host:port` 与上次的远端目录。若对应的已保存配置仍有可用凭据，选择后会直接重连；否则会打开已预填的 Connect 表单。
 
 首次连接未知主机时会显示服务器地址、key 类型、SHA-256 指纹，以及将要写入的 `known_hosts` 位置。主操作 **Trust and Save** 需要用户明确决定；若主机 key 与已保存的不一致，连接会被阻断。
 
@@ -80,26 +83,28 @@ macSFTP 仍处于预发布阶段。它可以构建未签名的应用包供本地
 | 快捷键 | 操作 |
 | --- | --- |
 | `⌘N` / `⌘⇧W` | 新建窗口 / 关闭窗口 |
-| `⌘T` / `⌘W` | 新建连接标签页 / 关闭标签页 |
-| `⌘⇧]` / `⌘⇧[` | 下一个 / 上一个标签页 |
-| `⌃Tab` | 标签页切换器，按最近使用排序 |
-| `⌘1` / `⌘2` | 聚焦本地 / 服务器面板 |
+| `⌘T` / `⌘W` | 新建标签页 / 关闭标签页（当前聚焦栏） |
+| `⌘⇧]` / `⌘⇧[` | 下一个 / 上一个标签页（当前聚焦栏） |
+| `⌃Tab` | 标签页切换器，按最近使用排序（当前聚焦栏） |
+| `⌘1` / `⌘2` | 聚焦左侧 / 右侧面板 |
 | `⌘↑` | 返回上级目录 |
 | `⌘[` / `⌘]` | 后退 / 前进 |
 | `⌘⇧G` | 跳转到路径 |
 | `⌘F` | 筛选文件 |
-| `⌘⇧.` | 切换当前面板隐藏文件显示 |
+| `⌘⇧.` | 切换当前活动标签页的隐藏文件显示 |
 | `↩` / `F2` | 打开 / 重命名 |
 | `⌘⇧N` / `⌘⌫` | 新建文件夹 / 删除 |
 | `⌘⇧C` | 复制路径 |
-| `⌘U` / `⌘D` | 上传 / 下载选中项 |
+| `⌘C` / `⌘V` | 跨栏复制与粘贴（上传、下载、本地复制或远端流式中转） |
+| `⌘U` / `⌘D` | 上传 / 下载选中项（`Local ↔ Remote` 组合） |
 | `⌘⇧U` | 上传已编辑文件 |
+| `⌘.` | 取消全部传输 |
 | `⌘J` | 显示传输抽屉 |
 | `⌘R` / `⌘⇧R` | 刷新 / 重新连接 |
 | `⌘⇧P` | 命令面板 |
 | `⌘,` | 设置 |
 
-多数命令同时提供菜单栏项；命令面板（`⌘⇧P`）可搜索当前窗口的应用级操作。
+多数命令同时提供菜单栏项；命令面板（`⌘⇧P`）可搜索当前窗口的应用级操作，包括 **Transfer to Opposite Pane**、**Move Tab to Opposite Pane** 与 **Swap Active Tabs**。
 
 ## 远端编辑流程
 
@@ -146,7 +151,7 @@ cargo deny --locked check advisories bans licenses sources
 | `~/Library/Application Support/macSFTP/config.json` | 偏好设置 |
 | `~/Library/Application Support/macSFTP/profiles.json` | 已保存的连接配置，不含敏感值 |
 | `~/Library/Application Support/macSFTP/known_hosts` | 你已信任的 host key |
-| `~/Library/Application Support/macSFTP/session.json` | 窗口与标签页恢复信息 |
+| `~/Library/Application Support/macSFTP/session.json` | 窗口布局与左右双栏标签页恢复信息（v3） |
 | `~/Library/Application Support/macSFTP/recents.json` | 最近连接目标 |
 | `~/Library/Application Support/macSFTP/edits/` | 远端编辑使用的临时副本 |
 | `~/Library/Application Support/macSFTP/residual_temp.json` | 中断的传输遗留的临时文件记录 |
@@ -162,7 +167,7 @@ Workspace 按职责拆分：
 | --- | --- |
 | `macsftp-core` | 纯模型与状态机 |
 | `macsftp-ui` | 项目风格的 GPUI Base 控件、主题与表现层 |
-| `macsftp-native-menu` | 隔离的 macOS AppKit 菜单呈现器，服务输入框与文件面板右键菜单 |
+| `macsftp-native-menu` | 隔离的 macOS AppKit 菜单呈现器，服务输入框、文件面板与标签页右键菜单 |
 | `macsftp-app` | 窗口、Action、UI 状态与事件协调 |
 | `macsftp-sftp` | Tokio runtime、russh adapter、会话与传输 |
 | `macsftp-storage` | 连接配置、known hosts、Keychain 引用与迁移 |

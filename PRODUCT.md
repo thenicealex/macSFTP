@@ -24,7 +24,7 @@ A keyboard-friendly, dual-pane Mac workspace for working with files over SFTP. I
 
 The primary surface is a native desktop application built with Rust and GPUI (macOS 13+, arm64). The repository also contains a separate product website (`website/`).
 
-Users can work in multiple windows and connection tabs, use saved profiles or temporary connections, and manage files on either side of the workspace. Directory uploads and downloads report progress in a transfer drawer shared across windows.
+Users can work in multiple windows with independent left and right pane tab bars, open local folders or remote servers in either pane, rearrange or swap tabs across panes without disconnecting, and use saved profiles or temporary connections. Transfers across any active pane pair (`Local ↔ Remote` uploads/downloads, offline `Local ↔ Local` copies, and bounded-memory `Remote ↔ Remote` streaming relays) report progress in a transfer drawer shared across windows.
 
 Remote editing uses an external editor and a temporary local copy. Saving that copy does not upload it: the user explicitly starts the upload. The app checks current remote metadata before uploading and offers a conflict decision when it detects a change. Closing the tab or window ends the edit session and removes its temporary directory.
 
@@ -33,7 +33,7 @@ Remote editing uses an external editor and a temporary local copy. Saving that c
 - SFTP is the supported file-transfer protocol. Other protocols, a built-in terminal, and directory sync are outside the current scope.
 - Authentication supports passwords, keyboard-interactive prompts, SSH agent, and private keys. Connections can use saved-profile jump hosts or an explicitly configured ProxyCommand.
 - Passwords and private-key passphrases are stored in macOS Keychain, with only short-lived copies in memory. Unknown host keys require an explicit decision; a changed host key blocks the connection.
-- File and directory transfers support progress, conflict decisions, cancellation, and retry. Applying a conflict choice to all is scoped to the current transfer plan. Symlinks are copied as links, and metadata preservation failures are surfaced as warnings when the data transfer succeeds.
+- File and directory transfers cover `Local ↔ Remote` uploads and downloads (in either pane orientation), offline `Local ↔ Local` copies, and client-relayed `Remote ↔ Remote` streaming transfers (without staging to local disk), with streamed progress, conflict decisions, cancellation, and retry. Applying a conflict choice to all is scoped to the current transfer plan. Symlinks are copied as links, and metadata preservation failures are surfaced as warnings when the data transfer succeeds.
 - Transfers already queued are independent of a browsing tab, but transfers do not continue after the app quits or resume after relaunch.
 - Remote-edit conflict checks use file size and whole-second modification time; they can miss same-size changes made within the same second.
 - The project is pre-release. Local app bundles are unsigned; the README describes public releases as source only. Developer ID signing, notarization, and automatic updates are outside the current scope.
