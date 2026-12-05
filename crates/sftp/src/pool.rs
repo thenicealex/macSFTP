@@ -421,17 +421,26 @@ impl ConnectionManager {
             }
             .await;
 
-            if let Ok(shared) = &result {
-                if manager.mark_connected(&key_clone, attempt, shared.clone()) {
+            match &result {
+                Ok(shared) => {
+                    if manager.mark_connected(&key_clone, attempt, shared.clone()) {
+                        guard.completed = true;
+                    } else {
+                        warn!(
+                            target: "macsftp_sftp::connection",
+                            host = settings.host.as_str(),
+                            port = settings.port,
+                            attempt,
+                            "discarding the result of a superseded connection attempt"
+                        );
+                    }
+                }
+                Err(_) => {
+                    // Remove the `Connecting` entry before broadcasting the
+                    // failure so no concurrent caller can `resubscribe()` after
+                    // `tx.send()` and observe `RecvError::Closed`.
+                    manager.abandon_attempt(&key_clone, attempt);
                     guard.completed = true;
-                } else {
-                    warn!(
-                        target: "macsftp_sftp::connection",
-                        host = settings.host.as_str(),
-                        port = settings.port,
-                        attempt,
-                        "discarding the result of a superseded connection attempt"
-                    );
                 }
             }
             let _ = tx.send(result);

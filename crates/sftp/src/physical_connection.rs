@@ -10,10 +10,10 @@ use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RSA_PKCS1_SHA512, RsaKeyPair};
 use crypto_bigint::{BoxedUint, CheckedSub, NonZero};
 use der::asn1::UintRef;
 use macsftp_core::{
-    AppEvent, AuthCredential, AuthFailure, ConnectionSettings, ErrorCode, HostKeyMismatch,
-    HostKeyPrompt, KeyboardInteractivePrompt, KeyboardInteractivePromptField,
+    AppEvent, AuthCredential, AuthFailure, ConnectionSettings, DisconnectReason, ErrorCode,
+    HostKeyMismatch, HostKeyPrompt, KeyboardInteractivePrompt, KeyboardInteractivePromptField,
     KeyboardInteractiveRequestId, RemoteEventScope, RemoteScoped, ResolvedConnectionRoute,
-    TrustDecision, TrustRequestId, UserFacingError,
+    TabDisconnected, TrustDecision, TrustRequestId, UserFacingError,
 };
 use pkcs1::RsaPrivateKey as Pkcs1RsaPrivateKey;
 use russh::Signer;
@@ -63,6 +63,47 @@ pub enum ConnectFailure {
     TrustTimeout,
     AuthFailed(AuthFailure),
     Connection(UserFacingError),
+}
+
+impl ConnectFailure {
+    /// Translate a scope-free physical connection failure into the terminal
+    /// lifecycle event for one logical waiter.
+    ///
+    /// Every waiter on a pooled handshake calls this with its own
+    /// authoritative `RemoteEventScope`, guaranteeing that no variant is
+    /// emitted only to the leader or dropped for secondary waiting tabs.
+    pub fn to_app_event(&self, scope: &RemoteEventScope) -> AppEvent {
+        match self {
+            Self::HostKeyMismatch(details) => {
+                host_key_mismatch_event(scope.clone(), details.clone())
+            }
+            Self::TrustRejected => AppEvent::TabDisconnected(RemoteScoped::new(
+                scope.clone(),
+                TabDisconnected {
+                    reason: DisconnectReason::UserRequested,
+                },
+            )),
+            Self::TrustTimeout => AppEvent::TabDisconnected(RemoteScoped::new(
+                scope.clone(),
+                TabDisconnected {
+                    reason: DisconnectReason::Error(UserFacingError::new(
+                        ErrorCode::Unknown,
+                        "Trust prompt timed out",
+                        "You did not respond to the host key prompt in time.",
+                    )),
+                },
+            )),
+            Self::AuthFailed(failure) => {
+                AppEvent::AuthFailed(RemoteScoped::new(scope.clone(), failure.clone()))
+            }
+            Self::Connection(error) => AppEvent::TabDisconnected(RemoteScoped::new(
+                scope.clone(),
+                TabDisconnected {
+                    reason: DisconnectReason::Error(error.clone()),
+                },
+            )),
+        }
+    }
 }
 
 pub struct ClientHandler {
@@ -851,26 +892,6 @@ async fn authenticate_rsa_private_key(
     })
 }
 
-async fn emit_auth_failure(
-    scope: &RemoteEventScope,
-    event_tx: &flume::Sender<AppEvent>,
-    reason: UserFacingError,
-) -> ConnectFailure {
-    let failure = AuthFailure {
-        reason: reason.clone(),
-    };
-    if let Err(send_error) = event_tx
-        .send_async(AppEvent::AuthFailed(RemoteScoped::new(
-            scope.clone(),
-            failure.clone(),
-        )))
-        .await
-    {
-        warn!(error = %send_error, "authentication failure event dropped");
-    }
-    ConnectFailure::AuthFailed(failure)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn authenticate_keyboard_interactive(
     handle: &mut client::Handle<ClientHandler>,
@@ -946,7 +967,7 @@ async fn authenticate_keyboard_interactive(
                         "Sign-In Unavailable",
                         "The server’s sign-in prompts couldn’t be displayed.",
                     );
-                    return Err(emit_auth_failure(scope, event_tx, reason).await);
+                    return Err(ConnectFailure::AuthFailed(AuthFailure { reason }));
                 }
                 if let Some(deadline) = attempt_deadline {
                     deadline.extend(Duration::from_secs(120));
@@ -960,7 +981,7 @@ async fn authenticate_keyboard_interactive(
                             "Sign-In Cancelled",
                             "Sign-in was cancelled.",
                         );
-                        return Err(emit_auth_failure(scope, event_tx, reason).await);
+                        return Err(ConnectFailure::AuthFailed(AuthFailure { reason }));
                     }
                     Err(_) => {
                         registry.cancel(request_id);
@@ -969,7 +990,7 @@ async fn authenticate_keyboard_interactive(
                             "Sign-In Timed Out",
                             "The server’s prompts weren’t answered in time. Reconnect to try again.",
                         );
-                        return Err(emit_auth_failure(scope, event_tx, reason).await);
+                        return Err(ConnectFailure::AuthFailed(AuthFailure { reason }));
                     }
                 };
                 if response.responses.len() != prompt_count {
@@ -978,7 +999,7 @@ async fn authenticate_keyboard_interactive(
                         "Answers Don’t Match",
                         "Provide one answer for each server prompt.",
                     );
-                    return Err(emit_auth_failure(scope, event_tx, reason).await);
+                    return Err(ConnectFailure::AuthFailed(AuthFailure { reason }));
                 }
                 bounded_handshake(
                     handshake_timeout,
@@ -1205,26 +1226,11 @@ async fn authenticate(
                         "Key Couldn’t Open",
                         "The key file couldn’t be read or unlocked.",
                     );
-                    let _ = event_tx
-                        .send_async(AppEvent::AuthFailed(RemoteScoped::new(
-                            scope.clone(),
-                            AuthFailure {
-                                reason: reason.clone(),
-                            },
-                        )))
-                        .await;
                     return Err(ConnectFailure::AuthFailed(AuthFailure { reason }));
                 }
             };
             if matches!(key.algorithm(), Algorithm::Rsa { .. }) {
-                match authenticate_rsa_private_key(handle, settings, &key, handshake_timeout).await
-                {
-                    Ok(result) => result,
-                    Err(ConnectFailure::AuthFailed(failure)) => {
-                        return Err(emit_auth_failure(scope, event_tx, failure.reason).await);
-                    }
-                    Err(other) => return Err(other),
-                }
+                authenticate_rsa_private_key(handle, settings, &key, handshake_timeout).await?
             } else {
                 bounded_handshake(
                     handshake_timeout,
@@ -1259,20 +1265,8 @@ async fn authenticate(
             .await?
         }
         AuthCredential::SshAgent { socket_path } => {
-            match authenticate_ssh_agent(
-                handle,
-                settings,
-                socket_path.as_deref(),
-                handshake_timeout,
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(ConnectFailure::AuthFailed(failure)) => {
-                    return Err(emit_auth_failure(scope, event_tx, failure.reason).await);
-                }
-                Err(other) => return Err(other),
-            }
+            authenticate_ssh_agent(handle, settings, socket_path.as_deref(), handshake_timeout)
+                .await?
         }
     };
 
@@ -1328,14 +1322,6 @@ async fn authenticate(
                 method,
                 "authentication rejected by server"
             );
-            let _ = event_tx
-                .send_async(AppEvent::AuthFailed(RemoteScoped::new(
-                    scope.clone(),
-                    AuthFailure {
-                        reason: reason.clone(),
-                    },
-                )))
-                .await;
             Err(ConnectFailure::AuthFailed(AuthFailure { reason }))
         }
     }

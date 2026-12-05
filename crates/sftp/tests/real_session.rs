@@ -103,13 +103,24 @@ fn spawn_actor_with_route(
 
     let actor_cancel = cancel.clone();
     tokio::spawn(async move {
-        if let Ok(Ok(shared)) = connect_rx.recv().await
-            && let Ok(channel) = shared.handle.channel_open_session().await
-            && channel.request_subsystem(true, "sftp").await.is_ok()
-            && let Ok(sftp) = russh_sftp::client::SftpSession::new(channel.into_stream()).await
-        {
-            let actor = RemoteSessionActor::new(TAB, SESSION, EPOCH, shared, sftp, event_tx);
-            actor.run(actor_cancel, request_rx).await;
+        match connect_rx.recv().await {
+            Ok(Ok(shared)) => {
+                if let Ok(channel) = shared.handle.channel_open_session().await
+                    && channel.request_subsystem(true, "sftp").await.is_ok()
+                    && let Ok(sftp) =
+                        russh_sftp::client::SftpSession::new(channel.into_stream()).await
+                {
+                    let actor =
+                        RemoteSessionActor::new(TAB, SESSION, EPOCH, shared, sftp, event_tx);
+                    actor.run(actor_cancel, request_rx).await;
+                }
+            }
+            Ok(Err(failure)) => {
+                if let Err(error) = event_tx.send_async(failure.to_app_event(&scope)).await {
+                    eprintln!("test fixture failed to forward connect failure: {error}");
+                }
+            }
+            Err(_) => {}
         }
     });
 
@@ -2882,6 +2893,186 @@ async fn pooled_host_key_mismatch_is_emitted_for_every_logical_session() {
         Ok(None) => {}
         Ok(Some(event)) => panic!("only two mismatch events expected, got {event:?}"),
     }
+    std::thread::spawn(move || controller.shutdown())
+        .join()
+        .expect("runtime shutdown thread");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_tab_auth_failure_emits_exactly_one_auth_failed() {
+    let Some(server) = SshTestServer::spawn() else {
+        return;
+    };
+
+    let app_known_hosts_path = server.fixture_dir.join("app_known_hosts_single_auth_fail");
+    let line = format!("[127.0.0.1]:{} {}\n", server.port, server.host_public_key);
+    std::fs::write(&app_known_hosts_path, line).expect("prefill app known_hosts");
+
+    let mut controller = RuntimeController::start(
+        RuntimeBridgeConfig::default(),
+        HostTrustConfig::new(app_known_hosts_path, None),
+    );
+    let client = controller.client();
+    let mut events = controller
+        .take_event_receiver()
+        .expect("event receiver should be available once");
+
+    let expected_scope = RemoteEventScope::new(TAB, SESSION, EPOCH);
+    client
+        .try_send(AppCommand::ConnectTab(ConnectCommand {
+            tab_id: TAB,
+            session_id: SESSION,
+            session_epoch: EPOCH,
+            profile_id: ProfileId(1),
+            pool_identity: ConnectionPoolIdentity::Ephemeral(SESSION),
+            settings: ConnectionSettings {
+                host: "127.0.0.1".to_string(),
+                port: server.port,
+                username: server.username.clone(),
+                auth: AuthCredential::Password {
+                    password: "not-the-password".to_string(),
+                },
+                route: macsftp_core::ResolvedConnectionRoute::Direct,
+            },
+        }))
+        .expect("connect command should send");
+
+    let auth_failed = loop {
+        match next_runtime_event(&mut events, "single AuthFailed").await {
+            AppEvent::TabConnecting { tab_id } if tab_id == TAB => {}
+            AppEvent::AuthFailed(scoped) => break scoped,
+            other => panic!("unexpected event before AuthFailed: {other:?}"),
+        }
+    };
+    assert_eq!(
+        auth_failed.scope, expected_scope,
+        "auth failure must carry the tab's logical scope"
+    );
+    assert_eq!(auth_failed.payload.reason.code, ErrorCode::AuthFailed);
+
+    // Exactly one AuthFailed may arrive — never a duplicate.
+    let follow_up = tokio::time::timeout(Duration::from_millis(500), events.recv()).await;
+    match follow_up {
+        Err(_timeout) => {}
+        Ok(None) => {}
+        Ok(Some(event)) => panic!("expected exactly one AuthFailed, got extra {event:?}"),
+    }
+
+    std::thread::spawn(move || controller.shutdown())
+        .join()
+        .expect("runtime shutdown thread");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pooled_auth_failure_fans_out_to_all_waiting_tabs() {
+    let Some(server) = SshTestServer::spawn() else {
+        return;
+    };
+
+    // Leave known_hosts empty so the leader pauses on HostKeyUnknown while the
+    // follower subscribes to the exact same in-progress pooled handshake.
+    let app_known_hosts_path = server.fixture_dir.join("app_known_hosts_pooled_auth_fail");
+
+    let settings = ConnectionSettings {
+        host: "127.0.0.1".to_string(),
+        port: server.port,
+        username: server.username.clone(),
+        auth: AuthCredential::Password {
+            password: "not-the-password".to_string(),
+        },
+        route: macsftp_core::ResolvedConnectionRoute::Direct,
+    };
+
+    let mut controller = RuntimeController::start(
+        RuntimeBridgeConfig::default(),
+        HostTrustConfig::new(app_known_hosts_path, None),
+    );
+    let client = controller.client();
+    let mut events = controller
+        .take_event_receiver()
+        .expect("event receiver should be available once");
+
+    // Both commands share the same pool identity, so they resolve to the same
+    // ConnectionKey and share one in-progress pooled handshake.
+    let identity = ConnectionPoolIdentity::Ephemeral(SESSION);
+    let scope_one = RemoteEventScope::new(TAB, SESSION, EPOCH);
+    let scope_two = RemoteEventScope::new(SECOND_TAB, SECOND_SESSION, EPOCH);
+
+    for (tab_id, session_id) in [(TAB, SESSION), (SECOND_TAB, SECOND_SESSION)] {
+        client
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id,
+                session_id,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(42),
+                pool_identity: identity.clone(),
+                settings: settings.clone(),
+            }))
+            .expect("pooled connect command should send");
+    }
+
+    // Wait until both tabs have entered Connecting and the shared handshake is
+    // paused on the single HostKeyUnknown prompt.
+    let mut connecting_tabs = Vec::new();
+    let mut prompt = None;
+    while connecting_tabs.len() < 2 || prompt.is_none() {
+        match next_runtime_event(&mut events, "pooled Connecting/HostKeyUnknown").await {
+            AppEvent::TabConnecting { tab_id } => connecting_tabs.push(tab_id),
+            AppEvent::HostKeyUnknown(host_prompt) => {
+                assert!(
+                    prompt.is_none(),
+                    "shared pooled handshake must emit only one HostKeyUnknown prompt"
+                );
+                prompt = Some(host_prompt);
+            }
+            other => panic!("unexpected event before host key prompt: {other:?}"),
+        }
+    }
+    let prompt = prompt.expect("host key prompt must have arrived");
+
+    // Accept the host key so the shared handshake proceeds into authentication
+    // and fails against the server (which disables password auth).
+    client
+        .try_send(AppCommand::AcceptHostKey(
+            macsftp_core::HostKeyDecisionCommand {
+                request_id: prompt.request_id,
+            },
+        ))
+        .expect("accept host key command should send");
+
+    let mut failures = Vec::new();
+    while failures.len() < 2 {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(AppEvent::AuthFailed(scoped))) => failures.push(scoped),
+            Ok(Some(other)) => panic!("unexpected event during pooled auth failure: {other:?}"),
+            Ok(None) => panic!("event channel closed before both tabs received AuthFailed"),
+            Err(_) => panic!(
+                "timed out waiting for all waiting tabs to receive AuthFailed (received {} of 2: {:?})",
+                failures.len(),
+                failures
+            ),
+        }
+    }
+
+    for failure in &failures {
+        assert_eq!(failure.payload.reason.code, ErrorCode::AuthFailed);
+    }
+    let scopes_match = (failures[0].scope == scope_one && failures[1].scope == scope_two)
+        || (failures[0].scope == scope_two && failures[1].scope == scope_one);
+    assert!(
+        scopes_match,
+        "each waiting tab must receive AuthFailed with its own scope (got {:?} and {:?})",
+        failures[0].scope, failures[1].scope
+    );
+
+    // No duplicate AuthFailed or extra lifecycle event may arrive.
+    let follow_up = tokio::time::timeout(Duration::from_millis(500), events.recv()).await;
+    match follow_up {
+        Err(_timeout) => {}
+        Ok(None) => {}
+        Ok(Some(event)) => panic!("only two AuthFailed events expected, got {event:?}"),
+    }
+
     std::thread::spawn(move || controller.shutdown())
         .join()
         .expect("runtime shutdown thread");
