@@ -3670,4 +3670,211 @@ mod tests {
             "OverwriteAll must bypass destination checks and succeed without round-trips"
         );
     }
+
+    mod proptest_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_clean_seg() -> impl Strategy<Value = String> {
+            prop::string::string_regex("[a-zA-Z0-9._-]{1,10}")
+                .expect("valid regex")
+                .prop_filter("exclude dot segments", |s| s != "." && s != "..")
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn inv_validate_download_symlink_rejects_absolute_backslash_tilde_drive_and_bidi(
+                seg in arb_clean_seg(),
+                bad_prefix in prop_oneof![
+                    Just("/".to_string()),
+                    Just("\\".to_string()),
+                    Just("~".to_string()),
+                    Just("C:".to_string()),
+                    Just("z:".to_string()),
+                ],
+            ) {
+                let root = LocalPath::new("/tmp/downloads/tree");
+                let dest = LocalPath::new("/tmp/downloads/tree/sub/link");
+                let target = format!("{bad_prefix}{seg}");
+                prop_assert!(
+                    validate_download_symlink_target(Some(&root), &dest, &target).is_err(),
+                    "unsafe symlink target {target:?} was accepted"
+                );
+            }
+
+            #[test]
+            fn inv_validate_download_symlink_rejects_lexical_escape_above_root(
+                depth in 0usize..5,
+                extra_ups in 1usize..4,
+                tail in arb_clean_seg(),
+            ) {
+                let root = LocalPath::new("/tmp/downloads/tree");
+                let mut dest = String::from("/tmp/downloads/tree");
+                for i in 0..depth {
+                    dest.push_str(&format!("/d{i}"));
+                }
+                dest.push_str("/link");
+                let mut target = String::new();
+                for _ in 0..(depth + extra_ups) {
+                    target.push_str("../");
+                }
+                target.push_str(&tail);
+                prop_assert!(
+                    validate_download_symlink_target(Some(&root), &LocalPath::new(dest), &target)
+                        .is_err(),
+                    "escaping target {target:?} at depth {depth} was accepted"
+                );
+            }
+
+            #[test]
+            fn inv_local_download_destination_is_strictly_inside_root(
+                relative in prop_oneof![
+                    Just(String::new()),
+                    arb_clean_seg(),
+                    (arb_clean_seg(), arb_clean_seg()).prop_map(|(a, b)| format!("{a}/{b}")),
+                    Just("../escape".to_string()),
+                    Just("/etc/passwd".to_string()),
+                    Just("bad\u{202E}name".to_string()),
+                ],
+            ) {
+                let root = LocalPath::new("/tmp/downloads/root");
+                if let Ok(dest) = local_download_destination(&root, &relative) {
+                    let root_p = std::path::Path::new(root.as_str());
+                    let dest_p = std::path::Path::new(dest.as_str());
+                    prop_assert!(dest_p.starts_with(root_p));
+                    prop_assert_ne!(
+                        dest_p,
+                        root_p,
+                        "local_download_destination({:?}, {:?}) returned root itself!",
+                        root.as_str(),
+                        relative
+                    );
+                }
+            }
+
+            #[test]
+            fn inv_remote_temporary_path_preserves_absolute_path_and_parent(
+                parent_parts in prop::collection::vec(arb_clean_seg(), 0..4),
+                name in arb_clean_seg(),
+                tid in 1u64..1000,
+            ) {
+                let dest_str = if parent_parts.is_empty() {
+                    format!("/{name}")
+                } else {
+                    format!("/{}/{name}", parent_parts.join("/"))
+                };
+                let dest = RemotePath::new(dest_str.clone());
+                let temp = remote_temporary_path(&dest, TransferId(tid));
+                prop_assert!(
+                    temp.as_str().starts_with('/'),
+                    "remote_temporary_path({:?}) lost leading slash: {:?}",
+                    dest_str,
+                    temp.as_str()
+                );
+                prop_assert_eq!(
+                    temp.parent(),
+                    dest.parent(),
+                    "remote_temporary_path({:?}) changed parent: {:?}",
+                    dest_str,
+                    temp.as_str()
+                );
+            }
+
+            #[test]
+            fn inv_rename_destination_preserves_leading_slash_for_root_files(
+                old_name in arb_clean_seg(),
+                new_name in arb_clean_seg(),
+            ) {
+                let dest_str = format!("/{old_name}");
+                let mut job = TransferJob {
+                    id: TransferId(1),
+                    direction: TransferDirection::Upload,
+                    source: TransferEndpoint::Local(LocalPath::new("/tmp/src")),
+                    destination: TransferEndpoint::Remote(RemotePath::new(dest_str.clone())),
+                    state: TransferState::Queued,
+                    metadata_policy: MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::Ask,
+                    warnings: Vec::new(),
+                    created_at: Timestamp::from_secs_since_epoch(100),
+                };
+                rename_destination(&mut job, &new_name).expect("valid rename");
+                if let TransferEndpoint::Remote(updated) = &job.destination {
+                    prop_assert!(
+                        updated.as_str().starts_with('/'),
+                        "rename_destination({:?} -> {:?}) lost leading slash: {:?}",
+                        dest_str,
+                        new_name,
+                        updated.as_str()
+                    );
+                }
+            }
+
+            #[test]
+            fn inv_rename_destination_rejects_bidi_and_control_chars(
+                bad_char in prop_oneof![Just('\0'), Just('\n'), Just('\u{202E}'), Just('\x1b'), Just('\\')],
+                prefix in arb_clean_seg(),
+            ) {
+                let mut job = TransferJob {
+                    id: TransferId(1),
+                    direction: TransferDirection::Upload,
+                    source: TransferEndpoint::Local(LocalPath::new("/tmp/src")),
+                    destination: TransferEndpoint::Remote(RemotePath::new("/srv/existing.txt")),
+                    state: TransferState::Queued,
+                    metadata_policy: MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::Ask,
+                    warnings: Vec::new(),
+                    created_at: Timestamp::from_secs_since_epoch(100),
+                };
+                let new_name = format!("{prefix}{bad_char}tail");
+                prop_assert!(
+                    rename_destination(&mut job, &new_name).is_err(),
+                    "rename_destination accepted control/bidi name {:?}",
+                    new_name
+                );
+            }
+        }
+
+        #[test]
+        fn inv_validate_download_symlink_chain_cannot_escape_root_under_os_resolution() {
+            // Two symlinks individually accepted by validate_download_symlink_target:
+            // 1. <root>/hop -> "."
+            // 2. <root>/escape -> "hop/.."
+            // Under POSIX/macOS resolution, <root>/escape resolves to <root>/./.. = parent(root)!
+            let unique = std::env::temp_dir().join(format!(
+                "macsftp-symlink-chain-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&unique);
+            let root = unique.join("dl");
+            std::fs::create_dir_all(&root).expect("create root dir");
+
+            let root_lp = LocalPath::new(root.to_string_lossy().to_string());
+            let hop_path = root.join("hop");
+            let escape_path = root.join("escape");
+            let hop_lp = LocalPath::new(hop_path.to_string_lossy().to_string());
+            let escape_lp = LocalPath::new(escape_path.to_string_lossy().to_string());
+
+            let hop_ok = validate_download_symlink_target(Some(&root_lp), &hop_lp, ".").is_ok();
+            let escape_ok =
+                validate_download_symlink_target(Some(&root_lp), &escape_lp, "hop/..").is_ok();
+
+            if hop_ok && escape_ok {
+                std::os::unix::fs::symlink(".", &hop_path).expect("create hop symlink");
+                std::os::unix::fs::symlink("hop/..", &escape_path).expect("create escape symlink");
+                let canonical_root = std::fs::canonicalize(&root).expect("canonicalize root");
+                let canonical_escape =
+                    std::fs::canonicalize(&escape_path).expect("canonicalize escape");
+                let _ = std::fs::remove_dir_all(&unique);
+                assert!(
+                    canonical_escape.starts_with(&canonical_root),
+                    "accepted symlink chain escaped download root: root={}, resolved={}",
+                    canonical_root.display(),
+                    canonical_escape.display()
+                );
+            } else {
+                let _ = std::fs::remove_dir_all(&unique);
+            }
+        }
+    }
 }

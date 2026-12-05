@@ -424,4 +424,53 @@ mod tests {
         store.add(sample(true, 1, "/srv/.a.txt.macsftp-part-1"));
         assert_eq!(store.records().len(), 1);
     }
+
+    mod proptest_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn inv_residual_temp_load_only_accepts_part_filenames_without_traversal(
+                raw_path in prop_oneof![
+                    Just("/tmp/.file.macsftp-part-1".to_string()),
+                    Just("/tmp/.macsftp-part-1/important.doc".to_string()),
+                    Just("/tmp/.macsftp-part-1/../../etc/hosts".to_string()),
+                    Just("/srv/normal.txt".to_string()),
+                ],
+            ) {
+                let file_path = temp_path();
+                let payload = ResidualTempFile {
+                    version: ResidualTempFile::CURRENT_VERSION,
+                    records: vec![sample(false, 1, &raw_path)],
+                };
+                payload.save(&file_path).expect("save fixture");
+                let loaded = ResidualTempFile::load(&file_path).expect("load fixture");
+                let _ = std::fs::remove_file(file_path.as_str());
+
+                for record in &loaded.records {
+                    let p = std::path::Path::new(&record.path);
+                    let has_parent_dir = p
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                    prop_assert!(
+                        !has_parent_dir,
+                        "ResidualTempFile::load accepted traversal path: {:?}",
+                        record.path
+                    );
+                    let file_name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    prop_assert!(
+                        file_name.contains(".macsftp-part-"),
+                        "ResidualTempFile::load accepted non-part target filename {:?} via ancestor dir in {:?}",
+                        file_name,
+                        record.path
+                    );
+                }
+            }
+        }
+    }
 }

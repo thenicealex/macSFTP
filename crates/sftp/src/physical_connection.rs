@@ -2434,4 +2434,49 @@ mod tests {
         assert_eq!(result.ok(), Some(1));
         assert!(attempt_deadline.get() >= before + Duration::from_secs(5));
     }
+
+    mod proptest_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Minimal POSIX single-quote unescaper for the exact output of `shell_quote`.
+        fn unquote_posix_single(quoted: &str) -> Option<String> {
+            let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
+            let mut out = String::new();
+            let mut rest = inner;
+            while let Some(idx) = rest.find('\'') {
+                out.push_str(&rest[..idx]);
+                rest = rest[idx..].strip_prefix("'\\''")?;
+                out.push('\'');
+            }
+            out.push_str(rest);
+            Some(out)
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn inv_expand_proxy_command_faithfully_shell_quotes_arbitrary_host_and_user(
+                host in "[^\0]{1,24}",
+                username in "[^\0]{1,24}",
+                port in 1u16..=65535u16,
+            ) {
+                let settings = ConnectionSettings {
+                    host: host.clone(),
+                    port,
+                    username: username.clone(),
+                    auth: AuthCredential::KeyboardInteractive,
+                    route: ResolvedConnectionRoute::Direct,
+                };
+                let expanded_h = expand_proxy_command("%h", &settings);
+                let expanded_r = expand_proxy_command("%r", &settings);
+                let expanded_p = expand_proxy_command("%p", &settings);
+
+                prop_assert_eq!(unquote_posix_single(&expanded_h), Some(host));
+                prop_assert_eq!(unquote_posix_single(&expanded_r), Some(username));
+                prop_assert_eq!(expanded_p, port.to_string());
+                prop_assert_eq!(expand_proxy_command("%%h", &settings), "%h");
+            }
+        }
+    }
 }

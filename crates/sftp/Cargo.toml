@@ -33,6 +33,7 @@ zeroize = "1"
 
 [dev-dependencies]
 macsftp-test-support = { path = "../test_support" }
+proptest = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "test-util"] }
 
 [lints]

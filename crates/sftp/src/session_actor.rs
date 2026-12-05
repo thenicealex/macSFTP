@@ -1053,4 +1053,54 @@ mod tests {
             "The server reported an error processing this request."
         );
     }
+
+    mod proptest_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn inv_write_through_start_always_returns_clean_absolute_path_and_rejects_parent_fallback(
+                canonical in prop::option::of(prop_oneof![
+                    "/[a-z0-9/._-]{1,20}",
+                    "[a-z0-9._-]{1,10}/[a-z0-9._-]{1,10}",
+                    Just("/srv/bad\0file".to_string()),
+                    Just("/srv/bad\u{202E}file".to_string()),
+                ]),
+                target in prop::option::of(prop_oneof![
+                    "[a-z0-9/._-]{0,20}",
+                    Just("../escape".to_string()),
+                    Just("/opt/../etc/passwd".to_string()),
+                    Just("bad\0target".to_string()),
+                    Just("bad\u{202E}target".to_string()),
+                ]),
+            ) {
+                let link_path = RemotePath::new("/srv/app/current");
+                let result = write_through_start(
+                    &link_path,
+                    canonical.as_deref(),
+                    target.as_deref(),
+                );
+                if let Some(resolved) = result {
+                    let s = resolved.as_str();
+                    prop_assert!(s.starts_with('/'), "write_through_start returned non-absolute: {s:?}");
+                    prop_assert!(!s.contains('\0'), "write_through_start leaked NUL: {s:?}");
+                    prop_assert!(
+                        !s.chars().any(macsftp_core::is_bidi_or_control),
+                        "write_through_start leaked bidi/control: {s:?}"
+                    );
+                }
+                if canonical.is_none()
+                    && let Some(t) = target.as_deref()
+                    && t.split('/').any(|c| c == "..")
+                {
+                    prop_assert!(
+                        write_through_start(&link_path, None, Some(t)).is_none(),
+                        "fallback accepted target with ..: {t:?}"
+                    );
+                }
+            }
+        }
+    }
 }

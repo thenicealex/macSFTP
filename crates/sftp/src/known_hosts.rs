@@ -740,4 +740,80 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
     }
+
+    mod proptest_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+            #[test]
+            fn inv_add_trusted_roundtrips_and_never_poisons_other_hosts(
+                host in prop_oneof![
+                    "[a-z0-9.-]{1,16}",
+                    Just("::1".to_string()),
+                    Just("victim.com,attacker.com".to_string()),
+                    Just("*.example.com".to_string()),
+                    Just("host?.example.com".to_string()),
+                    Just("!victim.com".to_string()),
+                    Just("[victim.com]".to_string()),
+                    Just("|1|abc|def".to_string()),
+                    Just("@revoked".to_string()),
+                ],
+                port in prop_oneof![Just(22u16), Just(2222u16)],
+            ) {
+                let key = test_key(77);
+                let path = std::env::temp_dir().join(format!(
+                    "macsftp-kh-prop-{}-{}.txt",
+                    std::process::id(),
+                    port
+                ));
+                let _ = std::fs::remove_file(&path);
+
+                let mut store = KnownHostsStore::empty();
+                let res = store.add_trusted(&host, port, &key, &path);
+                let _ = std::fs::remove_file(&path);
+                if res.is_ok() {
+                    prop_assert_eq!(
+                        store.check(&host, port, &key),
+                        HostKeyCheckResult::Match,
+                        "add_trusted({:?}, {}) returned Ok but check() did not Match!",
+                        host,
+                        port
+                    );
+                    if host != "victim.com" {
+                        prop_assert_eq!(
+                            store.check("victim.com", port, &key),
+                            HostKeyCheckResult::NotFound,
+                            "add_trusted({:?}, {}) poisoned unrelated host victim.com!",
+                            host,
+                            port
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn inv_expected_fingerprint_consistent_with_check_on_cert_authority() {
+            let ca_key = test_key(88);
+            let wire_key = test_key(89);
+            let content = format!("@cert-authority example.com {}\n", ca_key.to_string());
+            let path = write_temp_known_hosts("ca_expected_fp", &content);
+            let store = KnownHostsStore::load(&path, None);
+            let _ = std::fs::remove_file(&path);
+
+            // check() explicitly skips @cert-authority, returning NotFound.
+            assert_eq!(
+                store.check("example.com", 22, &wire_key),
+                HostKeyCheckResult::NotFound
+            );
+            // expected_fingerprint() must agree and not report a CA key as the host's pinned key.
+            assert_eq!(
+                store.expected_fingerprint("example.com", 22),
+                None,
+                "expected_fingerprint returned a @cert-authority key even though check() skips it"
+            );
+        }
+    }
 }
