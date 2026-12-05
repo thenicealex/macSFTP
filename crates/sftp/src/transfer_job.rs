@@ -630,10 +630,15 @@ fn local_download_destination(
     destination_root: &LocalPath,
     relative: &str,
 ) -> Result<LocalPath, UserFacingError> {
-    if relative.chars().any(is_bidi_or_control)
-        || Path::new(relative)
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
+    let mut components = Path::new(relative).components();
+    let has_normal = components
+        .next()
+        .is_some_and(|component| matches!(component, Component::Normal(_)));
+    let all_normal = has_normal && components.all(|component| matches!(component, Component::Normal(_)));
+    if relative.is_empty()
+        || relative.contains('\0')
+        || relative.chars().any(is_bidi_or_control)
+        || !all_normal
     {
         return Err(UserFacingError::new(
             ErrorCode::Unknown,
@@ -1046,25 +1051,33 @@ async fn destination_exists(
 }
 
 fn rename_destination(job: &mut TransferJob, new_name: &str) -> Result<(), UserFacingError> {
-    if new_name.is_empty() || new_name == "." || new_name == ".." || new_name.contains('/') {
+    if new_name.is_empty()
+        || new_name == "."
+        || new_name == ".."
+        || new_name.contains('/')
+        || new_name.contains('\\')
+        || new_name.contains('\0')
+        || new_name.chars().any(is_bidi_or_control)
+    {
         return Err(UserFacingError::new(
             ErrorCode::NotFound,
             "Invalid destination name",
-            "Choose a non-empty file name without path separators or parent-directory names.",
+            "Choose a non-empty file name without path separators, parent-directory names, or control characters.",
         ));
     }
     match &mut job.destination {
         TransferEndpoint::Remote(path) => {
-            let parent = path
-                .as_str()
-                .rsplit_once('/')
-                .map(|(parent, _)| parent)
-                .unwrap_or("");
-            *path = RemotePath::new(if parent.is_empty() {
-                new_name.to_string()
-            } else {
-                format!("{parent}/{new_name}")
-            });
+            *path = match path.as_str().rsplit_once('/') {
+                Some((parent, _)) => {
+                    let trimmed_parent = parent.trim_end_matches('/');
+                    if trimmed_parent.is_empty() {
+                        RemotePath::new(format!("/{new_name}"))
+                    } else {
+                        RemotePath::new(format!("{trimmed_parent}/{new_name}"))
+                    }
+                }
+                None => RemotePath::new(new_name.to_string()),
+            };
         }
         TransferEndpoint::Local(path) => {
             let parent = std::path::Path::new(path.as_str())
@@ -1216,18 +1229,22 @@ async fn upload_transfer(
 }
 
 fn remote_temporary_path(destination: &RemotePath, transfer_id: TransferId) -> RemotePath {
-    let (parent, name) = destination
-        .as_str()
-        .rsplit_once('/')
-        .unwrap_or(("", destination.as_str()));
-    let temporary_name = format!(".{name}.macsftp-part-{}", transfer_id.0);
-    RemotePath::new(if parent.is_empty() {
-        temporary_name
-    } else if parent == "/" {
-        format!("/{temporary_name}")
-    } else {
-        format!("{parent}/{temporary_name}")
-    })
+    match destination.as_str().rsplit_once('/') {
+        Some((parent, name)) => {
+            let temporary_name = format!(".{name}.macsftp-part-{}", transfer_id.0);
+            let trimmed_parent = parent.trim_end_matches('/');
+            if trimmed_parent.is_empty() {
+                RemotePath::new(format!("/{temporary_name}"))
+            } else {
+                RemotePath::new(format!("{trimmed_parent}/{temporary_name}"))
+            }
+        }
+        None => RemotePath::new(format!(
+            ".{}.macsftp-part-{}",
+            destination.as_str(),
+            transfer_id.0
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2975,12 +2992,12 @@ fn relative_link_dir<'a>(destination_root: &'a Path, destination: &'a Path) -> O
 }
 
 fn symlink_target_escapes_root(relative_dir: &Path, target: &str) -> bool {
-    let mut stack: Vec<&str> = Vec::new();
+    let mut depth: usize = 0;
     for component in relative_dir.components() {
         match component {
             Component::Normal(name) => {
-                if let Some(segment) = name.to_str() {
-                    stack.push(segment);
+                if name.to_str().is_some() {
+                    depth += 1;
                 } else {
                     return true;
                 }
@@ -2990,16 +3007,24 @@ fn symlink_target_escapes_root(relative_dir: &Path, target: &str) -> bool {
         }
     }
 
+    // Only leading `..` segments may ascend, because `relative_dir` consists
+    // solely of real directories created inside `destination_root`. Once any
+    // normal segment appears in `target`, that segment could itself be a
+    // downloaded symlink (e.g. `hop -> "."`), so a subsequent `..` (`hop/..`)
+    // escapes `destination_root` under OS path resolution even though a naive
+    // lexical stack would cancel it.
+    let mut seen_normal = false;
     for component in target.split('/') {
         if component.is_empty() || component == "." {
             continue;
         }
         if component == ".." {
-            if stack.pop().is_none() {
+            if seen_normal || depth == 0 {
                 return true;
             }
+            depth -= 1;
         } else {
-            stack.push(component);
+            seen_normal = true;
         }
     }
 
@@ -3151,18 +3176,22 @@ mod tests {
             validate_download_symlink_target(Some(&root), &deep_link, "../sibling.txt").is_ok()
         );
 
-        // Self-cancelling `..` segments
+        // Reject `..` after a normal segment: that segment could itself be a
+        // downloaded symlink (e.g. `sub -> "."`), letting `sub/..` escape the
+        // download root under OS resolution despite looking lexical-neutral.
         assert!(
-            validate_download_symlink_target(Some(&root), &root_link, "sub/../sibling.txt").is_ok()
+            validate_download_symlink_target(Some(&root), &root_link, "sub/../sibling.txt")
+                .is_err()
         );
         assert!(
-            validate_download_symlink_target(Some(&root), &nested_link, "sub2/../file.txt").is_ok()
+            validate_download_symlink_target(Some(&root), &nested_link, "sub2/../file.txt")
+                .is_err()
         );
 
         // Target pointing to the download root itself from a subdirectory
         assert!(validate_download_symlink_target(Some(&root), &nested_link, "..").is_ok());
 
-        // Single-file download with self-cancelling in-tree `..`
+        // Single-file download must also reject `..` after a normal segment
         let single_file_link = LocalPath::new("/tmp/downloads/single_link");
         assert!(
             validate_download_symlink_target(
@@ -3170,7 +3199,7 @@ mod tests {
                 &single_file_link,
                 "sub/../sibling.txt"
             )
-            .is_ok()
+            .is_err()
         );
 
         // Reject targets that escape download tree

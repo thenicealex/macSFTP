@@ -1201,6 +1201,9 @@ async fn single_file_symlinks_are_copied_without_dereferencing() {
         "local link must not be created"
     );
 
+    // A `..` after a normal segment (`sub/..`) cannot be lexically cancelled
+    // safely: if `sub` is a symlink to `.`, OS resolution escapes the download
+    // root.
     let remote_relative_source = server.fixture_dir.join("symlink-relative-source");
     let local_relative_destination = server.fixture_dir.join("symlink-relative-destination");
     symlink(
@@ -1215,10 +1218,14 @@ async fn single_file_symlinks_are_copied_without_dereferencing() {
         local_endpoint(&local_relative_destination),
         ConflictPolicy::default(),
     );
-    wait_for_runtime_transfer_completion(&mut events).await;
+    let failure = wait_for_runtime_transfer_failure(&mut events).await;
     assert_eq!(
-        std::fs::read_link(&local_relative_destination).expect("read downloaded relative symlink"),
-        std::path::PathBuf::from("sub/../symlink-download-target.txt")
+        failure.error.code,
+        macsftp_core::ErrorCode::UnsupportedSymlink
+    );
+    assert!(
+        std::fs::symlink_metadata(&local_relative_destination).is_err(),
+        "local link with post-segment `..` must not be created"
     );
 
     shutdown_transfer_runtime(controller);
