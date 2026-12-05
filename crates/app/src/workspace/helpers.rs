@@ -112,6 +112,25 @@ pub(crate) fn append_local_copy_name(
     ))
 }
 
+pub(crate) fn append_remote_name_from_remote(
+    directory: &RemotePath,
+    source: &RemotePath,
+) -> Result<RemotePath, &'static str> {
+    let trimmed = source.as_str().trim_end_matches('/');
+    let Some(name) = trimmed.rsplit('/').next().filter(|name| !name.is_empty()) else {
+        return Err("The selected transfer item has no usable name.");
+    };
+    if name == "." || name == ".." || name.chars().any(is_bidi_or_control) {
+        return Err("The selected transfer item has a name that cannot be saved safely.");
+    }
+    let dir = directory.as_str().trim_end_matches('/');
+    if dir.is_empty() {
+        Ok(RemotePath::new(format!("/{name}")))
+    } else {
+        Ok(RemotePath::new(format!("{dir}/{name}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::append_local_name;

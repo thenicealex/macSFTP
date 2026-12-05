@@ -13513,7 +13513,8 @@ fn same_endpoint_combinations_disable_transfer_and_show_status_guidance(cx: &mut
         "Copy + Paste across two Local panes must emit LocalCopy"
     );
 
-    // 2. Remote ↔ Remote (both connected)
+    // 2. Remote ↔ Remote: disconnected disables transfer; connected enables
+    //    TransferSelection & Copy/Paste while ⌘U/⌘D stay scoped to Local ↔ Remote.
     let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
         let left_id = workspace.left_tab().expect("left").id;
         let right_id = workspace.right_tab().expect("right").id;
@@ -13522,37 +13523,98 @@ fn same_endpoint_combinations_disable_transfer_and_show_status_guidance(cx: &mut
         (left_id, right_id)
     });
     while channels.command_rx.try_recv().is_ok() {}
+    // Only Left connected, Right still Connecting -> transfer must stay disabled.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        for (tab_id, session_id) in [(left_id, SessionId(1)), (right_id, SessionId(2))] {
-            workspace.handle_window_event(
-                WindowEvent::TabConnected(RemoteScoped::new(
-                    RemoteEventScope::new(tab_id, session_id, 1),
-                    TabConnected {
-                        remote_root: RemotePath::new(TEST_REMOTE_ROOT),
-                    },
-                )),
-                window,
-                cx,
-            );
-        }
-    });
-    while channels.command_rx.try_recv().is_ok() {}
-
-    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                RemoteEventScope::new(left_id, SessionId(1), 1),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
         assert!(!workspace.can_transfer_between_active_panes());
         workspace.transfer_selection_to_opposite_pane(PaneSlot::Left, cx);
         assert!(
             workspace
                 .status_message_for_test()
                 .unwrap_or_default()
-                .contains("Server-to-server transfers aren’t supported yet")
+                .contains("Connect both servers before transferring.")
         );
     });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // Now connect Right as well -> Remote ↔ Remote becomes transferable via
+    // TransferSelection & Copy/Paste, while ⌘U/⌘D remain strictly Local ↔ Remote.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                RemoteEventScope::new(right_id, SessionId(2), 1),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+        workspace.handle_window_event(
+            WindowEvent::RemoteDirLoaded(RemoteScoped::new(
+                RemoteEventScope::new(left_id, SessionId(1), 1),
+                RemoteDirSnapshot {
+                    path: RemotePath::new(TEST_REMOTE_ROOT),
+                    entries: vec![RemoteEntry {
+                        name: "remote.bin".to_string(),
+                        path: RemotePath::new(format!("{TEST_REMOTE_ROOT}/remote.bin")),
+                        kind: FileKind::File,
+                        size: Some(128),
+                        modified_at: None,
+                        permissions: None,
+                        link_target: None,
+                    }],
+                },
+            )),
+            window,
+            cx,
+        );
+        workspace.select_index(PaneSlot::Left, 0, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+        assert!(workspace.can_transfer_between_active_panes());
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    cx.dispatch_action(crate::app_actions::TransferSelection);
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd))
+                if cmd.direction == TransferDirection::RemoteTransfer
+                    && cmd.tab_id == left_id
+                    && cmd.destination_remote.as_ref().is_some_and(|dst| dst.tab_id == right_id)
+        ),
+        "TransferSelection between two connected Remote panes must emit RemoteTransfer"
+    );
+
     cx.dispatch_action(UploadSelection);
     cx.dispatch_action(DownloadSelection);
     assert!(
         channels.command_rx.try_recv().is_err(),
-        "Remote ↔ Remote must not emit StartTransfer"
+        "⌘U/⌘D must remain scoped to Local ↔ Remote pairs"
+    );
+
+    cx.dispatch_action(CopyFiles);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert!(workspace.can_paste_into_slot(PaneSlot::Right));
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    cx.dispatch_action(PasteFiles);
+    assert!(
+        matches!(
+            channels.command_rx.try_recv(),
+            Ok(AppCommand::StartTransfer(cmd)) if cmd.direction == TransferDirection::RemoteTransfer
+        ),
+        "Copy + Paste across two connected Remote panes must emit RemoteTransfer"
     );
 
     let _ = std::fs::remove_dir_all(&fixture_a);
@@ -15055,4 +15117,231 @@ fn local_to_local_copy_entries_palette_refresh_and_no_quarantine(cx: &mut TestAp
 
     let _ = std::fs::remove_dir_all(&fixture_src);
     let _ = std::fs::remove_dir_all(&fixture_dst);
+}
+
+#[gpui_kit::test]
+fn remote_to_remote_transfer_entries_palette_and_destination_scoped_refresh(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+
+    let mut src_settings = test_settings();
+    src_settings.host = "src-server.example.com".to_string();
+    let mut dst_settings = test_settings();
+    dst_settings.host = "dst-server.example.com".to_string();
+
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.connect_tab_with(
+            left_id,
+            src_settings.clone(),
+            Some(ProfileId(11)),
+            window,
+            cx,
+        );
+        workspace.connect_tab_with(
+            right_id,
+            dst_settings.clone(),
+            Some(ProfileId(22)),
+            window,
+            cx,
+        );
+        (left_id, right_id)
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // Both servers show the EXACT SAME directory path `/srv/shared`, so a
+    // destination-scoped refresh must ONLY reload `right_id` (dst server) and
+    // never touch `left_id` (src server).
+    let shared_dir = RemotePath::new("/srv/shared");
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        for (tab_id, session_id) in [(left_id, SessionId(1)), (right_id, SessionId(2))] {
+            workspace.handle_window_event(
+                WindowEvent::TabConnected(RemoteScoped::new(
+                    RemoteEventScope::new(tab_id, session_id, 1),
+                    TabConnected {
+                        remote_root: shared_dir.clone(),
+                    },
+                )),
+                window,
+                cx,
+            );
+            workspace.handle_window_event(
+                WindowEvent::RemoteDirLoaded(RemoteScoped::new(
+                    RemoteEventScope::new(tab_id, session_id, 1),
+                    RemoteDirSnapshot {
+                        path: shared_dir.clone(),
+                        entries: vec![
+                            RemoteEntry {
+                                name: "alpha.bin".to_string(),
+                                path: RemotePath::new("/srv/shared/alpha.bin"),
+                                kind: FileKind::File,
+                                size: Some(10),
+                                modified_at: None,
+                                permissions: None,
+                                link_target: None,
+                            },
+                            RemoteEntry {
+                                name: "beta.bin".to_string(),
+                                path: RemotePath::new("/srv/shared/beta.bin"),
+                                kind: FileKind::File,
+                                size: Some(20),
+                                modified_at: None,
+                                permissions: None,
+                                link_target: None,
+                            },
+                        ],
+                    },
+                )),
+                window,
+                cx,
+            );
+        }
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    let (src_key, dst_key) = workspace.read_with(&cx, |workspace, _| {
+        let palette = workspace.filtered_palette_commands();
+        assert!(palette.iter().any(|c| c.id == "TransferSelection"));
+        assert!(!palette.iter().any(|c| c.id == "UploadSelection"));
+        assert!(!palette.iter().any(|c| c.id == "DownloadSelection"));
+        (
+            workspace
+                .left_tab()
+                .and_then(|t| t.remote())
+                .and_then(|r| r.connection_key.as_deref().cloned())
+                .expect("src key"),
+            workspace
+                .right_tab()
+                .and_then(|t| t.remote())
+                .and_then(|r| r.connection_key.as_deref().cloned())
+                .expect("dst key"),
+        )
+    });
+    assert_ne!(src_key, dst_key);
+
+    // 1. Multi-source DragPayload drop emits one single-source RemoteTransfer plan per item
+    //    with tab_id = source, destination_remote = Some(target), remote_connection_key = target_key.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let selected = vec![
+            EntryPath::Remote(RemotePath::new("/srv/shared/alpha.bin")),
+            EntryPath::Remote(RemotePath::new("/srv/shared/beta.bin")),
+        ];
+        let payload = DragPayload::new(
+            left_id,
+            PaneSlot::Left,
+            FsSide::Remote,
+            selected[0].clone(),
+            &selected,
+        );
+        workspace.begin_remote_transfer_between(left_id, right_id, payload.remote_sources(), cx);
+    });
+    let mut emitted = Vec::new();
+    while let Ok(AppCommand::StartTransfer(cmd)) = channels.command_rx.try_recv() {
+        emitted.push(cmd);
+    }
+    assert_eq!(
+        emitted.len(),
+        2,
+        "multi-source relay emits 1 plan per source"
+    );
+    for (cmd, name) in emitted.iter().zip(["alpha.bin", "beta.bin"]) {
+        assert_eq!(cmd.direction, TransferDirection::RemoteTransfer);
+        assert_eq!(cmd.tab_id, left_id);
+        assert_eq!(cmd.profile_id, ProfileId(11));
+        assert_eq!(cmd.remote_connection_key.as_ref(), Some(&dst_key));
+        let target = cmd
+            .destination_remote
+            .as_ref()
+            .expect("destination_remote must be populated");
+        assert_eq!(target.tab_id, right_id);
+        assert_eq!(target.profile_id, ProfileId(22));
+        assert_eq!(target.connection_key.as_ref(), Some(&dst_key));
+        assert_eq!(
+            cmd.sources,
+            vec![TransferEndpoint::Remote(RemotePath::new(format!(
+                "/srv/shared/{name}"
+            )))]
+        );
+        assert_eq!(
+            cmd.destination,
+            TransferEndpoint::Remote(RemotePath::new(format!("/srv/shared/{name}")))
+        );
+    }
+
+    // 2. Completing a RemoteTransfer plan refreshes ONLY the destination server tab (`right_id`),
+    //    leaving the source server tab (`left_id`) showing the exact same path untouched!
+    let root_job = TransferJob {
+        id: TransferId(951),
+        direction: TransferDirection::RemoteTransfer,
+        source: TransferEndpoint::Remote(RemotePath::new("/srv/shared/alpha.bin")),
+        destination: TransferEndpoint::Remote(RemotePath::new("/srv/shared/alpha.bin")),
+        state: TransferState::Planning,
+        metadata_policy: MetadataPolicy::default(),
+        conflict_policy: ConflictPolicy::Ask,
+        warnings: Vec::new(),
+        created_at: Timestamp::from_secs_since_epoch(1),
+    };
+    let child_job = TransferJob {
+        id: TransferId(952),
+        state: TransferState::Queued,
+        ..root_job.clone()
+    };
+    let plan = macsftp_core::TransferPlan {
+        id: TransferPlanId(95),
+        root_job_id: root_job.id,
+        remote_connection_key: Some(dst_key.clone()),
+        source_root: root_job.source.clone(),
+        destination_root: root_job.destination.clone(),
+        state: TransferPlanState::Planning,
+        planned_count: 0,
+        total_bytes: Some(0),
+        child_jobs: Vec::new(),
+        conflict_policy: ConflictPolicy::Ask,
+    };
+
+    let app_cx: &mut TestAppContext = &mut cx;
+    app_cx.update(|cx| {
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanStarted(Box::new(
+                macsftp_core::TransferPlanSnapshot { plan, root_job },
+            )),
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanProgress(macsftp_core::TransferPlanProgress {
+                plan_id: TransferPlanId(95),
+                child_jobs: vec![child_job],
+                planned_count: 1,
+                total_bytes: Some(10),
+            }),
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferPlanCompleted {
+                plan_id: TransferPlanId(95),
+            },
+            cx,
+        );
+        crate::event_coordinator::dispatch_event(
+            macsftp_core::AppEvent::TransferCompleted {
+                transfer_id: TransferId(952),
+            },
+            cx,
+        );
+    });
+
+    let mut reloaded_tabs = Vec::new();
+    while let Ok(command) = channels.command_rx.try_recv() {
+        if let AppCommand::ReadRemoteDir { tab_id, path } = command {
+            reloaded_tabs.push((tab_id, path));
+        }
+    }
+    assert_eq!(
+        reloaded_tabs,
+        vec![(right_id, shared_dir)],
+        "completed RemoteTransfer must reload ONLY the destination server tab, never the source tab"
+    );
 }

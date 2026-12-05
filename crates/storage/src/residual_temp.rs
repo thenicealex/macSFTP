@@ -145,14 +145,19 @@ impl ResidualTempStore {
         })
     }
 
-    /// All remote residual records for a given `host:port` connection key.
+    /// All remote residual records (upload or remote-to-remote relay) for a given `host:port` connection key.
     pub fn remote_records_for(
         &self,
         connection_key: &str,
     ) -> impl Iterator<Item = &ResidualTempRecord> {
-        self.records
-            .iter()
-            .filter(move |record| record.connection_key == connection_key)
+        self.records.iter().filter(move |record| {
+            record.connection_key == connection_key
+                && matches!(
+                    record.direction,
+                    macsftp_core::TransferDirection::Upload
+                        | macsftp_core::TransferDirection::RemoteTransfer
+                )
+        })
     }
 
     /// Append a freshly created residual temp record.
@@ -476,5 +481,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn remote_transfer_residuals_are_routed_to_remote_records_only() {
+        let path = temp_path();
+        let mut store = ResidualTempStore::open_or_empty(path.clone());
+        store.add(ResidualTempRecord {
+            connection_key: "dest.example:22".into(),
+            direction: macsftp_core::TransferDirection::RemoteTransfer,
+            transfer_id: macsftp_core::TransferId(42),
+            path: "/srv/.file.txt.macsftp-part-42".into(),
+            created_at: macsftp_core::Timestamp::from_secs_since_epoch(1),
+        });
+        assert_eq!(store.local_records().count(), 0);
+        assert_eq!(store.remote_records_for("dest.example:22").count(), 1);
+        assert_eq!(store.remote_records_for("other.example:22").count(), 0);
     }
 }

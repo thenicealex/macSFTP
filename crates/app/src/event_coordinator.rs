@@ -366,7 +366,10 @@ fn advance_edit_sessions(event: &TransferEvent, cx: &mut App) {
         Some(job) => (job.direction, job.source.clone(), job.destination.clone()),
         None => return,
     };
-    if direction == TransferDirection::LocalCopy {
+    if matches!(
+        direction,
+        TransferDirection::LocalCopy | TransferDirection::RemoteTransfer
+    ) {
         return;
     }
     // Exactly one endpoint is local for an edit transfer; that is the temp path.

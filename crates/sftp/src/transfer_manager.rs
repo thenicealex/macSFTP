@@ -13,11 +13,12 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::pool::{ConnectionManager, SharedConnection};
+use crate::pool::{ConnectionManager, SharedConnection, TransferChannelBudget};
 use crate::session_actor::RemoteSessionRequest;
 use crate::transfer_job::{
     ConflictWaiter, PlanTransferFacts, TransferConflictContext, TransferJobOutcome,
-    TransferSessionSlot, open_transfer_session, run_local_copy_job, run_transfer_job,
+    TransferSessionSlot, open_transfer_session, run_local_copy_job, run_remote_relay_job,
+    run_transfer_job,
 };
 use crate::transfer_planner::{new_plan, plan_local_copy, plan_local_upload};
 
@@ -78,6 +79,10 @@ struct PlanningFinished {
 #[derive(Clone)]
 enum TransferTarget {
     Remote(Arc<SharedConnection>),
+    DualRemote {
+        source: Arc<SharedConnection>,
+        destination: Arc<SharedConnection>,
+    },
     LocalOnly,
 }
 
@@ -85,6 +90,12 @@ enum RetryConnection {
     Remote {
         connection_key: ConnectionKey,
         connection: Weak<SharedConnection>,
+    },
+    DualRemote {
+        source_key: ConnectionKey,
+        source: Weak<SharedConnection>,
+        destination_key: ConnectionKey,
+        destination: Weak<SharedConnection>,
     },
     LocalOnly,
 }
@@ -121,9 +132,9 @@ struct CompletedTransfer {
     /// automatically re-queued at a lower per-connection channel cap.
     auto_requeue: Option<QueuedTransfer>,
     trimmed_channel_cap: Option<usize>,
-    /// Set when the job finished cleanly and its session can serve later jobs
-    /// of the same plan.
-    reusable_session: Option<Arc<TransferSessionSlot>>,
+    /// Set when the job finished cleanly and its session(s) can serve later
+    /// jobs of the same plan.
+    reusable_sessions: Vec<Arc<TransferSessionSlot>>,
 }
 
 struct RetryRoute {
@@ -335,6 +346,54 @@ impl TransferManager {
                                 }
                             }
                         }
+                        RetryConnection::DualRemote {
+                            source_key,
+                            source,
+                            destination_key,
+                            destination,
+                        } => {
+                            let resolved_source = source
+                                .upgrade()
+                                .filter(|connection| !connection.connection_lost.is_cancelled())
+                                .or_else(|| self.connection_manager.connected(source_key));
+                            let resolved_destination = destination
+                                .upgrade()
+                                .filter(|connection| !connection.connection_lost.is_cancelled())
+                                .or_else(|| self.connection_manager.connected(destination_key));
+                            if let (Some(source), Some(destination)) =
+                                (resolved_source, resolved_destination)
+                            {
+                                self.enqueue(
+                                    TransferTarget::DualRemote {
+                                        source,
+                                        destination,
+                                    },
+                                    route.plan_id,
+                                    vec![route.job],
+                                    false,
+                                    &HashSet::new(),
+                                )
+                                .await;
+                            } else {
+                                self.retry_routes.insert(transfer_id, route);
+                                let error = UserFacingError::new(
+                                    ErrorCode::ChannelClosed,
+                                    "Reconnect before retrying",
+                                    "One or both remote connections are no longer available. Reconnect both servers and retry the transfer.",
+                                )
+                                .with_retryable(true);
+                                if let Err(send_error) = self
+                                    .event_tx
+                                    .send_async(AppEvent::TransferFailed(TransferFailure {
+                                        transfer_id,
+                                        error,
+                                    }))
+                                    .await
+                                {
+                                    warn!(error = %send_error, "dual-remote transfer retry failure event dropped");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -357,14 +416,31 @@ impl TransferManager {
         command: StartTransferCommand,
         planning_tx: Option<&flume::Sender<PlanningFinished>>,
     ) {
-        let is_local_only = command.direction == TransferDirection::LocalCopy;
+        let direction = command.direction;
+        let is_local_only = direction == TransferDirection::LocalCopy;
+        let is_remote_transfer = direction == TransferDirection::RemoteTransfer;
         let request_tx = if is_local_only {
             None
         } else {
             self.session_source
                 .session_request_tx(command.tab_id, command.session_epoch)
         };
+        let destination_request_tx = if is_remote_transfer {
+            command.destination_remote.as_ref().and_then(|target| {
+                self.session_source
+                    .session_request_tx(target.tab_id, target.session_epoch)
+            })
+        } else {
+            None
+        };
         let transfer_connection_rx = request_tx.as_ref().and_then(|request_tx| {
+            let (responder, response) = oneshot::channel();
+            request_tx
+                .try_send(RemoteSessionRequest::AcquireTransferConnection { responder })
+                .ok()
+                .map(|()| response)
+        });
+        let destination_connection_rx = destination_request_tx.as_ref().and_then(|request_tx| {
             let (responder, response) = oneshot::channel();
             request_tx
                 .try_send(RemoteSessionRequest::AcquireTransferConnection { responder })
@@ -406,7 +482,7 @@ impl TransferManager {
         let event_tx = self.event_tx.clone();
         let next_transfer_id = self.next_transfer_id.clone();
         let cancel_after_task = planning_cancel.clone();
-        let planning_task = match command.direction {
+        let planning_task = match direction {
             TransferDirection::Upload => tokio::task::spawn_blocking(move || {
                 plan_local_upload(
                     command,
@@ -427,29 +503,60 @@ impl TransferManager {
                     planning_cancel,
                 )
             }),
-            TransferDirection::Download => tokio::spawn(async move {
-                let Some(request_tx) = request_tx else {
-                    emit_download_preparation_failed(&event_tx, plan_id).await;
-                    return None;
-                };
-                let (responder, response) = oneshot::channel();
-                if request_tx
-                    .send_async(RemoteSessionRequest::PlanRemoteDownload {
-                        command: Box::new(command),
-                        plan_id,
-                        created_at: root_job.created_at,
-                        next_transfer_id,
-                        cancel: planning_cancel,
-                        responder,
-                    })
-                    .await
-                    .is_err()
-                {
-                    emit_download_preparation_failed(&event_tx, plan_id).await;
-                    return None;
-                }
-                response.await.ok().flatten()
-            }),
+            TransferDirection::Download | TransferDirection::RemoteTransfer => {
+                let has_destination_session =
+                    !is_remote_transfer || destination_request_tx.is_some();
+                tokio::spawn(async move {
+                    if !has_destination_session {
+                        emit_remote_transfer_preparation_failed(
+                            &event_tx,
+                            plan_id,
+                            "The destination session is no longer available. Reconnect and try again.",
+                        )
+                        .await;
+                        return None;
+                    }
+                    let Some(request_tx) = request_tx else {
+                        if is_remote_transfer {
+                            emit_remote_transfer_preparation_failed(
+                                &event_tx,
+                                plan_id,
+                                "The source session is no longer available. Reconnect and try again.",
+                            )
+                            .await;
+                        } else {
+                            emit_download_preparation_failed(&event_tx, plan_id).await;
+                        }
+                        return None;
+                    };
+                    let (responder, response) = oneshot::channel();
+                    if request_tx
+                        .send_async(RemoteSessionRequest::PlanRemoteDownload {
+                            command: Box::new(command),
+                            plan_id,
+                            created_at: root_job.created_at,
+                            next_transfer_id,
+                            cancel: planning_cancel,
+                            responder,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        if is_remote_transfer {
+                            emit_remote_transfer_preparation_failed(
+                                &event_tx,
+                                plan_id,
+                                "The source session is no longer available. Reconnect and try again.",
+                            )
+                            .await;
+                        } else {
+                            emit_download_preparation_failed(&event_tx, plan_id).await;
+                        }
+                        return None;
+                    }
+                    response.await.ok().flatten()
+                })
+            }
         };
 
         std::mem::drop(tokio::spawn(async move {
@@ -461,6 +568,37 @@ impl TransferManager {
                         PlanningOutcome::Ready {
                             target: TransferTarget::LocalOnly,
                             jobs,
+                        }
+                    } else if is_remote_transfer {
+                        match (transfer_connection_rx, destination_connection_rx) {
+                            (Some(source_rx), Some(destination_rx)) => {
+                                tokio::select! {
+                                    _ = cancel_after_task.cancelled() => PlanningOutcome::Cancelled,
+                                    res = async { tokio::join!(source_rx, destination_rx) } => {
+                                        match res {
+                                            (Ok(source), Ok(destination)) => PlanningOutcome::Ready {
+                                                target: TransferTarget::DualRemote {
+                                                    source,
+                                                    destination,
+                                                },
+                                                jobs,
+                                            },
+                                            _ => PlanningOutcome::HandoffFailed {
+                                                jobs,
+                                                error: transfer_handoff_error(
+                                                    "One or both remote connections closed. Reconnect and try again.",
+                                                ),
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                            _ => PlanningOutcome::HandoffFailed {
+                                jobs,
+                                error: transfer_handoff_error(
+                                    "One or both remote sessions have no transfer channel.",
+                                ),
+                            },
                         }
                     } else if let Some(connection_rx) = transfer_connection_rx {
                         tokio::select! {
@@ -680,10 +818,10 @@ impl TransferManager {
         if let Some(queued) = completed.auto_requeue {
             self.push_pending(queued);
         }
-        if let (Some(plan_id), Some(session)) = (completed_plan_id, completed.reusable_session) {
-            self.return_idle_session(plan_id, session);
-        }
         if let Some(plan_id) = completed_plan_id {
+            for session in completed.reusable_sessions {
+                self.return_idle_session(plan_id, session);
+            }
             self.cleanup_plan_if_idle(plan_id);
         }
     }
@@ -709,7 +847,12 @@ impl TransferManager {
 
     fn return_idle_session(&mut self, plan_id: TransferPlanId, session: Arc<TransferSessionSlot>) {
         let sessions = self.idle_sessions.entry(plan_id).or_default();
-        if sessions.len() < MAX_IDLE_SESSIONS_PER_PLAN {
+        let direction = session.direction();
+        let same_direction_count = sessions
+            .iter()
+            .filter(|existing| existing.direction() == direction)
+            .count();
+        if same_direction_count < MAX_IDLE_SESSIONS_PER_PLAN {
             sessions.push(session);
         }
     }
@@ -789,15 +932,14 @@ impl TransferManager {
         if running >= MAX_CONCURRENT_PER_PLAN {
             return false;
         }
-        if let TransferTarget::Remote(connection) = &queued.target {
-            let channel_cap = connection.max_transfer_channels.load(Ordering::Relaxed);
-            if connection.active_channels.load(Ordering::Relaxed) >= channel_cap {
-                return false;
-            }
+        if target_channel_budget(&queued.target) != TransferChannelBudget::Ready {
+            return false;
         }
         if !matches!(
             queued.job.direction,
-            TransferDirection::Download | TransferDirection::LocalCopy
+            TransferDirection::Download
+                | TransferDirection::LocalCopy
+                | TransferDirection::RemoteTransfer
         ) {
             return true;
         }
@@ -809,6 +951,77 @@ impl TransferManager {
         }
         let root_pending = self.pending_roots.contains(root_id);
         !root_pending && !self.running.contains_key(root_id)
+    }
+
+    async fn fail_unsatisfiable_pending(&mut self) {
+        let mut index = 0;
+        while index < self.pending.len() {
+            let exceeds = self.pending.get(index).is_some_and(|queued| {
+                target_channel_budget(&queued.target) == TransferChannelBudget::ExceedsCeiling
+            });
+            if !exceeds {
+                index += 1;
+                continue;
+            }
+            let Some(queued) = self.remove_pending(index) else {
+                break;
+            };
+            let transfer_id = queued.job.id;
+            let plan_id = queued.plan_id;
+            let (error, retry_target) = match &queued.target {
+                TransferTarget::DualRemote {
+                    source,
+                    destination,
+                } => (
+                    UserFacingError::new(
+                        ErrorCode::ChannelClosed,
+                        "Server Channel Limit Reached",
+                        "This server does not allow enough simultaneous SFTP channels for a remote-to-remote transfer alongside the open tabs. Close an extra tab on this server and try again.",
+                    )
+                    .with_retryable(true),
+                    Some(RetryConnection::DualRemote {
+                        source_key: source.connection_key.clone(),
+                        source: Arc::downgrade(source),
+                        destination_key: destination.connection_key.clone(),
+                        destination: Arc::downgrade(destination),
+                    }),
+                ),
+                TransferTarget::Remote(connection) => (
+                    UserFacingError::new(
+                        ErrorCode::ChannelClosed,
+                        "Server Channel Limit Reached",
+                        "This server does not allow another simultaneous SFTP channel alongside the open tabs. Close an extra tab on this server and try again.",
+                    )
+                    .with_retryable(true),
+                    Some(RetryConnection::Remote {
+                        connection_key: connection.connection_key.clone(),
+                        connection: Arc::downgrade(connection),
+                    }),
+                ),
+                TransferTarget::LocalOnly => continue,
+            };
+            if let Some(target) = retry_target {
+                self.retry_routes.insert(
+                    transfer_id,
+                    RetryRoute {
+                        target,
+                        plan_id,
+                        job: queued.job,
+                    },
+                );
+            }
+            if let Err(send_error) = self
+                .event_tx
+                .send_async(AppEvent::TransferFailed(TransferFailure {
+                    transfer_id,
+                    error,
+                }))
+                .await
+            {
+                warn!(error = %send_error, "channel-limit transfer failure event dropped");
+            }
+            self.cleanup_plan_if_idle(plan_id);
+        }
     }
 
     /// Whether this job may clear its plan's destination before transferring.
@@ -883,6 +1096,7 @@ impl TransferManager {
     }
 
     async fn start_queued(&mut self, complete_tx: &flume::Sender<CompletedTransfer>) {
+        self.fail_unsatisfiable_pending().await;
         while self.running.len() < MAX_CONCURRENT_TRANSFERS {
             let Some(position) = self.next_queued_position() else {
                 return;
@@ -955,7 +1169,7 @@ impl TransferManager {
                                     }),
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
-                                    reusable_session: None,
+                                    reusable_sessions: Vec::new(),
                                 }
                             }
                             TransferJobOutcome::Completed | TransferJobOutcome::Skipped { .. } => {
@@ -964,7 +1178,7 @@ impl TransferManager {
                                     retry_route: None,
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
-                                    reusable_session: None,
+                                    reusable_sessions: Vec::new(),
                                 }
                             }
                         };
@@ -977,9 +1191,9 @@ impl TransferManager {
                     let connection_key = connection.host_port_string.clone();
                     let retry_connection = connection.clone();
                     let idle_session = self.take_idle_session(plan_id, job.direction);
-                    let active_at_start =
-                        connection.active_channels.fetch_add(1, Ordering::Relaxed) + 1;
+                    let active_at_start = connection.reserve_transfer_channels(1);
                     std::mem::drop(tokio::spawn(async move {
+                        let channel_guard = ChannelReservation::single(connection.clone());
                         // Opening a transfer channel costs several round trips (channel
                         // open, subsystem, SFTP init, limits). Awaiting it here would
                         // serialize every start behind the previous one and cap
@@ -1001,10 +1215,7 @@ impl TransferManager {
                                     Arc::new(TransferSessionSlot::with_facts(session, facts))
                                 }
                                 Err(error) => {
-                                    connection.active_channels.fetch_sub(1, Ordering::Relaxed);
-                                    if let Ok(mut last_used) = connection.last_used.lock() {
-                                        *last_used = std::time::Instant::now();
-                                    }
+                                    std::mem::drop(channel_guard);
                                     let completed = finish_failed_transfer(
                                         &event_tx,
                                         &retry_connection,
@@ -1038,10 +1249,7 @@ impl TransferManager {
                             may_clear_destination,
                         )
                         .await;
-                        connection.active_channels.fetch_sub(1, Ordering::Relaxed);
-                        if let Ok(mut last_used) = connection.last_used.lock() {
-                            *last_used = std::time::Instant::now();
-                        }
+                        std::mem::drop(channel_guard);
                         let completed = match outcome {
                             TransferJobOutcome::Failed { error } => {
                                 finish_failed_transfer(
@@ -1063,7 +1271,7 @@ impl TransferManager {
                                     retry_route: None,
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
-                                    reusable_session: Some(transfer_session),
+                                    reusable_sessions: vec![transfer_session],
                                 }
                             }
                             TransferJobOutcome::Skipped { reusable_session } => CompletedTransfer {
@@ -1071,11 +1279,195 @@ impl TransferManager {
                                 retry_route: None,
                                 auto_requeue: None,
                                 trimmed_channel_cap: None,
-                                reusable_session: reusable_session.then_some(transfer_session),
+                                reusable_sessions: if reusable_session {
+                                    vec![transfer_session]
+                                } else {
+                                    Vec::new()
+                                },
                             },
                         };
                         if let Err(error) = complete_tx.send_async(completed).await {
                             warn!(error = %error, "transfer completion bookkeeping dropped");
+                        }
+                    }));
+                }
+                TransferTarget::DualRemote {
+                    source,
+                    destination,
+                } => {
+                    let same_connection = Arc::ptr_eq(&source, &destination);
+                    let same_server =
+                        same_connection || source.connection_key == destination.connection_key;
+                    let dest_host_port = destination.host_port_string.clone();
+                    let idle_source = self.take_idle_session(plan_id, TransferDirection::Download);
+                    let idle_dest = self.take_idle_session(plan_id, TransferDirection::Upload);
+                    let (source_active_at_start, dest_active_at_start, channel_guard) =
+                        if same_connection {
+                            let active = source.reserve_transfer_channels(2);
+                            (
+                                active,
+                                active,
+                                ChannelReservation::dual_same(source.clone()),
+                            )
+                        } else {
+                            let src_active = source.reserve_transfer_channels(1);
+                            let dst_active = destination.reserve_transfer_channels(1);
+                            (
+                                src_active,
+                                dst_active,
+                                ChannelReservation::dual_distinct(
+                                    source.clone(),
+                                    destination.clone(),
+                                ),
+                            )
+                        };
+                    std::mem::drop(tokio::spawn(async move {
+                        let source_session = match idle_source {
+                            Some(session) => session,
+                            None => match open_transfer_session(
+                                &source.handle,
+                                TransferDirection::Download,
+                            )
+                            .await
+                            {
+                                Ok((session, single_channel_only)) => {
+                                    if single_channel_only {
+                                        source.cap_transfer_concurrency(
+                                            crate::pool::MIN_CHANNELS_PER_CONNECTION,
+                                        );
+                                    }
+                                    Arc::new(TransferSessionSlot::with_facts(
+                                        session,
+                                        PlanTransferFacts::default(),
+                                    ))
+                                }
+                                Err(error) => {
+                                    std::mem::drop(channel_guard);
+                                    let completed = finish_failed_dual_transfer(
+                                        &event_tx,
+                                        &source,
+                                        &destination,
+                                        plan_id,
+                                        retry_job,
+                                        backoff_retries,
+                                        source_active_at_start,
+                                        dest_active_at_start,
+                                        cancel.is_cancelled(),
+                                        error,
+                                    )
+                                    .await;
+                                    if let Err(send_error) = complete_tx.send_async(completed).await
+                                    {
+                                        warn!(
+                                            error = %send_error,
+                                            "dual-remote transfer completion bookkeeping dropped"
+                                        );
+                                    }
+                                    return;
+                                }
+                            },
+                        };
+                        let dest_session = match idle_dest {
+                            Some(session) => session,
+                            None => match open_transfer_session(
+                                &destination.handle,
+                                TransferDirection::Upload,
+                            )
+                            .await
+                            {
+                                Ok((session, single_channel_only)) => {
+                                    if single_channel_only {
+                                        destination.cap_transfer_concurrency(
+                                            crate::pool::MIN_CHANNELS_PER_CONNECTION,
+                                        );
+                                    }
+                                    Arc::new(TransferSessionSlot::with_facts(session, facts))
+                                }
+                                Err(error) => {
+                                    std::mem::drop(channel_guard);
+                                    let completed = finish_failed_dual_transfer(
+                                        &event_tx,
+                                        &source,
+                                        &destination,
+                                        plan_id,
+                                        retry_job,
+                                        backoff_retries,
+                                        source_active_at_start,
+                                        dest_active_at_start,
+                                        cancel.is_cancelled(),
+                                        error,
+                                    )
+                                    .await;
+                                    if let Err(send_error) = complete_tx.send_async(completed).await
+                                    {
+                                        warn!(
+                                            error = %send_error,
+                                            "dual-remote transfer completion bookkeeping dropped"
+                                        );
+                                    }
+                                    return;
+                                }
+                            },
+                        };
+                        let outcome = run_remote_relay_job(
+                            source_session.clone(),
+                            dest_session.clone(),
+                            job,
+                            plan_id,
+                            event_tx.clone(),
+                            cancel.clone(),
+                            conflict_context,
+                            dest_host_port,
+                            same_server,
+                        )
+                        .await;
+                        std::mem::drop(channel_guard);
+                        let completed = match outcome {
+                            TransferJobOutcome::Failed { error } => {
+                                finish_failed_dual_transfer(
+                                    &event_tx,
+                                    &source,
+                                    &destination,
+                                    plan_id,
+                                    retry_job,
+                                    backoff_retries,
+                                    source_active_at_start,
+                                    dest_active_at_start,
+                                    cancel.is_cancelled(),
+                                    error,
+                                )
+                                .await
+                            }
+                            TransferJobOutcome::Completed => {
+                                source.record_transfer_success();
+                                if !same_connection {
+                                    destination.record_transfer_success();
+                                }
+                                CompletedTransfer {
+                                    transfer_id,
+                                    retry_route: None,
+                                    auto_requeue: None,
+                                    trimmed_channel_cap: None,
+                                    reusable_sessions: vec![source_session, dest_session],
+                                }
+                            }
+                            TransferJobOutcome::Skipped { reusable_session } => CompletedTransfer {
+                                transfer_id,
+                                retry_route: None,
+                                auto_requeue: None,
+                                trimmed_channel_cap: None,
+                                reusable_sessions: if reusable_session {
+                                    vec![source_session, dest_session]
+                                } else {
+                                    Vec::new()
+                                },
+                            },
+                        };
+                        if let Err(error) = complete_tx.send_async(completed).await {
+                            warn!(
+                                error = %error,
+                                "dual-remote transfer completion bookkeeping dropped"
+                            );
                         }
                     }));
                 }
@@ -1134,7 +1526,7 @@ async fn finish_failed_transfer(
                 backoff_retries: backoff_retries + 1,
             }),
             trimmed_channel_cap: reduced.or(Some(current_cap)),
-            reusable_session: None,
+            reusable_sessions: Vec::new(),
         };
     }
 
@@ -1161,7 +1553,184 @@ async fn finish_failed_transfer(
         retry_route,
         auto_requeue: None,
         trimmed_channel_cap: reduced,
-        reusable_session: None,
+        reusable_sessions: Vec::new(),
+    }
+}
+
+fn target_channel_budget(target: &TransferTarget) -> TransferChannelBudget {
+    match target {
+        TransferTarget::LocalOnly => TransferChannelBudget::Ready,
+        TransferTarget::Remote(connection) => connection.transfer_channel_budget(1),
+        TransferTarget::DualRemote {
+            source,
+            destination,
+        } => {
+            if Arc::ptr_eq(source, destination) {
+                source.transfer_channel_budget(2)
+            } else {
+                match (
+                    source.transfer_channel_budget(1),
+                    destination.transfer_channel_budget(1),
+                ) {
+                    (TransferChannelBudget::ExceedsCeiling, _)
+                    | (_, TransferChannelBudget::ExceedsCeiling) => {
+                        TransferChannelBudget::ExceedsCeiling
+                    }
+                    (TransferChannelBudget::Ready, TransferChannelBudget::Ready) => {
+                        TransferChannelBudget::Ready
+                    }
+                    _ => TransferChannelBudget::Wait,
+                }
+            }
+        }
+    }
+}
+
+enum ChannelReservation {
+    Single(Arc<SharedConnection>),
+    DualSame(Arc<SharedConnection>),
+    DualDistinct {
+        source: Arc<SharedConnection>,
+        destination: Arc<SharedConnection>,
+    },
+}
+
+impl ChannelReservation {
+    fn single(connection: Arc<SharedConnection>) -> Self {
+        Self::Single(connection)
+    }
+
+    fn dual_same(connection: Arc<SharedConnection>) -> Self {
+        Self::DualSame(connection)
+    }
+
+    fn dual_distinct(source: Arc<SharedConnection>, destination: Arc<SharedConnection>) -> Self {
+        Self::DualDistinct {
+            source,
+            destination,
+        }
+    }
+}
+
+impl Drop for ChannelReservation {
+    fn drop(&mut self) {
+        match self {
+            Self::Single(connection) => connection.release_transfer_channels(1),
+            Self::DualSame(connection) => connection.release_transfer_channels(2),
+            Self::DualDistinct {
+                source,
+                destination,
+            } => {
+                source.release_transfer_channels(1);
+                destination.release_transfer_channels(1);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_failed_dual_transfer(
+    event_tx: &flume::Sender<AppEvent>,
+    source: &Arc<SharedConnection>,
+    destination: &Arc<SharedConnection>,
+    plan_id: TransferPlanId,
+    job: TransferJob,
+    backoff_retries: u8,
+    source_active_at_start: usize,
+    dest_active_at_start: usize,
+    cancelled: bool,
+    error: macsftp_core::UserFacingError,
+) -> CompletedTransfer {
+    let transfer_id = job.id;
+    let same_connection = Arc::ptr_eq(source, destination);
+    let mut reduced = None;
+    if !cancelled && is_concurrency_sensitive_error(&error) {
+        if source_active_at_start > crate::pool::MIN_CHANNELS_PER_CONNECTION {
+            reduced = source.reduce_transfer_concurrency(source_active_at_start);
+        }
+        if !same_connection && dest_active_at_start > crate::pool::MIN_CHANNELS_PER_CONNECTION {
+            let dest_reduced = destination.reduce_transfer_concurrency(dest_active_at_start);
+            reduced = reduced.or(dest_reduced);
+        }
+    }
+    let target = TransferTarget::DualRemote {
+        source: Arc::clone(source),
+        destination: Arc::clone(destination),
+    };
+    let source_cap = source.max_transfer_channels.load(Ordering::Acquire);
+    let dest_cap = destination.max_transfer_channels.load(Ordering::Acquire);
+    let cap_lowered = source_cap < source_active_at_start || dest_cap < dest_active_at_start;
+    let can_auto_requeue = !cancelled
+        && backoff_retries < MAX_CONCURRENCY_BACKOFF_RETRIES
+        && cap_lowered
+        && target_channel_budget(&target) != TransferChannelBudget::ExceedsCeiling
+        && is_concurrency_sensitive_error(&error);
+    if can_auto_requeue {
+        return CompletedTransfer {
+            transfer_id,
+            retry_route: None,
+            auto_requeue: Some(QueuedTransfer {
+                target,
+                plan_id,
+                job,
+                backoff_retries: backoff_retries + 1,
+            }),
+            trimmed_channel_cap: reduced.or(Some(source_cap.min(dest_cap))),
+            reusable_sessions: Vec::new(),
+        };
+    }
+
+    let retryable = error.retryable;
+    if let Err(send_error) = event_tx
+        .send_async(AppEvent::TransferFailed(TransferFailure {
+            transfer_id,
+            error,
+        }))
+        .await
+    {
+        warn!(error = %send_error, "dual-remote transfer failure event dropped");
+    }
+    let retry_route = retryable.then_some(RetryRoute {
+        target: RetryConnection::DualRemote {
+            source_key: source.connection_key.clone(),
+            source: Arc::downgrade(source),
+            destination_key: destination.connection_key.clone(),
+            destination: Arc::downgrade(destination),
+        },
+        plan_id,
+        job,
+    });
+    CompletedTransfer {
+        transfer_id,
+        retry_route,
+        auto_requeue: None,
+        trimmed_channel_cap: reduced,
+        reusable_sessions: Vec::new(),
+    }
+}
+
+async fn emit_remote_transfer_preparation_failed(
+    event_tx: &flume::Sender<AppEvent>,
+    plan_id: TransferPlanId,
+    detail: &'static str,
+) {
+    if let Err(error) = event_tx
+        .send_async(AppEvent::TransferPlanFailed {
+            plan_id,
+            error: UserFacingError::new(
+                ErrorCode::ChannelClosed,
+                "Remote Transfer Preparation Failed",
+                detail,
+            )
+            .with_retryable(true),
+        })
+        .await
+    {
+        warn!(
+            error = %error,
+            plan_id = plan_id.0,
+            "remote transfer preparation failure event dropped"
+        );
     }
 }
 
@@ -1577,7 +2146,7 @@ mod tests {
             retry_route: None,
             auto_requeue: None,
             trimmed_channel_cap: None,
-            reusable_session: None,
+            reusable_sessions: Vec::new(),
         });
 
         assert!(!manager.running.contains_key(&TransferId(1)));
@@ -1597,7 +2166,7 @@ mod tests {
             retry_route: None,
             auto_requeue: None,
             trimmed_channel_cap: None,
-            reusable_session: None,
+            reusable_sessions: Vec::new(),
         });
 
         assert!(!manager.running.contains_key(&TransferId(2)));
@@ -1656,7 +2225,7 @@ mod tests {
             retry_route: Some(retry),
             auto_requeue: None,
             trimmed_channel_cap: None,
-            reusable_session: None,
+            reusable_sessions: Vec::new(),
         });
 
         assert!(!manager.running.contains_key(&TransferId(1)));
@@ -1788,6 +2357,7 @@ mod tests {
             session_epoch: 1,
             profile_id: macsftp_core::ProfileId(1),
             remote_connection_key: None,
+            destination_remote: None,
             direction: TransferDirection::Upload,
             sources: vec![TransferEndpoint::Local(LocalPath::new("/tmp/source"))],
             destination: TransferEndpoint::Remote(RemotePath::new("/remote/dest")),
@@ -2381,7 +2951,7 @@ mod tests {
             retry_route: None,
             auto_requeue: None,
             trimmed_channel_cap: Some(1),
-            reusable_session: None,
+            reusable_sessions: Vec::new(),
         });
         assert_eq!(
             manager
@@ -2431,6 +3001,7 @@ mod tests {
             session_epoch: 0,
             profile_id: macsftp_core::ProfileId::default(),
             remote_connection_key: None,
+            destination_remote: None,
             direction: TransferDirection::LocalCopy,
             sources: sources
                 .into_iter()
@@ -3139,5 +3710,111 @@ mod tests {
         );
         assert!(!dst_path.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn same_server_dual_remote_fails_fast_when_ceiling_too_tight_and_retries_when_freed() {
+        let Some(server) = SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let src_file = server.fixture_dir.join("dual-ceiling-src.txt");
+        let dst_file = server.fixture_dir.join("dual-ceiling-dst.txt");
+        std::fs::write(&src_file, b"dual-ceiling-payload").expect("write src");
+
+        let connection = connect_test_server(&server).await;
+        // Simulate 1 active browsing channel and a tight bastion ceiling of 2:
+        // same-server DualRemote needs 2 transfer channels (1 + 2 > 2 -> ExceedsCeiling).
+        connection.active_channels.store(1, Ordering::Release);
+        connection
+            .active_transfer_channels
+            .store(0, Ordering::Release);
+        connection.cap_transfer_concurrency(2);
+
+        let (event_tx, event_rx) = flume::bounded(64);
+        let (complete_tx, complete_rx) = flume::bounded(16);
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
+
+        let job = TransferJob {
+            id: TransferId(501),
+            direction: TransferDirection::RemoteTransfer,
+            source: TransferEndpoint::Remote(RemotePath::new(src_file.display().to_string())),
+            destination: TransferEndpoint::Remote(RemotePath::new(dst_file.display().to_string())),
+            state: TransferState::Queued,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+            warnings: Vec::new(),
+            created_at: Timestamp::from_secs_since_epoch(1),
+        };
+        manager
+            .enqueue(
+                TransferTarget::DualRemote {
+                    source: connection.clone(),
+                    destination: connection.clone(),
+                },
+                TransferPlanId(50),
+                vec![job],
+                true,
+                &HashSet::new(),
+            )
+            .await;
+
+        manager.start_queued(&complete_tx).await;
+        assert!(
+            manager.pending.is_empty(),
+            "unsatisfiable DualRemote job must be drained immediately instead of wedging"
+        );
+        assert!(manager.running.is_empty());
+
+        let failure = match event_rx.try_recv() {
+            Ok(AppEvent::TransferFailed(failure)) => failure,
+            other => panic!("expected immediate TransferFailed on tight ceiling, got {other:?}"),
+        };
+        assert_eq!(failure.transfer_id, TransferId(501));
+        assert_eq!(failure.error.title, "Server Channel Limit Reached");
+        assert!(failure.error.retryable);
+
+        // Now raise ceiling (or close browsing channel) and verify DualRemote Retry succeeds!
+        connection
+            .transfer_channel_ceiling
+            .store(MAX_CHANNELS_PER_CONNECTION, Ordering::Release);
+        manager
+            .handle_request(
+                TransferManagerRequest::Retry {
+                    transfer_id: TransferId(501),
+                },
+                None,
+            )
+            .await;
+        manager.start_queued(&complete_tx).await;
+        let completed =
+            tokio::time::timeout(std::time::Duration::from_secs(10), complete_rx.recv_async())
+                .await
+                .expect("retried dual-remote job should finish")
+                .expect("completion channel open");
+        manager.handle_completed(completed);
+
+        let mut completed_seen = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(
+                event,
+                AppEvent::TransferCompleted {
+                    transfer_id: TransferId(501)
+                }
+            ) {
+                completed_seen = true;
+            }
+        }
+        assert!(completed_seen, "retried DualRemote job must complete");
+        assert_eq!(
+            std::fs::read_to_string(&dst_file).expect("read dst"),
+            "dual-ceiling-payload"
+        );
+        assert_eq!(
+            connection.active_transfer_channels.load(Ordering::Acquire),
+            0,
+            "all reserved transfer channels must be released"
+        );
     }
 }

@@ -2956,12 +2956,38 @@ pub struct ConnectCommand {
     pub settings: ConnectionSettings,
 }
 
+/// Destination remote session identity for a `Remote -> Remote` relay transfer.
+///
+/// Field ownership convention on [`StartTransferCommand`] for
+/// [`TransferDirection::RemoteTransfer`]:
+/// - Top-level `tab_id` / `session_epoch` / `profile_id` identify the **source**
+///   remote tab.
+/// - `destination_remote` identifies the **destination** remote tab.
+/// - `remote_connection_key` carries the **destination** remote tab's
+///   [`ConnectionKey`] so post-transfer refreshes reload only tabs connected to
+///   the destination server.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartTransferCommand {
+pub struct RemoteTransferTarget {
     pub tab_id: TabId,
     pub session_epoch: u64,
     pub profile_id: ProfileId,
+    pub connection_key: Option<ConnectionKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartTransferCommand {
+    /// For `Upload`/`Download`, the remote tab; for `LocalCopy`, the source
+    /// local tab; for `RemoteTransfer`, the **source** remote tab.
+    pub tab_id: TabId,
+    pub session_epoch: u64,
+    pub profile_id: ProfileId,
+    /// Connection key of the remote server whose directory should be refreshed
+    /// on completion. For `RemoteTransfer`, this is the **destination** server's
+    /// connection key.
     pub remote_connection_key: Option<ConnectionKey>,
+    /// Populated only for [`TransferDirection::RemoteTransfer`], identifying the
+    /// **destination** remote tab.
+    pub destination_remote: Option<RemoteTransferTarget>,
     pub direction: TransferDirection,
     pub sources: Vec<TransferEndpoint>,
     pub destination: TransferEndpoint,
@@ -4274,6 +4300,7 @@ pub enum TransferDirection {
     Upload,
     Download,
     LocalCopy,
+    RemoteTransfer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

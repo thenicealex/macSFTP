@@ -34,15 +34,15 @@ pub(crate) enum ContextMenuTarget {
 /// group, an ellipsis on items that still ask for input or confirmation, and
 /// commands that exist but are unavailable right now are disabled instead of
 /// hidden. `self_connected` gates single-pane remote actions, while
-/// `can_transfer_to_opposite` gates cross-pane Upload/Download independently
-/// (e.g., two connected remote panes allow editing/renaming locally in each
-/// pane while disabling cross-pane Download).
+/// `can_transfer_to_opposite` gates cross-pane Upload/Download/Copy/Transfer
+/// independently (e.g., a connected remote pane opposite a disconnected remote
+/// pane keeps local file operations enabled while disabling cross-pane transfer).
 pub(crate) fn file_context_menu(
     side: FsSide,
     target: ContextMenuTarget,
     self_connected: bool,
     can_transfer_to_opposite: bool,
-    opposite_is_local: bool,
+    opposite_side: Option<FsSide>,
     can_paste: bool,
     show_hidden_files: bool,
 ) -> NativeMenu {
@@ -65,7 +65,7 @@ pub(crate) fn file_context_menu(
             let menu = NativeMenu::new()
                 .menu("Open", Box::new(OpenSelectedEntry))
                 .separator();
-            let menu = if opposite_is_local {
+            let menu = if opposite_side == Some(FsSide::Local) {
                 menu.menu_with_disabled(
                     "Copy to Opposite Pane",
                     !can_transfer_to_opposite,
@@ -97,15 +97,23 @@ pub(crate) fn file_context_menu(
                 FileKind::Directory | FileKind::Symlink => "Open",
                 _ => "Open for Editing",
             };
-            NativeMenu::new()
+            let menu = NativeMenu::new()
                 .menu_with_disabled(open_label, !self_connected, Box::new(OpenSelectedEntry))
-                .separator()
-                .menu_with_disabled(
+                .separator();
+            let menu = if opposite_side == Some(FsSide::Remote) {
+                menu.menu_with_disabled(
+                    "Transfer to Opposite Pane",
+                    !can_transfer_to_opposite,
+                    Box::new(TransferSelection),
+                )
+            } else {
+                menu.menu_with_disabled(
                     "Download",
                     !can_transfer_to_opposite,
                     Box::new(DownloadSelection),
                 )
-                .separator()
+            };
+            menu.separator()
                 .menu_with_disabled("Rename…", !self_connected, Box::new(RenameEntry))
                 .menu_with_disabled("New Folder…", !self_connected, Box::new(NewFolder))
                 .separator()
@@ -183,9 +191,9 @@ impl Workspace {
         let self_connected = side == FsSide::Local || connected_transfer_session(tab).is_some();
         let show_hidden_files = tab.show_hidden;
         let can_transfer_to_opposite = self.can_transfer_between_active_panes();
-        let opposite_is_local = self
+        let opposite_side = self
             .active_tab(slot.opposite())
-            .is_some_and(|opposite| opposite.fs_side() == Some(FsSide::Local));
+            .and_then(|opposite| opposite.fs_side());
         let can_paste = self.can_paste_into_slot(slot);
         let target = match entry_index.and_then(|index| self.entry_kind_at(slot, index)) {
             Some(kind) => ContextMenuTarget::Entry(kind),
@@ -196,7 +204,7 @@ impl Workspace {
             target,
             self_connected,
             can_transfer_to_opposite,
-            opposite_is_local,
+            opposite_side,
             can_paste,
             show_hidden_files,
         );
@@ -307,7 +315,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::Directory),
             true,
             true,
-            false,
+            Some(FsSide::Remote),
             true,
             false,
         );
@@ -349,7 +357,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::File),
             true,
             true,
-            false,
+            Some(FsSide::Remote),
             true,
             false,
         );
@@ -365,7 +373,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::File),
             true,
             true,
-            true,
+            Some(FsSide::Local),
             true,
             false,
         );
@@ -382,7 +390,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::File),
             true,
             true,
-            true,
+            Some(FsSide::Local),
             true,
             true,
         );
@@ -424,7 +432,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::Directory),
             false,
             false,
-            true,
+            Some(FsSide::Local),
             true,
             false,
         );
@@ -442,22 +450,39 @@ mod tests {
     }
 
     #[test]
-    fn connected_remote_with_remote_opposite_keeps_file_ops_enabled_but_disables_download() {
-        let menu = file_context_menu(
+    fn remote_to_remote_menu_offers_transfer_to_opposite_pane() {
+        let enabled = file_context_menu(
+            FsSide::Remote,
+            ContextMenuTarget::Entry(FileKind::File),
+            true,
+            true,
+            Some(FsSide::Remote),
+            true,
+            false,
+        );
+        assert_eq!(layout(&enabled)[0], (Some("Open for Editing"), false));
+        assert_eq!(
+            layout(&enabled)[2],
+            (Some("Transfer to Opposite Pane"), false)
+        );
+        assert_action::<TransferSelection>(&enabled, "Transfer to Opposite Pane");
+        assert_action::<PasteFiles>(&enabled, "Paste");
+
+        let opposite_disconnected = file_context_menu(
             FsSide::Remote,
             ContextMenuTarget::Entry(FileKind::File),
             true,
             false,
-            false,
+            Some(FsSide::Remote),
             false,
             false,
         );
-        for (label, disabled) in layout(&menu) {
+        for (label, disabled) in layout(&opposite_disconnected) {
             match label {
-                Some("Download") | Some("Paste") => {
+                Some("Transfer to Opposite Pane") | Some("Paste") => {
                     assert!(
                         disabled,
-                        "{label:?} requires opposite Local pane / clipboard"
+                        "{label:?} requires opposite Remote pane to be connected / clipboard"
                     )
                 }
                 Some(_) => assert!(
@@ -476,7 +501,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::File),
             true,
             false,
-            false,
+            Some(FsSide::Remote),
             true,
             false,
         );
@@ -491,7 +516,7 @@ mod tests {
             ContextMenuTarget::Entry(FileKind::File),
             true,
             true,
-            false,
+            Some(FsSide::Remote),
             false,
             false,
         );
@@ -513,7 +538,7 @@ mod tests {
             ContextMenuTarget::Background,
             true,
             false,
-            false,
+            None,
             true,
             false,
         );
@@ -536,7 +561,7 @@ mod tests {
             ContextMenuTarget::Background,
             false,
             false,
-            true,
+            Some(FsSide::Local),
             true,
             true,
         );

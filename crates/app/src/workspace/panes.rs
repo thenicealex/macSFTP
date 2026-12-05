@@ -1324,6 +1324,10 @@ impl crate::workspace::Workspace {
             (Some(FsSide::Local), Some(FsSide::Local)) => {
                 target_tab.local().is_some_and(|local| local.path.is_some())
             }
+            (Some(FsSide::Remote), Some(FsSide::Remote)) => {
+                connected_transfer_session(source_tab).is_some()
+                    && connected_transfer_session(target_tab).is_some()
+            }
             _ => false,
         }
     }
@@ -1411,11 +1415,18 @@ impl crate::workspace::Workspace {
                 self.begin_local_copy_between(source_tab_id, target_tab_id, sources, cx);
             }
             (FsSide::Remote, FsSide::Remote) => {
-                self.show_status(
-                    "Server-to-server transfers aren’t supported yet. Paste into a local folder pane."
-                        .into(),
-                    cx,
-                );
+                let sources: Vec<RemotePath> = copied
+                    .iter()
+                    .filter_map(|path| match path {
+                        EntryPath::Remote(remote) => Some(remote.clone()),
+                        EntryPath::Local(_) => None,
+                    })
+                    .collect();
+                if sources.is_empty() {
+                    self.show_status("Nothing to paste.".into(), cx);
+                    return;
+                }
+                self.begin_remote_transfer_between(source_tab_id, target_tab_id, sources, cx);
             }
         }
     }

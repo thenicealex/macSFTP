@@ -754,6 +754,7 @@ mod tests {
                     1,
                 )),
             }),
+            destination_remote: None,
             direction: TransferDirection::Upload,
             sources: vec![TransferEndpoint::Local(source)],
             destination: TransferEndpoint::Remote(macsftp_core::RemotePath::new(destination)),
@@ -980,6 +981,7 @@ mod tests {
             session_epoch: 1,
             profile_id: ProfileId(1),
             remote_connection_key: None,
+            destination_remote: None,
             direction: TransferDirection::Upload,
             sources: vec![
                 TransferEndpoint::Local(LocalPath::new(ok_file.display().to_string())),
@@ -1057,6 +1059,7 @@ mod tests {
             session_epoch: 1,
             profile_id: ProfileId(1),
             remote_connection_key: None,
+            destination_remote: None,
             direction: TransferDirection::Upload,
             sources: vec![TransferEndpoint::Local(LocalPath::new(
                 fixture_root.display().to_string(),

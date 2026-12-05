@@ -668,10 +668,20 @@ impl crate::workspace::Workspace {
                 };
                 (selected_count > 0, tooltip.to_string())
             }
-            (Some(FsSide::Remote), Some(FsSide::Remote)) => (
-                false,
-                "Server-to-server transfers aren’t supported yet".to_string(),
-            ),
+            (Some(FsSide::Remote), Some(FsSide::Remote)) => {
+                let both_connected = tab_state
+                    .is_some_and(|tab| connected_transfer_session(tab).is_some())
+                    && opposite_tab.is_some_and(|tab| connected_transfer_session(tab).is_some());
+                let tooltip = if both_connected {
+                    match slot {
+                        PaneSlot::Left => "Transfer to Right Pane",
+                        PaneSlot::Right => "Transfer to Left Pane",
+                    }
+                } else {
+                    "Connect both servers to transfer"
+                };
+                (both_connected && selected_count > 0, tooltip.to_string())
+            }
             _ => (
                 false,
                 "Open local folders or a server connection to transfer".to_string(),
@@ -1804,11 +1814,15 @@ impl crate::workspace::Workspace {
                         }
                     }
                     (Some(FsSide::Remote), Some(FsSide::Remote)) => {
-                        workspace.show_status(
-                            "Server-to-server transfers aren’t supported yet. Open a local folder in the opposite pane."
-                                .into(),
-                            cx,
-                        );
+                        let sources = payload.remote_sources();
+                        if !sources.is_empty() {
+                            workspace.begin_remote_transfer_between(
+                                source_tab_id,
+                                target_tab_id,
+                                sources,
+                                cx,
+                            );
+                        }
                     }
                     _ => {
                         workspace.show_status(

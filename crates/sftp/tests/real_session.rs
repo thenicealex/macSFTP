@@ -205,6 +205,7 @@ fn start_transfer(
             session_epoch: EPOCH,
             profile_id: ProfileId(1),
             remote_connection_key: None,
+            destination_remote: None,
             direction,
             sources: vec![source],
             destination,
@@ -1529,6 +1530,7 @@ async fn runtime_plans_and_executes_single_file_upload_and_download() {
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Upload,
                 sources: vec![TransferEndpoint::Local(macsftp_core::LocalPath::new(
                     upload_source.display().to_string(),
@@ -1557,6 +1559,7 @@ async fn runtime_plans_and_executes_single_file_upload_and_download() {
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     download_source.display().to_string(),
@@ -1636,6 +1639,7 @@ async fn runtime_directory_upload_survives_browsing_tab_close() {
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Upload,
                 sources: vec![TransferEndpoint::Local(macsftp_core::LocalPath::new(
                     source_root.display().to_string(),
@@ -1752,6 +1756,7 @@ async fn runtime_streams_and_executes_directory_download() {
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     source_root.display().to_string(),
@@ -1871,6 +1876,7 @@ async fn runtime_downloads_directory_with_in_tree_relative_symlinks_and_rejects_
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     source_root.display().to_string(),
@@ -1923,6 +1929,7 @@ async fn runtime_downloads_directory_with_in_tree_relative_symlinks_and_rejects_
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     escape_source_root.display().to_string(),
@@ -2033,6 +2040,7 @@ async fn runtime_downloads_multi_directory_tree_with_pipelined_planning() {
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     source_root.display().to_string(),
@@ -2149,6 +2157,7 @@ async fn remote_download_failure_after_progress_emits_plan_failure() {
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(RemotePath::new(
                     source_root.display().to_string(),
@@ -2457,6 +2466,7 @@ async fn runtime_handles_in_flight_transfer_cancellation_and_temp_cleanup() {
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Upload,
                 sources: vec![TransferEndpoint::Local(macsftp_core::LocalPath::new(
                     source_file.display().to_string(),
@@ -2549,6 +2559,7 @@ async fn runtime_handles_in_flight_transfer_cancellation_and_temp_cleanup() {
                 session_epoch: EPOCH,
                 profile_id: ProfileId(1),
                 remote_connection_key: None,
+                destination_remote: None,
                 direction: TransferDirection::Upload,
                 sources: vec![TransferEndpoint::Local(macsftp_core::LocalPath::new(
                     small_source.display().to_string(),
@@ -3505,6 +3516,592 @@ async fn runtime_directory_download_skips_special_files() {
         !destination_root.join("nested/deep/agent.sock").exists(),
         "the special file must not be recreated locally"
     );
+
+    shutdown_transfer_runtime(controller);
+}
+
+#[tokio::test]
+async fn remote_to_remote_relay_same_server_shared_connection_streams_tree_symlinks_and_metadata() {
+    let Some(server) = SshTestServer::spawn() else {
+        eprintln!("skipping test: sshd not available");
+        return;
+    };
+    let known_hosts_path = server.fixture_dir.join("relay_same_server_known_hosts");
+    std::fs::write(
+        &known_hosts_path,
+        format!("[127.0.0.1]:{} {}\n", server.port, server.host_public_key),
+    )
+    .expect("prefill known_hosts");
+    let mut controller = RuntimeController::start(
+        RuntimeBridgeConfig::default(),
+        HostTrustConfig::new(known_hosts_path, None),
+    );
+    let mut events = controller
+        .take_event_receiver()
+        .expect("event receiver should be available once");
+
+    let settings = ConnectionSettings {
+        host: "127.0.0.1".to_string(),
+        port: server.port,
+        username: server.username.clone(),
+        auth: client_key_auth(&server),
+        route: macsftp_core::ResolvedConnectionRoute::Direct,
+    };
+    let shared_identity = ConnectionPoolIdentity::Saved(
+        macsftp_core::AuthFingerprint::ssh_agent(1).with_saved_profile(ProfileId(77)),
+    );
+    let shared_key = macsftp_core::ConnectionKey::new(&settings, shared_identity.clone());
+
+    for (tab_id, session_id) in [(TAB, SESSION), (SECOND_TAB, SECOND_SESSION)] {
+        controller
+            .client()
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id,
+                session_id,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(77),
+                pool_identity: shared_identity.clone(),
+                settings: settings.clone(),
+            }))
+            .expect("connect tab");
+        assert!(matches!(
+            next_runtime_event(&mut events, "TabConnecting").await,
+            AppEvent::TabConnecting { tab_id: id } if id == tab_id
+        ));
+        assert!(matches!(
+            next_runtime_event(&mut events, "TabConnected").await,
+            AppEvent::TabConnected(scoped) if scoped.scope.tab_id == tab_id
+        ));
+    }
+
+    // Build source tree: multi-chunk file (>512 KiB) with custom mode & mtime,
+    // nested file, symlink, and FIFO special file.
+    let source_root = server.fixture_dir.join("relay-same-src");
+    let dest_root = server.fixture_dir.join("relay-same-dst");
+    std::fs::create_dir_all(source_root.join("nested/deep")).expect("create src tree");
+    let large_payload: Vec<u8> = (0..(600 * 1024))
+        .map(|index| ((index * 31 + 7) & 0xFF) as u8)
+        .collect();
+    let large_file = source_root.join("big.bin");
+    std::fs::write(&large_file, &large_payload).expect("write large src file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&large_file, std::fs::Permissions::from_mode(0o751))
+            .expect("set custom permissions");
+    }
+    let nested_file = source_root.join("nested/deep/note.txt");
+    std::fs::write(&nested_file, b"nested relay payload").expect("write nested file");
+    let link_path = source_root.join("nested/link.txt");
+    std::os::unix::fs::symlink("deep/note.txt", &link_path).expect("create symlink");
+    let fifo_path = source_root.join("nested/pipe.fifo");
+    let fifo_status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(fifo_status.success(), "mkfifo must succeed");
+
+    controller
+        .client()
+        .try_send(AppCommand::StartTransfer(StartTransferCommand {
+            tab_id: TAB,
+            session_epoch: EPOCH,
+            profile_id: ProfileId(77),
+            remote_connection_key: Some(shared_key.clone()),
+            destination_remote: Some(macsftp_core::RemoteTransferTarget {
+                tab_id: SECOND_TAB,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(77),
+                connection_key: Some(shared_key.clone()),
+            }),
+            direction: TransferDirection::RemoteTransfer,
+            sources: vec![remote_endpoint(&source_root)],
+            destination: remote_endpoint(&dest_root),
+            metadata_policy: macsftp_core::MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::default(),
+        }))
+        .expect("start same-server remote relay");
+
+    let mut planned = 0usize;
+    let mut finished = 0usize;
+    let mut plan_completed = false;
+    let mut skipped_warnings = Vec::new();
+    let mut created_temps = Vec::new();
+    let mut cleared_temps = Vec::new();
+    loop {
+        match next_runtime_event(&mut events, "same-server relay event").await {
+            AppEvent::TransferPlanStarted(_) => {}
+            AppEvent::TransferPlanProgress(progress) => planned += progress.child_jobs.len(),
+            AppEvent::TransferPlanCompleted { .. } => plan_completed = true,
+            AppEvent::TransferPlanFailed { error, .. } => {
+                panic!("same-server relay planning failed: {error:?}")
+            }
+            AppEvent::TransferPlanCancelled { .. } => panic!("unexpected plan cancel"),
+            AppEvent::TransferRunning(_) | AppEvent::TransferProgress(_) => {}
+            AppEvent::TransferWarning(warning) => skipped_warnings.push(warning),
+            AppEvent::TransferCompleted { .. } => finished += 1,
+            AppEvent::TransferSkipped { .. } => finished += 1,
+            AppEvent::TransferFailed(failure) => {
+                panic!("same-server relay must not fail: {:?}", failure.error)
+            }
+            AppEvent::ResidualTempCreated(record) => created_temps.push(record),
+            AppEvent::ResidualTempCleared { transfer_id, path } => {
+                cleared_temps.push((transfer_id, path))
+            }
+            other => panic!("unexpected same-server relay event: {other:?}"),
+        }
+        if planned > 0 && finished >= planned && plan_completed {
+            break;
+        }
+    }
+
+    assert_eq!(
+        std::fs::read(dest_root.join("big.bin")).expect("read relayed big.bin"),
+        large_payload
+    );
+    assert_eq!(
+        std::fs::read(dest_root.join("nested/deep/note.txt")).expect("read relayed nested file"),
+        b"nested relay payload"
+    );
+    let relayed_link = dest_root.join("nested/link.txt");
+    let link_meta = std::fs::symlink_metadata(&relayed_link).expect("stat relayed link");
+    assert!(
+        link_meta.file_type().is_symlink(),
+        "symlink must be copied as symlink, not dereferenced"
+    );
+    assert_eq!(
+        std::fs::read_link(&relayed_link).expect("read relayed symlink"),
+        std::path::PathBuf::from("deep/note.txt")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dst_mode = std::fs::metadata(dest_root.join("big.bin"))
+            .expect("stat relayed big.bin")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dst_mode, 0o751, "relay must preserve executable mode bits");
+    }
+    assert!(
+        !dest_root.join("nested/pipe.fifo").exists(),
+        "special FIFO must be skipped"
+    );
+    assert!(
+        skipped_warnings
+            .iter()
+            .any(|warning| warning.code == ErrorCode::UnsupportedFileType),
+        "FIFO must emit UnsupportedFileType warning: {skipped_warnings:?}"
+    );
+    assert!(
+        !created_temps.is_empty() && created_temps.len() == cleared_temps.len(),
+        "every created destination temp must be cleared: created={created_temps:?} cleared={cleared_temps:?}"
+    );
+    for entry in std::fs::read_dir(&dest_root).expect("read dest root") {
+        let name = entry
+            .expect("entry")
+            .file_name()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            !name.contains(".macsftp-part-"),
+            "no leftover .macsftp-part-* temp files may remain: {name}"
+        );
+    }
+
+    // Same-server directory copy into itself/descendant must be rejected during planning.
+    controller
+        .client()
+        .try_send(AppCommand::StartTransfer(StartTransferCommand {
+            tab_id: TAB,
+            session_epoch: EPOCH,
+            profile_id: ProfileId(77),
+            remote_connection_key: Some(shared_key.clone()),
+            destination_remote: Some(macsftp_core::RemoteTransferTarget {
+                tab_id: SECOND_TAB,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(77),
+                connection_key: Some(shared_key.clone()),
+            }),
+            direction: TransferDirection::RemoteTransfer,
+            sources: vec![remote_endpoint(&source_root)],
+            destination: remote_endpoint(&source_root.join("nested/copy")),
+            metadata_policy: macsftp_core::MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::default(),
+        }))
+        .expect("start self-descendant relay");
+    loop {
+        match next_runtime_event(&mut events, "self-descendant guard").await {
+            AppEvent::TransferPlanStarted(_) => {}
+            AppEvent::TransferPlanFailed { error, .. } => {
+                assert_eq!(error.title, "Cannot Copy Folder Into Itself");
+                break;
+            }
+            other => panic!("expected TransferPlanFailed for self-descendant copy, got {other:?}"),
+        }
+    }
+
+    // Same-server single file src == dst: OverwriteAll must refuse without truncating,
+    // while Ask -> KeepBoth creates `<stem> (copy).<ext>`.
+    let same_file = server.fixture_dir.join("same-file-guard.txt");
+    std::fs::write(&same_file, b"precious-content").expect("write same file");
+    controller
+        .client()
+        .try_send(AppCommand::StartTransfer(StartTransferCommand {
+            tab_id: TAB,
+            session_epoch: EPOCH,
+            profile_id: ProfileId(77),
+            remote_connection_key: Some(shared_key.clone()),
+            destination_remote: Some(macsftp_core::RemoteTransferTarget {
+                tab_id: SECOND_TAB,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(77),
+                connection_key: Some(shared_key.clone()),
+            }),
+            direction: TransferDirection::RemoteTransfer,
+            sources: vec![remote_endpoint(&same_file)],
+            destination: remote_endpoint(&same_file),
+            metadata_policy: macsftp_core::MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+        }))
+        .expect("start same-file overwrite");
+    loop {
+        match next_runtime_event(&mut events, "same-file overwrite guard").await {
+            AppEvent::TransferPlanStarted(_)
+            | AppEvent::TransferPlanProgress(_)
+            | AppEvent::TransferPlanCompleted { .. }
+            | AppEvent::TransferPlanCancelled { .. }
+            | AppEvent::TransferRunning(_) => {}
+            AppEvent::TransferFailed(failure) => {
+                assert_eq!(
+                    failure.error.title,
+                    "Source and Destination Are the Same File"
+                );
+                break;
+            }
+            other => panic!("expected TransferFailed for same-file overwrite, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(&same_file).expect("verify untouched same file"),
+        b"precious-content"
+    );
+
+    controller
+        .client()
+        .try_send(AppCommand::StartTransfer(StartTransferCommand {
+            tab_id: TAB,
+            session_epoch: EPOCH,
+            profile_id: ProfileId(77),
+            remote_connection_key: Some(shared_key.clone()),
+            destination_remote: Some(macsftp_core::RemoteTransferTarget {
+                tab_id: SECOND_TAB,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(77),
+                connection_key: Some(shared_key.clone()),
+            }),
+            direction: TransferDirection::RemoteTransfer,
+            sources: vec![remote_endpoint(&same_file)],
+            destination: remote_endpoint(&same_file),
+            metadata_policy: macsftp_core::MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::RenameAll(
+                macsftp_core::RenameStrategy::AppendCopySuffix,
+            ),
+        }))
+        .expect("start same-file keep-both");
+    loop {
+        match next_runtime_event(&mut events, "same-file keep-both").await {
+            AppEvent::TransferPlanStarted(_)
+            | AppEvent::TransferPlanProgress(_)
+            | AppEvent::TransferPlanCompleted { .. }
+            | AppEvent::TransferRunning(_)
+            | AppEvent::TransferProgress(_)
+            | AppEvent::ResidualTempCreated(_)
+            | AppEvent::ResidualTempCleared { .. } => {}
+            AppEvent::TransferCompleted { .. } => break,
+            other => panic!("unexpected keep-both event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(server.fixture_dir.join("same-file-guard (copy).txt"))
+            .expect("read keep-both copy"),
+        b"precious-content"
+    );
+    assert_eq!(
+        std::fs::read(&same_file).expect("verify original untouched"),
+        b"precious-content"
+    );
+
+    shutdown_transfer_runtime(controller);
+}
+
+#[tokio::test]
+async fn remote_to_remote_relay_distinct_connections_handles_conflicts_and_cancel_cleanup() {
+    let Some(server) = SshTestServer::spawn() else {
+        eprintln!("skipping test: sshd not available");
+        return;
+    };
+    let known_hosts_path = server.fixture_dir.join("relay_distinct_known_hosts");
+    std::fs::write(
+        &known_hosts_path,
+        format!("[127.0.0.1]:{} {}\n", server.port, server.host_public_key),
+    )
+    .expect("prefill known_hosts");
+    let mut controller = RuntimeController::start(
+        RuntimeBridgeConfig::default(),
+        HostTrustConfig::new(known_hosts_path, None),
+    );
+    let mut events = controller
+        .take_event_receiver()
+        .expect("event receiver should be available once");
+
+    let settings = ConnectionSettings {
+        host: "127.0.0.1".to_string(),
+        port: server.port,
+        username: server.username.clone(),
+        auth: client_key_auth(&server),
+        route: macsftp_core::ResolvedConnectionRoute::Direct,
+    };
+    let dest_key = macsftp_core::ConnectionKey::new(
+        &settings,
+        ConnectionPoolIdentity::Ephemeral(SECOND_SESSION),
+    );
+
+    // Two distinct physical connections (separate Ephemeral pool identities).
+    for (tab_id, session_id, profile_id) in [
+        (TAB, SESSION, ProfileId(1)),
+        (SECOND_TAB, SECOND_SESSION, ProfileId(2)),
+    ] {
+        controller
+            .client()
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id,
+                session_id,
+                session_epoch: EPOCH,
+                profile_id,
+                pool_identity: ConnectionPoolIdentity::Ephemeral(session_id),
+                settings: settings.clone(),
+            }))
+            .expect("connect distinct tab");
+        assert!(matches!(
+            next_runtime_event(&mut events, "TabConnecting").await,
+            AppEvent::TabConnecting { tab_id: id } if id == tab_id
+        ));
+        assert!(matches!(
+            next_runtime_event(&mut events, "TabConnected").await,
+            AppEvent::TabConnected(scoped) if scoped.scope.tab_id == tab_id
+        ));
+    }
+
+    // 1. Conflict decisions: Skip, Rename, and Overwrite(apply_to_all).
+    let src_skip = server.fixture_dir.join("distinct-skip-src.txt");
+    let dst_skip = server.fixture_dir.join("distinct-skip-dst.txt");
+    std::fs::write(&src_skip, b"new-skip").expect("write src skip");
+    std::fs::write(&dst_skip, b"old-skip").expect("write dst skip");
+
+    let start_distinct = |src: &std::path::Path, dst: &std::path::Path, policy: ConflictPolicy| {
+        controller
+            .client()
+            .try_send(AppCommand::StartTransfer(StartTransferCommand {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(1),
+                remote_connection_key: Some(dest_key.clone()),
+                destination_remote: Some(macsftp_core::RemoteTransferTarget {
+                    tab_id: SECOND_TAB,
+                    session_epoch: EPOCH,
+                    profile_id: ProfileId(2),
+                    connection_key: Some(dest_key.clone()),
+                }),
+                direction: TransferDirection::RemoteTransfer,
+                sources: vec![remote_endpoint(src)],
+                destination: remote_endpoint(dst),
+                metadata_policy: macsftp_core::MetadataPolicy::default(),
+                conflict_policy: policy,
+            }))
+            .expect("send distinct relay");
+    };
+
+    // Skip
+    start_distinct(&src_skip, &dst_skip, ConflictPolicy::Ask);
+    loop {
+        match next_runtime_event(&mut events, "skip conflict").await {
+            AppEvent::TransferConflict(prompt) => {
+                controller
+                    .client()
+                    .try_send(AppCommand::ResolveTransferConflict(
+                        ConflictDecisionCommand {
+                            request_id: prompt.request_id,
+                            plan_id: prompt.plan_id,
+                            decision: ConflictDecision::Skip {
+                                apply_to_all: false,
+                            },
+                        },
+                    ))
+                    .expect("send skip");
+            }
+            AppEvent::TransferSkipped { .. } => break,
+            AppEvent::TransferPlanStarted(_)
+            | AppEvent::TransferPlanProgress(_)
+            | AppEvent::TransferPlanCompleted { .. } => {}
+            other => panic!("unexpected skip event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(&dst_skip).expect("read untouched dst"),
+        b"old-skip"
+    );
+
+    // Rename
+    start_distinct(&src_skip, &dst_skip, ConflictPolicy::Ask);
+    loop {
+        match next_runtime_event(&mut events, "rename conflict").await {
+            AppEvent::TransferConflict(prompt) => {
+                controller
+                    .client()
+                    .try_send(AppCommand::ResolveTransferConflict(
+                        ConflictDecisionCommand {
+                            request_id: prompt.request_id,
+                            plan_id: prompt.plan_id,
+                            decision: ConflictDecision::Rename {
+                                new_name: "distinct-renamed.txt".to_string(),
+                                apply_to_all: false,
+                            },
+                        },
+                    ))
+                    .expect("send rename");
+            }
+            AppEvent::TransferCompleted { .. } => break,
+            AppEvent::TransferPlanStarted(_)
+            | AppEvent::TransferPlanProgress(_)
+            | AppEvent::TransferPlanCompleted { .. }
+            | AppEvent::TransferRunning(_)
+            | AppEvent::TransferProgress(_)
+            | AppEvent::ResidualTempCreated(_)
+            | AppEvent::ResidualTempCleared { .. } => {}
+            other => panic!("unexpected rename event: {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read(server.fixture_dir.join("distinct-renamed.txt")).expect("read renamed dst"),
+        b"new-skip"
+    );
+
+    // Directory conflict with Overwrite + apply_to_all: true
+    let src_dir = server.fixture_dir.join("distinct-ov-src");
+    let dst_dir = server.fixture_dir.join("distinct-ov-dst");
+    std::fs::create_dir_all(&src_dir).expect("mkdir src_dir");
+    std::fs::create_dir_all(&dst_dir).expect("mkdir dst_dir");
+    std::fs::write(src_dir.join("a.txt"), b"new-a").expect("write src a");
+    std::fs::write(src_dir.join("b.txt"), b"new-b").expect("write src b");
+    std::fs::write(dst_dir.join("a.txt"), b"old-a").expect("write dst a");
+    std::fs::write(dst_dir.join("b.txt"), b"old-b").expect("write dst b");
+
+    start_distinct(&src_dir, &dst_dir, ConflictPolicy::Ask);
+    let mut planned = 0usize;
+    let mut completed = 0usize;
+    let mut plan_completed = false;
+    let mut prompt_count = 0usize;
+    loop {
+        match next_runtime_event(&mut events, "overwrite apply_to_all").await {
+            AppEvent::TransferPlanStarted(_) => {}
+            AppEvent::TransferPlanProgress(progress) => planned += progress.child_jobs.len(),
+            AppEvent::TransferPlanCompleted { .. } => plan_completed = true,
+            AppEvent::TransferConflict(prompt) => {
+                prompt_count += 1;
+                controller
+                    .client()
+                    .try_send(AppCommand::ResolveTransferConflict(
+                        ConflictDecisionCommand {
+                            request_id: prompt.request_id,
+                            plan_id: prompt.plan_id,
+                            decision: ConflictDecision::Overwrite { apply_to_all: true },
+                        },
+                    ))
+                    .expect("send overwrite all");
+            }
+            AppEvent::TransferCompleted { .. } => completed += 1,
+            AppEvent::TransferRunning(_)
+            | AppEvent::TransferProgress(_)
+            | AppEvent::ResidualTempCreated(_)
+            | AppEvent::ResidualTempCleared { .. } => {}
+            other => panic!("unexpected overwrite all event: {other:?}"),
+        }
+        if planned > 0 && completed >= planned && plan_completed {
+            break;
+        }
+    }
+    assert!(
+        prompt_count >= 1,
+        "at least one conflict prompt should fire before apply_to_all takes over"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("a.txt")).expect("read a"),
+        b"new-a"
+    );
+    assert_eq!(
+        std::fs::read(dst_dir.join("b.txt")).expect("read b"),
+        b"new-b"
+    );
+
+    // 2. Mid-flight cancellation cleans up destination `.macsftp-part-*` temp file.
+    let cancel_src = server.fixture_dir.join("distinct-cancel-src.bin");
+    let cancel_dst = server.fixture_dir.join("distinct-cancel-dst.bin");
+    std::fs::write(&cancel_src, vec![0xA5u8; 8 * 1024 * 1024]).expect("write 8 MiB cancel src");
+    start_distinct(&cancel_src, &cancel_dst, ConflictPolicy::OverwriteAll);
+    let mut cancel_sent = false;
+    let mut temp_path: Option<String> = None;
+    let mut temp_cleared = false;
+    loop {
+        match next_runtime_event(&mut events, "cancel relay").await {
+            AppEvent::TransferPlanStarted(_)
+            | AppEvent::TransferPlanProgress(_)
+            | AppEvent::TransferPlanCompleted { .. }
+            | AppEvent::TransferPlanCancelled { .. }
+            | AppEvent::TransferRunning(_) => {}
+            AppEvent::ResidualTempCreated(record) => {
+                temp_path = Some(record.path);
+                if !cancel_sent {
+                    cancel_sent = true;
+                    controller
+                        .client()
+                        .try_send(AppCommand::CancelTransfer {
+                            transfer_id: record.transfer_id,
+                            plan_id: None,
+                        })
+                        .expect("send cancel");
+                }
+            }
+            AppEvent::TransferProgress(progress) => {
+                if !cancel_sent {
+                    cancel_sent = true;
+                    controller
+                        .client()
+                        .try_send(AppCommand::CancelTransfer {
+                            transfer_id: progress.transfer_id,
+                            plan_id: None,
+                        })
+                        .expect("send cancel");
+                }
+            }
+            AppEvent::ResidualTempCleared { .. } => {
+                temp_cleared = true;
+            }
+            AppEvent::TransferSkipped { .. } | AppEvent::TransferCompleted { .. } => break,
+            AppEvent::TransferFailed(failure) => {
+                panic!("cancelled relay must not fail: {:?}", failure.error)
+            }
+            other => panic!("unexpected cancel relay event: {other:?}"),
+        }
+    }
+    assert!(cancel_sent, "cancel command must have been dispatched");
+    if let Some(temp) = temp_path {
+        assert!(
+            !std::path::Path::new(&temp).exists(),
+            "destination temp file must be removed after cancel/finish: {temp}"
+        );
+        assert!(temp_cleared, "ResidualTempCleared must be emitted");
+    }
 
     shutdown_transfer_runtime(controller);
 }

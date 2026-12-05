@@ -97,6 +97,7 @@ impl RenderOnce for TransferRow {
             TransferDirection::Upload => IconName::Upload,
             TransferDirection::Download => IconName::Download,
             TransferDirection::LocalCopy => IconName::Copy,
+            TransferDirection::RemoteTransfer => IconName::Transfers,
         };
 
         let cancel_button = self.on_cancel.map(|handler| {

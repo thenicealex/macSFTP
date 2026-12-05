@@ -10,9 +10,11 @@ use crate::workspace::helpers::*;
 
 impl crate::workspace::Workspace {
     /// Whether the two active panes currently form a transferable pair
-    /// (connected `Local ↔ Remote` or `Local ↔ Local`).
+    /// (connected `Local ↔ Remote`, `Local ↔ Local`, or connected `Remote ↔ Remote`).
     pub(crate) fn can_transfer_between_active_panes(&self) -> bool {
-        self.active_connected_local_remote_pair().is_some() || self.active_local_pair().is_some()
+        self.active_connected_local_remote_pair().is_some()
+            || self.active_local_pair().is_some()
+            || self.active_connected_remote_pair().is_some()
     }
 
     /// Resolve `(left_id, right_id)` when both active panes show local folders.
@@ -23,6 +25,18 @@ impl crate::workspace::Workspace {
             (Some(FsSide::Local), Some(FsSide::Local)) => Some((left.id, right.id)),
             _ => None,
         }
+    }
+
+    /// Resolve `(left_id, right_id)` when both active panes are connected remote tabs.
+    pub(crate) fn active_connected_remote_pair(&self) -> Option<(TabId, TabId)> {
+        let left = self.left_tab()?;
+        let right = self.right_tab()?;
+        if left.fs_side() != Some(FsSide::Remote) || right.fs_side() != Some(FsSide::Remote) {
+            return None;
+        }
+        connected_transfer_session(left)?;
+        connected_transfer_session(right)?;
+        Some((left.id, right.id))
     }
 
     /// Resolve `(local_tab_id, remote_tab_id)` when the left and right active
@@ -98,11 +112,16 @@ impl crate::workspace::Workspace {
                 self.begin_local_copy_between(source_id, target_id, sources, cx);
             }
             (Some(FsSide::Remote), Some(FsSide::Remote)) => {
-                self.show_status(
-                    "Server-to-server transfers aren’t supported yet. Open a local folder in the opposite pane."
-                        .into(),
-                    cx,
-                );
+                let sources = source_tab
+                    .selection
+                    .selected_paths
+                    .iter()
+                    .filter_map(|path| match path {
+                        EntryPath::Remote(path) => Some(path.clone()),
+                        EntryPath::Local(_) => None,
+                    })
+                    .collect();
+                self.begin_remote_transfer_between(source_id, target_id, sources, cx);
             }
             _ => {
                 self.show_status(
@@ -164,6 +183,7 @@ impl crate::workspace::Workspace {
             session_epoch: 0,
             profile_id: macsftp_core::ProfileId::default(),
             remote_connection_key: None,
+            destination_remote: None,
             direction: macsftp_core::TransferDirection::LocalCopy,
             sources: sources.into_iter().map(TransferEndpoint::Local).collect(),
             destination: TransferEndpoint::Local(destination),
@@ -238,6 +258,7 @@ impl crate::workspace::Workspace {
             session_epoch,
             profile_id,
             remote_connection_key,
+            destination_remote: None,
             direction: macsftp_core::TransferDirection::Upload,
             sources: sources.into_iter().map(TransferEndpoint::Local).collect(),
             destination: TransferEndpoint::Remote(destination),
@@ -308,6 +329,7 @@ impl crate::workspace::Workspace {
                 session_epoch,
                 profile_id,
                 remote_connection_key: remote_connection_key.clone(),
+                destination_remote: None,
                 direction: macsftp_core::TransferDirection::Download,
                 sources: vec![TransferEndpoint::Remote(source)],
                 destination: TransferEndpoint::Local(destination),
@@ -329,6 +351,104 @@ impl crate::workspace::Workspace {
             (queued, 0) => format!("Preparing {queued} downloads…"),
             (queued, skipped) => {
                 format!("Preparing {queued} downloads… {skipped} could not be started.")
+            }
+        };
+        self.show_status(message.into(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn begin_remote_transfer_between(
+        &mut self,
+        source_tab_id: TabId,
+        target_tab_id: TabId,
+        sources: Vec<RemotePath>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source_tab) = self.state.find_tab(source_tab_id) else {
+            return;
+        };
+        let Some(target_tab) = self.state.find_tab(target_tab_id) else {
+            return;
+        };
+        let Some((source_epoch, source_profile_id)) = connected_transfer_session(source_tab) else {
+            self.show_status("Connect both servers before transferring.".into(), cx);
+            cx.notify();
+            return;
+        };
+        let Some((target_epoch, target_profile_id)) = connected_transfer_session(target_tab) else {
+            self.show_status("Connect both servers before transferring.".into(), cx);
+            cx.notify();
+            return;
+        };
+        let Some(target_remote) = target_tab.remote() else {
+            self.show_status("Connect both servers before transferring.".into(), cx);
+            cx.notify();
+            return;
+        };
+        let Some(target_directory) = target_remote.pane.path.clone() else {
+            self.show_status(
+                "Choose a destination folder on the destination server.".into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        if sources.is_empty() {
+            self.show_status(
+                "Select files or folders on the server to transfer.".into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        let target_connection_key = target_remote.connection_key.as_deref().cloned();
+        let metadata_policy = cx.resources().config.config().metadata_policy.clone();
+
+        let total = sources.len();
+        let mut queued = 0;
+        let mut skipped = 0;
+        for (index, source) in sources.into_iter().enumerate() {
+            let destination = match append_remote_name_from_remote(&target_directory, &source) {
+                Ok(destination) => destination,
+                Err(message) => {
+                    skipped += 1;
+                    self.show_status(message.into(), cx);
+                    continue;
+                }
+            };
+            let command = AppCommand::StartTransfer(macsftp_core::StartTransferCommand {
+                tab_id: source_tab_id,
+                session_epoch: source_epoch,
+                profile_id: source_profile_id,
+                remote_connection_key: target_connection_key.clone(),
+                destination_remote: Some(macsftp_core::RemoteTransferTarget {
+                    tab_id: target_tab_id,
+                    session_epoch: target_epoch,
+                    profile_id: target_profile_id,
+                    connection_key: target_connection_key.clone(),
+                }),
+                direction: macsftp_core::TransferDirection::RemoteTransfer,
+                sources: vec![TransferEndpoint::Remote(source)],
+                destination: TransferEndpoint::Remote(destination),
+                metadata_policy: metadata_policy.clone(),
+                conflict_policy: Default::default(),
+            });
+            if !self.send_command(command, cx) {
+                skipped += total - index;
+                break;
+            }
+            queued += 1;
+        }
+        if queued > 0 {
+            self.transfer_drawer.open = true;
+        }
+        let message = match (queued, skipped) {
+            (0, _) => "Could not start the transfer. Try again.".to_string(),
+            (1, 0) => "Preparing transfer…".to_string(),
+            (queued, 0) => format!("Preparing {queued} transfers…"),
+            (queued, skipped) => {
+                format!("Preparing {queued} transfers… {skipped} could not be started.")
             }
         };
         self.show_status(message.into(), cx);
@@ -362,12 +482,12 @@ impl crate::workspace::Workspace {
         );
         match sides {
             (Some(FsSide::Local), Some(FsSide::Local)) => self.show_status(
-                "Local-to-local transfers aren’t supported yet. Open a server connection in the opposite pane."
+                "Use Transfer to Opposite Pane to copy between local folders. Upload requires a server connection in one pane."
                     .into(),
                 cx,
             ),
             (Some(FsSide::Remote), Some(FsSide::Remote)) => self.show_status(
-                "Server-to-server transfers aren’t supported yet. Open a local folder in one pane to upload."
+                "Use Transfer to Opposite Pane to transfer between servers. Upload requires a local folder in one pane."
                     .into(),
                 cx,
             ),
@@ -402,12 +522,12 @@ impl crate::workspace::Workspace {
         );
         match sides {
             (Some(FsSide::Local), Some(FsSide::Local)) => self.show_status(
-                "Local-to-local transfers aren’t supported yet. Open a server connection in one pane to download."
+                "Use Transfer to Opposite Pane to copy between local folders. Download requires a server connection in one pane."
                     .into(),
                 cx,
             ),
             (Some(FsSide::Remote), Some(FsSide::Remote)) => self.show_status(
-                "Server-to-server transfers aren’t supported yet. Open a local folder in the opposite pane."
+                "Use Transfer to Opposite Pane to transfer between servers. Download requires a local folder in one pane."
                     .into(),
                 cx,
             ),
