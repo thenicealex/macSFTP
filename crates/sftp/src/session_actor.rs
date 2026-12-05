@@ -293,10 +293,7 @@ impl RemoteSessionActor {
                 }
             },
             RemoteSessionRequest::RemoveRemoteTempFile { transfer_id, path } => {
-                if !path.as_str().contains(".macsftp-part-")
-                    || path.as_str().contains('\0')
-                    || path.as_str().chars().any(is_bidi_or_control)
-                {
+                if !macsftp_core::is_valid_residual_temp_path(path.as_str()) {
                     warn!(
                         path = path.as_str(),
                         "refusing to remove remote temp file that does not match .macsftp-part- pattern or contains forbidden characters"

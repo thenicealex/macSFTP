@@ -44,10 +44,7 @@ impl ResidualTempFile {
                 }
                 let mut valid_records = Vec::with_capacity(parsed.records.len());
                 for record in parsed.records {
-                    if record.path.contains(".macsftp-part-")
-                        && !record.path.contains('\0')
-                        && !record.path.chars().any(macsftp_core::is_bidi_or_control)
-                    {
+                    if macsftp_core::is_valid_residual_temp_path(&record.path) {
                         valid_records.push(record);
                     }
                 }

@@ -295,10 +295,7 @@ impl ActiveTransfers for App {
 fn reconcile_local_residual_temps(mut store: ResidualTempStore) -> ResidualTempStore {
     let local: Vec<_> = store.local_records().cloned().collect();
     for record in local {
-        if !record.path.contains(".macsftp-part-")
-            || record.path.contains('\0')
-            || record.path.chars().any(macsftp_core::is_bidi_or_control)
-        {
+        if !macsftp_core::is_valid_residual_temp_path(&record.path) {
             warn!(
                 path = %record.path,
                 "skipping local residual temp file that does not match .macsftp-part- pattern or contains forbidden characters"

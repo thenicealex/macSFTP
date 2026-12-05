@@ -126,6 +126,53 @@ pub fn is_bidi_or_control(ch: char) -> bool {
         )
 }
 
+/// Validate that `path` points to a macSFTP temporary transfer file
+/// (`*.macsftp-part-<digits>` in the final path component, with no `..`
+/// traversal, backslash, NUL, or control/Bidi characters).
+///
+/// Single source of truth shared by `storage` (`ResidualTempFile::load`),
+/// `sftp` (`cleanup_local_temp`, `RemoveRemoteTempFile`), and `app`
+/// (`reconcile_local_residual_temps` and remote residual cleanup dispatch).
+pub fn is_valid_residual_temp_path(path: &str) -> bool {
+    is_valid_temp_path_with_optional_probe(path, false)
+}
+
+/// Like [`is_valid_residual_temp_path`], also permitting the `.commit-probe`
+/// suffix used by remote hardlink capability verification.
+pub fn is_valid_transfer_temp_path(path: &str) -> bool {
+    is_valid_temp_path_with_optional_probe(path, true)
+}
+
+fn is_valid_temp_path_with_optional_probe(path: &str, allow_probe: bool) -> bool {
+    if path.is_empty()
+        || path.ends_with('/')
+        || path.contains('\0')
+        || path.contains('\\')
+        || path.chars().any(is_bidi_or_control)
+        || path.split('/').any(|component| component == "..")
+    {
+        return false;
+    }
+    let Some(file_name) = path.rsplit('/').next() else {
+        return false;
+    };
+    if !file_name.starts_with('.') {
+        return false;
+    }
+    let Some((prefix, suffix)) = file_name.rsplit_once(".macsftp-part-") else {
+        return false;
+    };
+    if prefix.len() < 2 {
+        return false;
+    }
+    let digits = if allow_probe {
+        suffix.strip_suffix(".commit-probe").unwrap_or(suffix)
+    } else {
+        suffix
+    };
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct LocalPath(String);
 

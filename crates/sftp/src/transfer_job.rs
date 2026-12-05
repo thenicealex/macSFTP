@@ -1308,7 +1308,7 @@ async fn cleanup_remote_temp(
     transfer_id: TransferId,
     residual_transfer_id: Option<TransferId>,
 ) -> bool {
-    if !temporary.as_str().contains(".macsftp-part-") {
+    if !macsftp_core::is_valid_transfer_temp_path(temporary.as_str()) {
         warn!(
             path = temporary.as_str(),
             "refusing to remove remote temp file that does not match .macsftp-part- pattern"
@@ -1358,7 +1358,7 @@ async fn cleanup_local_temp(
     transfer_id: TransferId,
     residual_transfer_id: Option<TransferId>,
 ) -> bool {
-    if !temporary.as_str().contains(".macsftp-part-") {
+    if !macsftp_core::is_valid_transfer_temp_path(temporary.as_str()) {
         warn!(
             path = temporary.as_str(),
             "refusing to remove local temp file that does not match .macsftp-part- pattern"
