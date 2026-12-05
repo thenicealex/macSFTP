@@ -699,12 +699,16 @@ impl crate::workspace::Workspace {
             .filter(|job| matches!(job.state, TransferState::Failed { .. }))
             .count();
         let selected_edit = self.selected_edit_session(cx);
+        let sibling_editing = selected_edit.is_none() && self.selected_sibling_edit_session(cx);
 
         // One spoken summary for the whole bar: the dot is decorative, and the
         // trailing counts would otherwise read as separate fragments.
         let mut spoken = status_text.to_string();
         if selected_count > 0 {
             spoken.push_str(&format!(", {selected_count} selected"));
+        }
+        if sibling_editing {
+            spoken.push_str(", Editing in another tab");
         }
         if let Some(line) = &self.status_message {
             spoken.push_str(&format!(", {}", line.message));
@@ -780,6 +784,7 @@ impl crate::workspace::Workspace {
                                     .is_some_and(|s| s.local_modified);
                                 div()
                                     .id("upload-modified-file")
+                                    .debug_selector(|| "upload-modified-file".into())
                                     .flex()
                                     .items_center()
                                     .h(px(18.0))
@@ -828,6 +833,28 @@ impl crate::workspace::Workspace {
                                 .child("Review Changes")
                                 .into_any_element(),
                         })
+                    })
+                    .when(sibling_editing, |row| {
+                        row.child(
+                            div()
+                                .id("editing-in-another-tab")
+                                .debug_selector(|| "editing-in-another-tab".into())
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .h(px(18.0))
+                                .px_2()
+                                .rounded(theme.sizes.button_radius)
+                                .border_1()
+                                .border_color(theme.colors.border)
+                                .bg(theme.colors.surface)
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_muted)
+                                .tooltip(text_tooltip(
+                                    "This file is open for editing in another tab. Switch to that tab to upload changes.",
+                                ))
+                                .child("Editing in another tab"),
+                        )
                     })
                     .child(
                         div()

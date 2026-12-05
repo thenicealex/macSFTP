@@ -1,6 +1,6 @@
 use gpui_kit::{
-    App, ClickEvent, ElementId, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
-    Window, div, prelude::*, px,
+    App, ClickEvent, ElementId, Hsla, IntoElement, MouseButton, MouseUpEvent, ParentElement,
+    RenderOnce, SharedString, Styled, Window, div, prelude::*, px,
 };
 
 use crate::components::{icon_button, text_tooltip};
@@ -8,6 +8,7 @@ use crate::icon::IconName;
 use crate::theme::{ActiveTheme, TextRoleExt};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
+type SecondaryClickHandler = Box<dyn Fn(&MouseUpEvent, &mut Window, &mut App) + 'static>;
 
 /// One tab in the tab bar: connection status dot, title, close button.
 /// Purely presentational — the app maps `ConnectionState` to the status
@@ -27,6 +28,7 @@ pub struct Tab {
     hover_group: SharedString,
     on_activate: Option<ClickHandler>,
     on_close: Option<ClickHandler>,
+    on_secondary_click: Option<SecondaryClickHandler>,
 }
 
 pub fn tab(
@@ -45,6 +47,7 @@ pub fn tab(
         hover_group: hover_group.into(),
         on_activate: None,
         on_close: None,
+        on_secondary_click: None,
     }
 }
 
@@ -67,6 +70,14 @@ impl Tab {
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_close = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_secondary_click(
+        mut self,
+        handler: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_secondary_click = Some(Box::new(handler));
         self
     }
 }
@@ -143,6 +154,12 @@ impl RenderOnce for Tab {
             .when_some(self.on_activate, |element, handler| {
                 element.on_click(move |event, window, cx| handler(event, window, cx))
             })
+            .when_some(self.on_secondary_click, |element, handler| {
+                element.on_mouse_up(MouseButton::Right, move |event, window, cx| {
+                    cx.stop_propagation();
+                    handler(event, window, cx);
+                })
+            })
             .child(
                 div()
                     .id("status")
@@ -180,23 +197,30 @@ mod tests {
         active: bool,
         activated: Rc<Cell<usize>>,
         closed: Rc<Cell<usize>>,
+        secondary_clicked: Rc<Cell<usize>>,
     }
 
     impl Render for TabHarness {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             let activated = self.activated.clone();
             let closed = self.closed.clone();
+            let secondary_clicked = self.secondary_clicked.clone();
             div().flex().w(px(240.0)).h(px(40.0)).child(
-                tab(
-                    "t1",
-                    "example.com",
-                    rgb(0x00ff00).into(),
-                    "Connected",
-                    "tab-1",
-                )
-                .active(self.active)
-                .on_activate(move |_, _, _| activated.set(activated.get() + 1))
-                .on_close(move |_, _, _| closed.set(closed.get() + 1)),
+                div().debug_selector(|| "tab-body".into()).child(
+                    tab(
+                        "t1",
+                        "example.com",
+                        rgb(0x00ff00).into(),
+                        "Connected",
+                        "tab-1",
+                    )
+                    .active(self.active)
+                    .on_activate(move |_, _, _| activated.set(activated.get() + 1))
+                    .on_close(move |_, _, _| closed.set(closed.get() + 1))
+                    .on_secondary_click(move |_, _, _| {
+                        secondary_clicked.set(secondary_clicked.get() + 1)
+                    }),
+                ),
             )
         }
     }
@@ -206,13 +230,16 @@ mod tests {
         cx.update(|cx| crate::theme::Theme::one_dark().install(cx));
         let activated = Rc::new(Cell::new(0));
         let closed = Rc::new(Cell::new(0));
+        let secondary_clicked = Rc::new(Cell::new(0));
         let (_view, cx) = cx.add_window_view({
             let activated = activated.clone();
             let closed = closed.clone();
+            let secondary_clicked = secondary_clicked.clone();
             move |_window, _cx| TabHarness {
                 active: false,
                 activated,
                 closed,
+                secondary_clicked,
             }
         });
         cx.simulate_resize(size(px(240.0), px(40.0)));
@@ -250,13 +277,16 @@ mod tests {
         cx.update(|cx| crate::theme::Theme::one_dark().install(cx));
         let activated = Rc::new(Cell::new(0));
         let closed = Rc::new(Cell::new(0));
+        let secondary_clicked = Rc::new(Cell::new(0));
         let (_view, cx) = cx.add_window_view({
             let activated = activated.clone();
             let closed = closed.clone();
+            let secondary_clicked = secondary_clicked.clone();
             move |_window, _cx| TabHarness {
                 active: true,
                 activated,
                 closed,
+                secondary_clicked,
             }
         });
         cx.simulate_resize(size(px(240.0), px(40.0)));
@@ -280,5 +310,43 @@ mod tests {
             "the active tab always shows its close button"
         );
         assert_eq!(activated.get(), 0, "closing must not also activate the tab");
+    }
+
+    #[gpui_kit::test]
+    fn secondary_click_fires_without_activating_or_closing_tab(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::theme::Theme::one_dark().install(cx));
+        let activated = Rc::new(Cell::new(0));
+        let closed = Rc::new(Cell::new(0));
+        let secondary_clicked = Rc::new(Cell::new(0));
+        let (_view, cx) = cx.add_window_view({
+            let activated = activated.clone();
+            let closed = closed.clone();
+            let secondary_clicked = secondary_clicked.clone();
+            move |_window, _cx| TabHarness {
+                active: false,
+                activated,
+                closed,
+                secondary_clicked,
+            }
+        });
+        cx.simulate_resize(size(px(240.0), px(40.0)));
+        cx.run_until_parked();
+        let tab_bounds = cx
+            .debug_bounds("tab-body")
+            .expect("tab body must be laid out");
+        let center = tab_bounds.center();
+        cx.simulate_mouse_down(center, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(center, MouseButton::Right, Modifiers::default());
+        assert_eq!(
+            secondary_clicked.get(),
+            1,
+            "right-clicking the tab must invoke on_secondary_click"
+        );
+        assert_eq!(
+            activated.get(),
+            0,
+            "right-clicking must not activate the tab"
+        );
+        assert_eq!(closed.get(), 0, "right-clicking must not close the tab");
     }
 }

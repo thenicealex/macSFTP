@@ -103,6 +103,17 @@ impl DragPayload {
     }
 }
 
+/// Payload for dragging a tab across the left and right pane tab bars.
+///
+/// Separate from [`DragPayload`] (file-row drag) so file drops and tab drops
+/// never collide.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TabDragPayload {
+    pub(crate) tab_id: TabId,
+    pub(crate) source_slot: PaneSlot,
+    pub(crate) title: SharedString,
+}
+
 fn tab_status_indicator(
     tab_state: &PaneTabState,
     theme: &macsftp_ui::Theme,
@@ -149,6 +160,8 @@ impl crate::workspace::Workspace {
         let theme = cx.theme().clone();
         div()
             .id("window-chrome")
+            .debug_selector(|| "window-chrome".into())
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -161,13 +174,20 @@ impl crate::workspace::Workspace {
             .window_control_area(WindowControlArea::Drag)
             .child(div().w(px(TRAFFIC_LIGHT_RESERVE)).flex_none().h_full())
             .child(div().flex_1().min_w_0().h_full())
-            .child(div().px_2().flex_none().flex().items_center().child(
-                icon_button("swap-active-tabs", IconName::Transfers, "Swap Active Tabs").on_click(
-                    cx.listener(|workspace, _event, window, cx| {
-                        workspace.swap_active_tabs(window, cx);
-                    }),
-                ),
-            ))
+            .child(
+                div()
+                    .px_2()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .debug_selector(|| "swap-active-tabs".into())
+                    .child(
+                        icon_button("swap-active-tabs", IconName::Transfers, "Swap Active Tabs")
+                            .on_click(cx.listener(|workspace, _event, window, cx| {
+                                workspace.swap_active_tabs(window, cx);
+                            })),
+                    ),
+            )
             // The window's top edge catches the light (§12.5). The hairline
             // paints over the first pixel row and is taken out of the flex
             // flow, so the frozen chrome height keeps its geometry.
@@ -192,36 +212,99 @@ impl crate::workspace::Workspace {
         let slot_tag = slot.as_str();
         let pane_store = self.state.pane(slot);
         let active_tab_id = pane_store.active_tab_id();
+        let tab_count = pane_store.tabs().len();
+        let drop_background = theme.colors.element_selected;
+        let drop_accent = theme.colors.accent;
 
         let tabs = pane_store.tabs().iter().map(|tab_state| {
             let tab_id = tab_state.id;
+            let title: SharedString = tab_state.title.clone().into();
             let (status_color, status_label) = tab_status_indicator(tab_state, &theme);
-            tab(
-                ("tab", tab_id.0),
-                tab_state.title.clone(),
-                status_color,
-                status_label,
-                // The hover group is derived from the tab id so the close button
-                // appears only while the pointer is on this tab.
-                format!("tab-{}", tab_id.0),
-            )
-            .active(active_tab_id == Some(tab_id))
-            .on_activate(cx.listener(move |workspace, _event, window, cx| {
-                workspace.activate_tab_in(slot, tab_id, window, cx);
-            }))
-            .on_close(cx.listener(move |workspace, _event, window, cx| {
-                workspace.close_tab_by_id(tab_id, window, cx);
-            }))
+            let is_active = active_tab_id == Some(tab_id);
+            let is_sole_empty = tab_count == 1 && tab_state.is_empty();
+            let drag_payload = TabDragPayload {
+                tab_id,
+                source_slot: slot,
+                title: title.clone(),
+            };
+            div()
+                .id(("pane-tab-drag", tab_id.0))
+                .debug_selector(move || {
+                    if is_active {
+                        format!("pane-active-tab-{slot_tag}")
+                    } else {
+                        format!("pane-tab-{}", tab_id.0)
+                    }
+                })
+                .flex_none()
+                .when(!is_sole_empty, |wrapper| {
+                    wrapper.on_drag(drag_payload, |value: &TabDragPayload, _, _, cx| {
+                        cx.new(|_| DragPreview {
+                            label: value.title.clone(),
+                        })
+                    })
+                })
+                .child(
+                    tab(
+                        ("tab", tab_id.0),
+                        title,
+                        status_color,
+                        status_label,
+                        // The hover group is derived from the tab id so the close button
+                        // appears only while the pointer is on this tab.
+                        format!("tab-{}", tab_id.0),
+                    )
+                    .active(is_active)
+                    .on_activate(cx.listener(move |workspace, _event, window, cx| {
+                        workspace.activate_tab_in(slot, tab_id, window, cx);
+                    }))
+                    .on_close(cx.listener(move |workspace, _event, window, cx| {
+                        workspace.close_tab_by_id(tab_id, window, cx);
+                    }))
+                    .on_secondary_click(cx.listener(
+                        move |workspace, event: &gpui_kit::MouseUpEvent, window, cx| {
+                            workspace.show_tab_context_menu(
+                                slot,
+                                tab_id,
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        },
+                    )),
+                )
         });
 
         div()
+            .id(SharedString::from(format!("pane-tab-bar-{slot_tag}")))
+            .debug_selector(move || format!("pane-tab-bar-{slot_tag}"))
             .flex()
             .flex_none()
+            .min_w_0()
+            .w_full()
             .items_center()
             .h(theme.sizes.tab_bar_height)
             .bg(theme.colors.surface)
             .border_b_1()
             .border_color(theme.colors.border)
+            .drag_over::<TabDragPayload>(move |style, payload, _window, _cx| {
+                if payload.source_slot != slot {
+                    style
+                        .bg(drop_background)
+                        .border_b_2()
+                        .border_color(drop_accent)
+                } else {
+                    style
+                }
+            })
+            .on_drop(
+                cx.listener(move |workspace, payload: &TabDragPayload, window, cx| {
+                    if payload.source_slot == slot {
+                        return;
+                    }
+                    workspace.move_tab_to_slot(payload.tab_id, slot, window, cx);
+                }),
+            )
             .child(
                 div()
                     .id(SharedString::from(format!("pane-tab-strip-{slot_tag}")))
@@ -234,21 +317,28 @@ impl crate::workspace::Workspace {
                     .gap_1()
                     .px_1()
                     .overflow_x_scroll()
+                    .scrollbar_width(px(0.0))
                     .children(tabs),
             )
             .child(
-                div().px_1().flex_none().flex().items_center().child(
-                    icon_button(
-                        SharedString::from(format!("new-tab-{slot_tag}")),
-                        IconName::Plus,
-                        labeled_shortcut("New Tab", "NewTab"),
-                    )
-                    .on_click(cx.listener(
-                        move |workspace, _event, window, cx| {
-                            workspace.open_new_tab_in(slot, window, cx);
-                        },
-                    )),
-                ),
+                div()
+                    .px_1()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .debug_selector(move || format!("new-tab-{slot_tag}"))
+                    .child(
+                        icon_button(
+                            SharedString::from(format!("new-tab-{slot_tag}")),
+                            IconName::Plus,
+                            labeled_shortcut("New Tab", "NewTab"),
+                        )
+                        .on_click(cx.listener(
+                            move |workspace, _event, window, cx| {
+                                workspace.open_new_tab_in(slot, window, cx);
+                            },
+                        )),
+                    ),
             )
     }
 
@@ -611,10 +701,13 @@ impl crate::workspace::Workspace {
         let path_bar = div()
             .flex()
             .flex_none()
+            .min_w_0()
+            .w_full()
+            .overflow_x_hidden()
             .items_center()
-            .gap_1()
+            .gap(px(2.0))
             .h(theme.sizes.path_bar_height)
-            .px_2()
+            .px(px(6.0))
             .bg(theme.colors.surface)
             .border_b_1()
             .border_color(if pane_focused {
@@ -889,43 +982,6 @@ impl crate::workspace::Workspace {
                     workspace.request_delete_selection(window, cx);
                 })),
             )
-            .when(pane_side == Some(FsSide::Local), |bar| {
-                bar.child(
-                    icon_button(
-                        SharedString::from(format!("{slot_tag}-switch-remote")),
-                        IconName::Server,
-                        "Connect to Server…",
-                    )
-                    .on_click(cx.listener(
-                        move |workspace, _event, window, cx| {
-                            workspace.state.focused_slot = slot;
-                            if let Some(tab_id) = active_tab_id {
-                                workspace.open_connect_form_for_tab(tab_id, window, cx);
-                            } else {
-                                workspace.open_connect_form(window, cx);
-                            }
-                        },
-                    )),
-                )
-            })
-            .when(remote_disconnected_or_empty, |bar| {
-                bar.child(
-                    icon_button(
-                        SharedString::from(format!("{slot_tag}-switch-local")),
-                        IconName::Folder,
-                        "Switch to Local Files",
-                    )
-                    .on_click(cx.listener(
-                        move |workspace, _event, window, cx| {
-                            workspace.state.focused_slot = slot;
-                            if let Some(tab_id) = active_tab_id {
-                                let path = workspace.default_local_path.clone();
-                                workspace.switch_tab_to_local(tab_id, path, window, cx);
-                            }
-                        },
-                    )),
-                )
-            })
             .child(bar_separator("file-actions-transfer"))
             .child(
                 icon_button(
@@ -1527,8 +1583,28 @@ impl crate::workspace::Workspace {
                                                     || session.io_path == entry.path)
                                                 && session.local_modified
                                         });
+                                    let is_editing_in_other_tab = !is_dirty
+                                        && remote.connection_key.as_deref().is_some_and(
+                                            |connection_key| {
+                                                cx.resources()
+                                                    .edit_sessions
+                                                    .find_active_for_connection_remote_path(
+                                                        connection_key,
+                                                        &entry.path,
+                                                    )
+                                                    .is_some_and(|session| {
+                                                        session.tab_id != tab_id
+                                                            && workspace_view.is_tab_alive_anywhere(
+                                                                session.tab_id,
+                                                                cx,
+                                                            )
+                                                    })
+                                            },
+                                        );
                                     let display_name = if is_dirty {
                                         format!("● {}", entry.name)
+                                    } else if is_editing_in_other_tab {
+                                        format!("○ {}", entry.name)
                                     } else {
                                         entry.name.clone()
                                     };

@@ -14084,3 +14084,515 @@ fn clean_remote_residual_temps_dedups_in_flight_and_clears_on_cleared_event(
         );
     });
 }
+
+#[gpui_kit::test]
+fn tab_drag_payload_cross_pane_drop_preserves_live_session_and_rejects_same_pane_or_sole_empty(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+    cx.simulate_resize(size(px(960.0), px(600.0)));
+    cx.run_until_parked();
+
+    let (remote_tab_id, initial_epoch) = workspace.read_with(&cx, |workspace, _| {
+        let tab = workspace.right_tab().expect("connected right tab");
+        assert!(matches!(
+            tab.remote().expect("remote").connection,
+            ConnectionState::Connected { .. }
+        ));
+        (tab.id, tab.session_epoch)
+    });
+
+    // Helper: perform a pointer drag from `from` to `to` past GPUI's drag threshold.
+    let drag_between = |cx: &mut gpui_kit::VisualTestContext,
+                        from: gpui_kit::Point<Pixels>,
+                        to: gpui_kit::Point<Pixels>| {
+        cx.simulate_mouse_down(
+            from,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(from.x + px(12.0), from.y),
+            Some(gpui_kit::MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            to,
+            Some(gpui_kit::MouseButton::Left),
+            gpui_kit::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            to,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::default(),
+        );
+        cx.run_until_parked();
+    };
+
+    // 1. Same-pane drop is a pure no-op.
+    let tab_center = cx
+        .debug_bounds("pane-active-tab-right")
+        .expect("right tab bounds")
+        .center();
+    let right_bar_target = cx
+        .debug_bounds("pane-tab-bar-right")
+        .expect("right tab bar bounds");
+    drag_between(
+        &mut cx,
+        tab_center,
+        point(
+            right_bar_target.right() - px(40.0),
+            right_bar_target.center().y,
+        ),
+    );
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.locate_tab_slot(remote_tab_id),
+            Some(PaneSlot::Right),
+            "dropping a tab onto its own tab bar must be a no-op"
+        );
+        assert_eq!(
+            workspace
+                .state
+                .find_tab(remote_tab_id)
+                .expect("tab still exists")
+                .session_epoch,
+            initial_epoch
+        );
+    });
+
+    // 2. Cross-pane drop onto Left tab bar moves the tab preserving TabId & session_epoch.
+    let left_bar_center = cx
+        .debug_bounds("pane-tab-bar-left")
+        .expect("left tab bar bounds")
+        .center();
+    drag_between(&mut cx, tab_center, left_bar_center);
+
+    while let Ok(command) = channels.command_rx.try_recv() {
+        assert!(
+            !matches!(
+                command,
+                AppCommand::DisconnectTab { .. } | AppCommand::CloseTab { .. }
+            ),
+            "dragging a connected tab across panes must not disconnect it: {command:?}"
+        );
+    }
+
+    let sole_empty_right_id = workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.locate_tab_slot(remote_tab_id),
+            Some(PaneSlot::Left),
+            "cross-pane drop must move tab into Left"
+        );
+        assert_eq!(
+            workspace.state.focused_slot,
+            PaneSlot::Left,
+            "cross-pane drop must focus the target pane"
+        );
+        let moved = workspace.state.find_tab(remote_tab_id).expect("moved tab");
+        assert_eq!(moved.session_epoch, initial_epoch);
+        assert!(matches!(
+            moved.remote().expect("remote").connection,
+            ConnectionState::Connected { .. }
+        ));
+        let right = workspace
+            .right_tab()
+            .expect("vacated pane receives Empty tab");
+        assert!(right.is_empty());
+        assert_ne!(
+            right.id, remote_tab_id,
+            "replacement Empty tab must have a fresh TabId"
+        );
+        assert_eq!(workspace.state.right.tabs().len(), 1);
+        right.id
+    });
+
+    // 3. The sole Empty tab on Right is not draggable and cannot be moved to Left.
+    let left_count_before = workspace.read_with(&cx, |w, _| w.state.left.tabs().len());
+    let empty_tab_center = cx
+        .debug_bounds("pane-active-tab-right")
+        .expect("sole empty tab bounds")
+        .center();
+    let left_bar_center = cx
+        .debug_bounds("pane-tab-bar-left")
+        .expect("left tab bar bounds")
+        .center();
+    drag_between(&mut cx, empty_tab_center, left_bar_center);
+
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.locate_tab_slot(sole_empty_right_id),
+            Some(PaneSlot::Right),
+            "a pane's sole Empty tab must not be draggable to the opposite pane"
+        );
+        assert_eq!(
+            workspace.state.left.tabs().len(),
+            left_count_before,
+            "dragging a sole Empty tab must not inflate tabs in the opposite pane"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn tab_context_menu_actions_move_switch_to_local_open_new_and_close_target_tab(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+
+    let (remote_tab_id, connected_epoch) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+        let remote = workspace.right_tab().expect("right remote tab");
+        (remote.id, remote.session_epoch)
+    });
+    cx.run_until_parked();
+
+    // NewTabInSlotAction opens a new Empty tab specifically in Right even while Left is focused.
+    cx.dispatch_action(app_actions::NewTabInSlotAction {
+        slot: PaneSlot::Right,
+    });
+    cx.run_until_parked();
+    let right_empty_id = workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.state.right.tabs().len(), 2);
+        let active = workspace.right_tab().expect("new active right tab");
+        assert!(active.is_empty());
+        assert_ne!(active.id, remote_tab_id);
+        active.id
+    });
+
+    // MoveTabContextAction moves the INACTIVE remote tab from Right to Left preserving its live session.
+    cx.dispatch_action(app_actions::MoveTabContextAction {
+        tab_id: remote_tab_id.0,
+        target_slot: PaneSlot::Left,
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.state.locate_tab_slot(remote_tab_id),
+            Some(PaneSlot::Left)
+        );
+        let moved = workspace.state.find_tab(remote_tab_id).expect("moved tab");
+        assert_eq!(moved.session_epoch, connected_epoch);
+        assert!(matches!(
+            moved.remote().expect("remote").connection,
+            ConnectionState::Connected { .. }
+        ));
+    });
+
+    // SwitchTabToLocalAction disconnects the old remote session, bumps session_epoch, and switches to Local.
+    cx.dispatch_action(app_actions::SwitchTabToLocalAction {
+        tab_id: remote_tab_id.0,
+    });
+    cx.run_until_parked();
+    let mut saw_disconnect = false;
+    while let Ok(command) = channels.command_rx.try_recv() {
+        if matches!(command, AppCommand::DisconnectTab { tab_id } if tab_id == remote_tab_id) {
+            saw_disconnect = true;
+        }
+    }
+    assert!(
+        saw_disconnect,
+        "Switch to Local Files on a connected remote tab must disconnect its runtime actor"
+    );
+    workspace.read_with(&cx, |workspace, _| {
+        let switched = workspace
+            .state
+            .find_tab(remote_tab_id)
+            .expect("switched tab");
+        assert!(switched.local().is_some());
+        assert!(
+            switched.session_epoch > connected_epoch,
+            "in-place switch to Local must fence late remote events by bumping session_epoch"
+        );
+    });
+
+    // CloseTabContextAction closes the targeted tab, while sole Empty tab on Right remains protected.
+    cx.dispatch_action(app_actions::CloseTabContextAction {
+        tab_id: remote_tab_id.0,
+    });
+    cx.dispatch_action(app_actions::CloseTabContextAction {
+        tab_id: right_empty_id.0,
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(workspace.state.find_tab(remote_tab_id).is_none());
+        assert_eq!(
+            workspace.state.right.active_tab_id(),
+            Some(right_empty_id),
+            "sole Empty tab must not be closed via context menu action"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn sibling_tab_shows_editing_in_another_tab_without_upload_button(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let settings = test_settings();
+    let remote_path = RemotePath::new(format!("{TEST_REMOTE_ROOT}/notes.txt"));
+    let remote_entry = RemoteEntry {
+        name: "notes.txt".into(),
+        path: remote_path.clone(),
+        kind: FileKind::File,
+        size: Some(64),
+        permissions: Some(0o644),
+        modified_at: None,
+        link_target: None,
+    };
+
+    let (left_id, right_id, connection_key) =
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let profile = save_settings_fixture(cx, ProfileId(88), "Sibling Server", &settings);
+            let left_id = workspace.left_tab().expect("left").id;
+            let right_id = workspace.right_tab().expect("right").id;
+            workspace.connect_tab_with(left_id, settings.clone(), Some(profile.id), window, cx);
+            workspace.connect_tab_with(right_id, settings.clone(), Some(profile.id), window, cx);
+            for (tab_id, session_id) in [(left_id, SessionId(1)), (right_id, SessionId(2))] {
+                let epoch = workspace.state.find_tab(tab_id).expect("tab").session_epoch;
+                workspace.handle_window_event(
+                    WindowEvent::TabConnected(RemoteScoped::new(
+                        RemoteEventScope::new(tab_id, session_id, epoch),
+                        TabConnected {
+                            remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                        },
+                    )),
+                    window,
+                    cx,
+                );
+                let tab = workspace.state.find_tab_mut(tab_id).expect("tab");
+                tab.remote_mut().expect("remote").pane.entries = vec![remote_entry.clone()];
+                tab.selection.selected_paths = vec![EntryPath::Remote(remote_path.clone())];
+            }
+            let connection_key = workspace
+                .state
+                .find_tab(right_id)
+                .expect("right")
+                .remote()
+                .expect("remote")
+                .connection_key
+                .as_deref()
+                .expect("connection key")
+                .clone();
+
+            let (session_id, temp_path) = write_edit_temp_fixture(cx, "notes.txt", b"edited notes");
+            let right_epoch = workspace
+                .state
+                .find_tab(right_id)
+                .expect("right")
+                .session_epoch;
+            cx.resources_mut().edit_sessions.register(EditSession {
+                tab_id: right_id,
+                session_epoch: right_epoch,
+                connection_key: connection_key.clone(),
+                local_modified: true,
+                ..edit_session_fixture(session_id, remote_path.clone(), temp_path)
+            });
+            workspace.focus_pane(PaneSlot::Right, window, cx);
+            (left_id, right_id, connection_key)
+        });
+    while channels.command_rx.try_recv().is_ok() {}
+    cx.simulate_resize(size(px(960.0), px(600.0)));
+    cx.run_until_parked();
+
+    // Owner tab (Right): Upload Changes is visible; sibling indicator is absent.
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(workspace.selected_edit_session(cx).is_some());
+        assert!(!workspace.selected_sibling_edit_session(cx));
+    });
+    assert!(
+        cx.debug_bounds("upload-modified-file").is_some(),
+        "owning tab must render Upload Changes control"
+    );
+    assert!(
+        cx.debug_bounds("editing-in-another-tab").is_none(),
+        "owning tab must not render Editing in another tab indicator"
+    );
+
+    // Sibling tab (Left) on the same server: shows read-only indicator, hides Upload Changes.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(
+            workspace
+                .state
+                .find_tab(left_id)
+                .expect("left")
+                .remote()
+                .expect("remote")
+                .connection_key
+                .as_deref(),
+            Some(&connection_key)
+        );
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(workspace.selected_edit_session(cx).is_none());
+        assert!(workspace.selected_sibling_edit_session(cx));
+    });
+    assert!(
+        cx.debug_bounds("editing-in-another-tab").is_some(),
+        "sibling tab must show Editing in another tab in status bar"
+    );
+    assert!(
+        cx.debug_bounds("upload-modified-file").is_none(),
+        "sibling tab must never expose another tab's Upload Changes button"
+    );
+
+    // Triggering UploadEditedFile on the sibling tab must not check or upload.
+    cx.dispatch_action(app_actions::UploadEditedFile);
+    cx.run_until_parked();
+    while let Ok(command) = channels.command_rx.try_recv() {
+        assert!(
+            !matches!(command, AppCommand::CheckRemoteEditSnapshot(_)),
+            "sibling tab must not initiate edit upload for another tab's session"
+        );
+    }
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace
+                .status_message_for_test()
+                .is_some_and(|msg| msg.contains("another tab")),
+            "sibling upload attempt should explain that another tab owns the edit"
+        );
+    });
+
+    // Closing the owning tab cleans up its edit session and clears the sibling indicator.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.close_tab_by_id(right_id, window, cx);
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(!workspace.selected_sibling_edit_session(cx));
+    });
+    assert!(
+        cx.debug_bounds("editing-in-another-tab").is_none(),
+        "closing the owning tab must clear the sibling edit indicator"
+    );
+}
+
+#[gpui_kit::test]
+fn narrow_and_split_boundary_dual_pane_tab_bars_and_breadcrumbs_do_not_overflow(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.switch_tab_to_local(
+            left_id,
+            LocalPath::new("/tmp/macsftp-narrow-pane-long-segment-left"),
+            window,
+            cx,
+        );
+        workspace.switch_tab_to_local(
+            right_id,
+            LocalPath::new("/tmp/macsftp-narrow-pane-long-segment-right"),
+            window,
+            cx,
+        );
+        // Open 5 additional tabs in each pane to exercise horizontal tab-strip scrolling.
+        for _ in 0..5 {
+            workspace.open_new_tab_in(PaneSlot::Left, window, cx);
+            workspace.open_new_tab_in(PaneSlot::Right, window, cx);
+        }
+        workspace.activate_tab_in(PaneSlot::Left, left_id, window, cx);
+        workspace.activate_tab_in(PaneSlot::Right, right_id, window, cx);
+    });
+
+    for (window_size, split_ratio, label) in [
+        (size(px(720.0), px(480.0)), 0.5_f32, "720x480 compact"),
+        (size(px(1200.0), px(600.0)), 0.20_f32, "300pt/20% split"),
+    ] {
+        workspace.update(&mut cx, |workspace, cx| {
+            workspace.pane_split_ratio = split_ratio;
+            cx.notify();
+        });
+        cx.simulate_resize(window_size);
+        cx.run_until_parked();
+
+        let chrome = cx
+            .debug_bounds("window-chrome")
+            .expect("window chrome must render");
+        let swap = cx
+            .debug_bounds("swap-active-tabs")
+            .expect("swap active tabs control must render");
+        assert!(
+            swap.left() >= chrome.left() + px(crate::workspace::render::TRAFFIC_LIGHT_RESERVE)
+                && swap.right() <= chrome.right(),
+            "{label}: swap button must sit clear of traffic lights inside chrome: {swap:?} in {chrome:?}"
+        );
+
+        for (
+            slot_tag,
+            pane_sel,
+            tab_bar_sel,
+            strip_sel,
+            new_tab_sel,
+            crumb_sel,
+            last_seg_sel,
+            nav_rule_sel,
+            act_rule_sel,
+            xfer_rule_sel,
+        ) in [
+            (
+                "left",
+                "left-file-pane",
+                "pane-tab-bar-left",
+                "pane-tab-strip-left",
+                "new-tab-left",
+                "path-breadcrumb-left",
+                "breadcrumb-segment-left-2",
+                "path-bar-separator-left-navigation-breadcrumb",
+                "path-bar-separator-left-breadcrumb-file-actions",
+                "path-bar-separator-left-file-actions-transfer",
+            ),
+            (
+                "right",
+                "right-file-pane",
+                "pane-tab-bar-right",
+                "pane-tab-strip-right",
+                "new-tab-right",
+                "path-breadcrumb-right",
+                "breadcrumb-segment-right-2",
+                "path-bar-separator-right-navigation-breadcrumb",
+                "path-bar-separator-right-breadcrumb-file-actions",
+                "path-bar-separator-right-file-actions-transfer",
+            ),
+        ] {
+            let pane = cx.debug_bounds(pane_sel).expect("pane bounds");
+            let tab_bar = cx.debug_bounds(tab_bar_sel).expect("pane tab bar bounds");
+            let strip = cx.debug_bounds(strip_sel).expect("pane tab strip bounds");
+            let new_tab = cx
+                .debug_bounds(new_tab_sel)
+                .expect("pane new-tab button bounds");
+
+            assert!(
+                tab_bar.left() >= pane.left() && tab_bar.right() <= pane.right(),
+                "{label} ({slot_tag}): tab bar must stay within pane: {tab_bar:?} in {pane:?}"
+            );
+            assert!(
+                strip.right() <= new_tab.left() && new_tab.right() <= tab_bar.right(),
+                "{label} ({slot_tag}): scrolling tab strip must not push + button past pane edge: strip={strip:?} plus={new_tab:?} bar={tab_bar:?}"
+            );
+
+            let breadcrumb = cx.debug_bounds(crumb_sel).expect("breadcrumb bounds");
+            let last_seg = cx
+                .debug_bounds(last_seg_sel)
+                .expect("last breadcrumb segment");
+            let nav_rule = cx.debug_bounds(nav_rule_sel).expect("navigation rule");
+            let actions_rule = cx.debug_bounds(act_rule_sel).expect("actions rule");
+            let transfer_rule = cx.debug_bounds(xfer_rule_sel).expect("transfer rule");
+            assert!(
+                nav_rule.right() <= breadcrumb.left()
+                    && breadcrumb.right() <= actions_rule.left()
+                    && actions_rule.right() < transfer_rule.left()
+                    && transfer_rule.right() < pane.right(),
+                "{label} ({slot_tag}): path bar clusters must fit inside pane without overflow: nav={nav_rule:?} crumb={breadcrumb:?} act={actions_rule:?} xfer={transfer_rule:?} pane={pane:?}"
+            );
+            assert!(
+                last_seg.size.width > px(0.0) && last_seg.left() >= pane.left(),
+                "{label} ({slot_tag}): last breadcrumb segment must remain visible: {last_seg:?}"
+            );
+        }
+    }
+}

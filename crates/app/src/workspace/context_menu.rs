@@ -7,12 +7,13 @@
 
 use gpui_kit::base::input::NativeMenu;
 use gpui_kit::{Context, Pixels, Point, Window};
-use macsftp_core::{FileKind, FsSide, PaneSlot, PaneTarget};
+use macsftp_core::{FileKind, FsSide, PaneSlot, PaneTarget, TabId};
 use tracing::warn;
 
 use crate::app_actions::{
-    ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, DeleteSelection, DownloadSelection,
-    ForgetRecent, NewFolder, OpenSelectedEntry, PasteFiles, RefreshPane, RenameEntry, ShowInFinder,
+    CloseTabContextAction, ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, DeleteSelection,
+    DownloadSelection, ForgetRecent, MoveTabContextAction, NewFolder, NewTabInSlotAction,
+    OpenSelectedEntry, PasteFiles, RefreshPane, RenameEntry, ShowInFinder, SwitchTabToLocalAction,
     ToggleHiddenFiles, UploadSelection,
 };
 use crate::workspace::Workspace;
@@ -109,6 +110,44 @@ pub(crate) fn file_context_menu(
     }
 }
 
+/// Build the native context menu for one pane tab.
+///
+/// Follows the same HIG rules as [`file_context_menu`]: unavailable commands
+/// stay visible and disabled rather than shifting menu order, and `Close Tab`
+/// sits in its own trailing group.
+pub(crate) fn tab_context_menu(
+    tab_id: TabId,
+    slot: PaneSlot,
+    is_local: bool,
+    is_sole_empty: bool,
+) -> NativeMenu {
+    let move_label = match slot {
+        PaneSlot::Left => "Move to Right Pane",
+        PaneSlot::Right => "Move to Left Pane",
+    };
+    NativeMenu::new()
+        .menu_with_disabled(
+            move_label,
+            is_sole_empty,
+            Box::new(MoveTabContextAction {
+                tab_id: tab_id.0,
+                target_slot: slot.opposite(),
+            }),
+        )
+        .menu_with_disabled(
+            "Switch to Local Files",
+            is_local,
+            Box::new(SwitchTabToLocalAction { tab_id: tab_id.0 }),
+        )
+        .menu("New Tab", Box::new(NewTabInSlotAction { slot }))
+        .separator()
+        .menu_with_disabled(
+            "Close Tab",
+            is_sole_empty,
+            Box::new(CloseTabContextAction { tab_id: tab_id.0 }),
+        )
+}
+
 impl Workspace {
     /// Select the row under the pointer (Transmit-style right-click semantics)
     /// and present the native context menu for `slot` at `position`.
@@ -173,6 +212,27 @@ impl Workspace {
             );
         if let Err(error) = macsftp_native_menu::show(menu, position, window, cx) {
             warn!(%error, "could not present the recent connections menu");
+        }
+    }
+
+    /// Present the native context menu for a tab in `slot`.
+    pub(crate) fn show_tab_context_menu(
+        &mut self,
+        slot: PaneSlot,
+        tab_id: TabId,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.state.pane(slot);
+        let Some(tab) = pane.find_tab(tab_id) else {
+            return;
+        };
+        let is_local = tab.local().is_some();
+        let is_sole_empty = pane.tabs().len() == 1 && tab.is_empty();
+        let menu = tab_context_menu(tab_id, slot, is_local, is_sole_empty);
+        if let Err(error) = macsftp_native_menu::show(menu, position, window, cx) {
+            warn!(%error, "could not present the tab context menu");
         }
     }
 
@@ -451,5 +511,48 @@ mod tests {
             "a disconnected remote pane disables session commands while keeping hidden-files toggle enabled"
         );
         assert_action::<ToggleHiddenFiles>(&offline, "Hide Hidden Files");
+    }
+
+    #[test]
+    fn tab_context_menu_reflects_slot_endpoint_and_sole_empty_invariants() {
+        let sole_empty_right = tab_context_menu(TabId(2), PaneSlot::Right, false, true);
+        assert_eq!(
+            layout(&sole_empty_right),
+            vec![
+                (Some("Move to Left Pane"), true),
+                (Some("Switch to Local Files"), false),
+                (Some("New Tab"), false),
+                (None, false),
+                (Some("Close Tab"), true),
+            ]
+        );
+        assert_action::<MoveTabContextAction>(&sole_empty_right, "Move to Left Pane");
+        assert_action::<SwitchTabToLocalAction>(&sole_empty_right, "Switch to Local Files");
+        assert_action::<NewTabInSlotAction>(&sole_empty_right, "New Tab");
+        assert_action::<CloseTabContextAction>(&sole_empty_right, "Close Tab");
+
+        let local_left = tab_context_menu(TabId(1), PaneSlot::Left, true, false);
+        assert_eq!(
+            layout(&local_left),
+            vec![
+                (Some("Move to Right Pane"), false),
+                (Some("Switch to Local Files"), true),
+                (Some("New Tab"), false),
+                (None, false),
+                (Some("Close Tab"), false),
+            ]
+        );
+
+        let remote_left = tab_context_menu(TabId(3), PaneSlot::Left, false, false);
+        assert_eq!(
+            layout(&remote_left),
+            vec![
+                (Some("Move to Right Pane"), false),
+                (Some("Switch to Local Files"), false),
+                (Some("New Tab"), false),
+                (None, false),
+                (Some("Close Tab"), false),
+            ]
+        );
     }
 }

@@ -1,4 +1,5 @@
 use gpui_kit::{App, KeyBinding, actions};
+use macsftp_core::PaneSlot;
 use tracing::warn;
 
 // Stable action names from the plan (§16) plus the file-list and tab
@@ -219,4 +220,33 @@ pub(crate) struct CopyRecentEndpoint {
 #[action(namespace = macsftp, no_json)]
 pub(crate) struct ForgetRecent {
     pub(crate) id: u64,
+}
+
+/// Tab context-menu commands targeting a specific tab or pane slot rather than
+/// the currently focused tab. Kept out of the command palette and keymap so
+/// right-clicking an inactive tab acts on that exact tab without shifting focus
+/// unexpectedly.
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct MoveTabContextAction {
+    pub(crate) tab_id: u64,
+    pub(crate) target_slot: PaneSlot,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct SwitchTabToLocalAction {
+    pub(crate) tab_id: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct NewTabInSlotAction {
+    pub(crate) slot: PaneSlot,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct CloseTabContextAction {
+    pub(crate) tab_id: u64,
 }

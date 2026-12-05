@@ -100,17 +100,18 @@ pub(crate) fn open_local_path(cx: &mut App, path: &Path) {
 
 use crate::app_actions::{
     ActivateNextTab, ActivatePrevTab, CancelActiveModal, CancelAllTransfers, CloseTab,
-    ConfirmTabSwitcher, ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, CopyVersionInfo,
-    DeleteSelection, DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, ForgetRecent,
-    GoToPath, MinimizeWindow, MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder,
-    NewTab, OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings,
-    PageDown, PageUp, ParentDirectory, PasteFiles, ReconnectTab, RefreshPane, RenameEntry,
-    SelectAllEntries, SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend,
-    SelectPrevEntry, SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
+    CloseTabContextAction, ConfirmTabSwitcher, ConnectRecent, CopyFiles, CopyPath,
+    CopyRecentEndpoint, CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane,
+    FocusLeftPane, FocusRightPane, ForgetRecent, GoToPath, MinimizeWindow, MoveTabContextAction,
+    MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab, NewTabInSlotAction,
+    OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings, PageDown,
+    PageUp, ParentDirectory, PasteFiles, ReconnectTab, RefreshPane, RenameEntry, SelectAllEntries,
+    SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend, SelectPrevEntry,
+    SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
     SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
     SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
-    TabSwitcherNext, TabSwitcherPrev, ToggleHiddenFiles, TransferSelection, UploadEditedFile,
-    UploadSelection, ZoomWindow,
+    SwitchTabToLocalAction, TabSwitcherNext, TabSwitcherPrev, ToggleHiddenFiles, TransferSelection,
+    UploadEditedFile, UploadSelection, ZoomWindow,
 };
 use crate::resources::ActiveResources;
 use crate::session_coordinator::SessionCoordinator;
@@ -1970,6 +1971,64 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|workspace, action: &ForgetRecent, _window, cx| {
                     workspace.forget_recent_connection(action.id, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, action: &MoveTabContextAction, window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
+                    workspace.move_tab_to_slot(
+                        TabId(action.tab_id),
+                        action.target_slot,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, action: &SwitchTabToLocalAction, window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
+                    let tab_id = TabId(action.tab_id);
+                    if workspace
+                        .state
+                        .find_tab(tab_id)
+                        .is_some_and(|tab| tab.local().is_some())
+                    {
+                        return;
+                    }
+                    let path = workspace.default_local_path.clone();
+                    workspace.switch_tab_to_local(tab_id, path, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, action: &NewTabInSlotAction, window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
+                    workspace.open_new_tab_in(action.slot, window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, action: &CloseTabContextAction, window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
+                    workspace.close_tab_by_id(TabId(action.tab_id), window, cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &DeleteSelection, window, cx| {

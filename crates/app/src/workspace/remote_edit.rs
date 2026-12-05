@@ -111,6 +111,19 @@ impl EditEffectHost for WorkspaceEditHost<'_, '_> {
 }
 
 impl Workspace {
+    /// Whether `tab_id` is currently live in this workspace or any other open
+    /// window, used to avoid showing stale sibling-edit indicators for closed tabs.
+    pub(crate) fn is_tab_alive_anywhere(&self, tab_id: TabId, cx: &gpui_kit::App) -> bool {
+        if self.owns_tab(tab_id) {
+            return true;
+        }
+        workspace_windows(cx).into_iter().any(|window| {
+            window
+                .read(cx)
+                .is_ok_and(|workspace| workspace.owns_tab(tab_id))
+        })
+    }
+
     pub(crate) fn selected_edit_session(
         &self,
         cx: &gpui_kit::App,
@@ -131,10 +144,47 @@ impl Workspace {
             .map(|session| (session.id, session.phase.clone()))
     }
 
+    /// Whether the focused remote tab has selected a file that is actively open
+    /// for editing in a different live tab on the same server connection.
+    pub(crate) fn selected_sibling_edit_session(&self, cx: &gpui_kit::App) -> bool {
+        let Some(tab) = self.focused_tab() else {
+            return false;
+        };
+        let Some(connection_key) = tab
+            .remote()
+            .and_then(|remote| remote.connection_key.as_deref())
+        else {
+            return false;
+        };
+        let Some(remote_path) = tab
+            .selection
+            .selected_paths
+            .iter()
+            .find_map(|path| match path {
+                EntryPath::Remote(path) => Some(path),
+                EntryPath::Local(_) => None,
+            })
+        else {
+            return false;
+        };
+        let Some(session) = cx
+            .resources()
+            .edit_sessions
+            .find_active_for_connection_remote_path(connection_key, remote_path)
+        else {
+            return false;
+        };
+        session.tab_id != tab.id && self.is_tab_alive_anywhere(session.tab_id, cx)
+    }
+
     pub(crate) fn upload_selected_edit(&mut self, cx: &mut Context<Self>) {
         let Some((session_id, phase)) = self.selected_edit_session(cx) else {
-            self.status_message =
-                Some("Select a server file you’ve already opened for editing.".into());
+            let message = if self.selected_sibling_edit_session(cx) {
+                "This file is being edited in another tab. Switch to that tab to upload changes."
+            } else {
+                "Select a server file you’ve already opened for editing."
+            };
+            self.status_message = Some(message.into());
             cx.notify();
             return;
         };
