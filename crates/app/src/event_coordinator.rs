@@ -2506,6 +2506,12 @@ mod reload_tests {
         id
     }
 
+    fn finish_planning(cx: &mut TestAppContext, plan_id: TransferPlanId) {
+        cx.update(|cx| {
+            dispatch_event(AppEvent::TransferPlanCompleted { plan_id }, cx);
+        });
+    }
+
     fn finished_transfer(cx: &mut TestAppContext, transfer_id: TransferId) {
         cx.update(|cx| dispatch_event(AppEvent::TransferCompleted { transfer_id }, cx));
         cx.run_until_parked();
@@ -2599,6 +2605,7 @@ mod reload_tests {
             TransferEndpoint::Local(LocalPath::new("/tmp/dest/a.txt")),
             TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
         );
+        finish_planning(cx, plan_id);
         while channels.command_rx.try_recv().is_ok() {}
 
         finished_transfer(cx, child);
@@ -2831,6 +2838,7 @@ mod reload_tests {
             TransferEndpoint::Local(LocalPath::new("/tmp/dest/a.txt")),
             TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
         );
+        finish_planning(cx, plan_id);
         cx.run_until_parked();
         cx.read(|cx| {
             assert_eq!(
@@ -2886,6 +2894,7 @@ mod reload_tests {
                 )
             })
             .collect();
+        finish_planning(cx, plan_id);
         while channels.command_rx.try_recv().is_ok() {}
 
         // Four of five children land: the plan is still running, so the pane
@@ -2954,6 +2963,7 @@ mod reload_tests {
             TransferEndpoint::Local(LocalPath::new("/tmp/dest/a.txt")),
             TransferEndpoint::Remote(RemotePath::new("/elsewhere/a.txt")),
         );
+        finish_planning(cx, plan_id);
         while channels.command_rx.try_recv().is_ok() {}
 
         finished_transfer(cx, child);

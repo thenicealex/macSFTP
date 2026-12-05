@@ -45,7 +45,14 @@ impl Timestamp {
     }
 
     pub fn from_secs_since_epoch(seconds: u64) -> Self {
-        Self(UNIX_EPOCH + Duration::from_secs(seconds))
+        // Clamp to the maximum representable Unix `SystemTime` (`i64::MAX`
+        // seconds on POSIX/macOS) so untrusted or synthetic timestamps never
+        // panic on `SystemTime` addition overflow.
+        let clamped = seconds.min(i64::MAX as u64);
+        let time = UNIX_EPOCH
+            .checked_add(Duration::from_secs(clamped))
+            .unwrap_or(UNIX_EPOCH);
+        Self(time)
     }
 
     /// Build a `Timestamp` from a `SystemTime` (e.g. a file mtime).
@@ -100,8 +107,7 @@ impl<'de> Deserialize<'de> for Timestamp {
         D: serde::Deserializer<'de>,
     {
         let seconds = i64::deserialize(deserializer)?;
-        let duration = Duration::from_secs(seconds.max(0) as u64);
-        Ok(Timestamp(UNIX_EPOCH + duration))
+        Ok(Self::from_secs_since_epoch(seconds.max(0) as u64))
     }
 }
 
@@ -214,17 +220,31 @@ fn parent_path(path: &str) -> Option<String> {
     }
     match trimmed.rfind('/') {
         Some(0) => Some("/".to_string()),
-        Some(index) => Some(trimmed[..index].to_string()),
+        Some(index) => {
+            let parent = trimmed[..index].trim_end_matches('/');
+            if parent.is_empty() {
+                Some("/".to_string())
+            } else {
+                Some(parent.to_string())
+            }
+        }
         None => None,
     }
 }
 
 fn join_path_component(parent: &str, name: &str) -> String {
     let name = name.trim_matches('/');
-    if parent.is_empty() || parent == "/" {
+    let trimmed_parent = parent.trim_end_matches('/');
+    if name.is_empty() {
+        if trimmed_parent.is_empty() {
+            "/".to_string()
+        } else {
+            trimmed_parent.to_string()
+        }
+    } else if trimmed_parent.is_empty() {
         format!("/{name}")
     } else {
-        format!("{}/{name}", parent.trim_end_matches('/'))
+        format!("{trimmed_parent}/{name}")
     }
 }
 
@@ -1040,56 +1060,66 @@ impl TransferStore {
             }
             TransferEvent::PlanProgress(progress) => {
                 let mut changed = false;
-                if let Some(plan) = self
+                let Some(plan) = self
                     .plans
                     .iter_mut()
                     .find(|plan| plan.id == progress.plan_id)
-                {
-                    // A terminal plan can no longer be extended. A late progress
-                    // (e.g. a child streamed before an async planning failure)
-                    // must not resurrect or grow a finished plan.
-                    if matches!(
-                        plan.state,
-                        TransferPlanState::Completed
-                            | TransferPlanState::Cancelled
-                            | TransferPlanState::Failed { .. }
-                    ) {
-                        return false;
+                else {
+                    return false;
+                };
+                // A terminal plan can no longer be extended. A late progress
+                // (e.g. a child streamed before an async planning failure)
+                // must not resurrect or grow a finished plan.
+                if matches!(
+                    plan.state,
+                    TransferPlanState::Completed
+                        | TransferPlanState::Cancelled
+                        | TransferPlanState::Failed { .. }
+                ) {
+                    return false;
+                }
+                if progress.planned_count > plan.planned_count {
+                    plan.planned_count = progress.planned_count;
+                    plan.total_bytes = progress.total_bytes;
+                    changed = true;
+                }
+                let batch_strictly_ascending = progress
+                    .child_jobs
+                    .windows(2)
+                    .all(|window| window[0].id < window[1].id);
+                let is_monotonically_ascending = batch_strictly_ascending
+                    && match (plan.child_jobs.last(), progress.child_jobs.first()) {
+                        (Some(last_id), Some(first_new)) => first_new.id > *last_id,
+                        (None, Some(_)) => true,
+                        _ => false,
+                    };
+                if is_monotonically_ascending {
+                    plan.child_jobs.reserve(progress.child_jobs.len());
+                    for child_job in &progress.child_jobs {
+                        plan.child_jobs.push(child_job.id);
                     }
-                    if progress.planned_count > plan.planned_count {
-                        plan.planned_count = progress.planned_count;
-                        plan.total_bytes = progress.total_bytes;
+                    changed = true;
+                } else {
+                    let to_add: Vec<TransferId> = {
+                        let matcher = IdMatcher::new(&plan.child_jobs);
+                        let mut seen_in_batch =
+                            std::collections::HashSet::with_capacity(progress.child_jobs.len());
+                        progress
+                            .child_jobs
+                            .iter()
+                            .filter_map(|job| {
+                                (!matcher.contains(job.id) && seen_in_batch.insert(job.id))
+                                    .then_some(job.id)
+                            })
+                            .collect()
+                    };
+                    if !to_add.is_empty() {
+                        plan.child_jobs.extend(to_add);
                         changed = true;
-                    }
-                    let is_monotonically_ascending =
-                        match (plan.child_jobs.last(), progress.child_jobs.first()) {
-                            (Some(last_id), Some(first_new)) => first_new.id > *last_id,
-                            (None, Some(_)) => true,
-                            _ => false,
-                        };
-                    if is_monotonically_ascending {
-                        plan.child_jobs.reserve(progress.child_jobs.len());
-                        for child_job in &progress.child_jobs {
-                            plan.child_jobs.push(child_job.id);
-                        }
-                        changed = true;
-                    } else {
-                        let to_add: Vec<TransferId> = {
-                            let matcher = IdMatcher::new(&plan.child_jobs);
-                            progress
-                                .child_jobs
-                                .iter()
-                                .filter_map(|job| (!matcher.contains(job.id)).then_some(job.id))
-                                .collect()
-                        };
-                        if !to_add.is_empty() {
-                            plan.child_jobs.extend(to_add);
-                            changed = true;
-                        }
                     }
                 }
-                let is_monotonically_ascending_jobs =
-                    match (self.jobs.last(), progress.child_jobs.first()) {
+                let is_monotonically_ascending_jobs = batch_strictly_ascending
+                    && match (self.jobs.last(), progress.child_jobs.first()) {
                         (Some(last_job), Some(first_new)) => first_new.id > last_job.id,
                         (None, Some(_)) => true,
                         _ => false,
@@ -1110,19 +1140,20 @@ impl TransferStore {
                 changed
             }
             TransferEvent::PlanCompleted { plan_id } => {
-                let Some(plan) = self.plans.iter_mut().find(|plan| plan.id == *plan_id) else {
+                let Some(plan_index) = self.plans.iter().position(|plan| plan.id == *plan_id) else {
                     return false;
                 };
                 if matches!(
-                    plan.state,
+                    self.plans[plan_index].state,
                     TransferPlanState::Completed
                         | TransferPlanState::Cancelled
                         | TransferPlanState::Failed { .. }
                 ) {
                     return false;
                 }
-                let root_job_id = plan.root_job_id;
-                let empty = plan.child_jobs.is_empty();
+                let root_job_id = self.plans[plan_index].root_job_id;
+                let first_child_id = self.plans[plan_index].child_jobs.first().copied();
+                let empty = first_child_id.is_none();
                 let plan_state = if empty {
                     TransferPlanState::Completed
                 } else {
@@ -1134,8 +1165,8 @@ impl TransferStore {
                     TransferState::Queued
                 };
                 let mut changed = false;
-                if plan.state != plan_state {
-                    plan.state = plan_state;
+                if self.plans[plan_index].state != plan_state {
+                    self.plans[plan_index].state = plan_state;
                     changed = true;
                 }
                 if let Some(index) = self.find_job_index(root_job_id) {
@@ -1144,6 +1175,12 @@ impl TransferStore {
                         root_job.state = root_state;
                         changed = true;
                     }
+                }
+                // If every published child already reached a terminal state
+                // before `PlanCompleted` arrived, finalize the plan now that
+                // planning is closed.
+                if let Some(child_id) = first_child_id {
+                    changed |= self.finalize_plan_for_job(child_id);
                 }
                 changed
             }
@@ -1327,7 +1364,14 @@ impl TransferStore {
         }
     }
 
-    pub fn child_jobs_slice_range(
+    /// O(1) candidate slice check for a plan's child jobs. Requires contiguous
+    /// numeric ids (`last_id - first_id == len - 1`) in addition to matching
+    /// slice length so interleaved plans + `clear_terminal` gaps are rejected
+    /// immediately without scanning. Callers must still verify element-wise id
+    /// equality (either upfront via [`Self::child_jobs_slice_range`] or inline
+    /// while iterating, as in [`Self::finalize_plan_for_job`]) to stay sound
+    /// even if `child_jobs` or `jobs` were mutated out of order.
+    fn candidate_child_jobs_slice_range(
         &self,
         plan_index: usize,
     ) -> Option<std::ops::RangeInclusive<usize>> {
@@ -1337,10 +1381,30 @@ impl TransferStore {
             return None;
         }
         let (first_id, last_id) = (plan.child_jobs.first()?, plan.child_jobs.last()?);
+        if last_id.0 < first_id.0 || (last_id.0 - first_id.0) != (wanted_len - 1) as u64 {
+            return None;
+        }
         let first_idx = self.find_job_index(*first_id)?;
         let last_idx = self.find_job_index(*last_id)?;
         if last_idx >= first_idx && (last_idx - first_idx + 1) == wanted_len {
             Some(first_idx..=last_idx)
+        } else {
+            None
+        }
+    }
+
+    pub fn child_jobs_slice_range(
+        &self,
+        plan_index: usize,
+    ) -> Option<std::ops::RangeInclusive<usize>> {
+        let range = self.candidate_child_jobs_slice_range(plan_index)?;
+        let plan = self.plans.get(plan_index)?;
+        if self.jobs[range.clone()]
+            .iter()
+            .zip(plan.child_jobs.iter())
+            .all(|(job, child_id)| job.id == *child_id)
+        {
+            Some(range)
         } else {
             None
         }
@@ -1379,6 +1443,12 @@ impl TransferStore {
                     changed = true;
                 }
             }
+        }
+        let conflicts_before = self.pending_conflicts.len();
+        self.pending_conflicts
+            .retain(|conflict| conflict.plan_id != plan_id);
+        if self.pending_conflicts.len() != conflicts_before {
+            changed = true;
         }
         if changed {
             self.just_finished_plan = Some(plan_id);
@@ -1438,6 +1508,12 @@ impl TransferStore {
                     changed = true;
                 }
             }
+        }
+        let conflicts_before = self.pending_conflicts.len();
+        self.pending_conflicts
+            .retain(|conflict| conflict.plan_id != plan_id);
+        if self.pending_conflicts.len() != conflicts_before {
+            changed = true;
         }
         if !changed {
             return false;
@@ -1499,7 +1575,8 @@ impl TransferStore {
         };
         if matches!(
             self.plans[plan_index].state,
-            TransferPlanState::Completed
+            TransferPlanState::Planning
+                | TransferPlanState::Completed
                 | TransferPlanState::Cancelled
                 | TransferPlanState::Failed { .. }
         ) {
@@ -1509,12 +1586,18 @@ impl TransferStore {
         let mut any_failed = false;
         let mut finished = 0usize;
 
-        let child_slice: Option<&[TransferJob]> = self
-            .child_jobs_slice_range(plan_index)
-            .map(|range| &self.jobs[range]);
-
-        if let Some(slice) = child_slice {
-            for job in slice.iter().rev() {
+        let mut used_fast_path = false;
+        if let Some(range) = self.candidate_child_jobs_slice_range(plan_index) {
+            let mut slice_valid = true;
+            for (job, expected_id) in self.jobs[range]
+                .iter()
+                .rev()
+                .zip(self.plans[plan_index].child_jobs.iter().rev())
+            {
+                if job.id != *expected_id {
+                    slice_valid = false;
+                    break;
+                }
                 match job.state {
                     TransferState::Completed | TransferState::Skipped => finished += 1,
                     TransferState::Failed { .. } => {
@@ -1524,7 +1607,12 @@ impl TransferStore {
                     _ => return false,
                 }
             }
-        } else {
+            used_fast_path = slice_valid;
+        }
+
+        if !used_fast_path {
+            any_failed = false;
+            finished = 0;
             let matcher = IdMatcher::new(&self.plans[plan_index].child_jobs);
             for job in self.jobs.iter().rev() {
                 if !matcher.contains(job.id) {
@@ -4713,6 +4801,7 @@ mod tests {
         }
         assert_eq!(store.plans[0].child_jobs.len(), 5_000);
         assert_eq!(store.jobs.len(), 5_001);
+        store.apply_event(&TransferEvent::PlanCompleted { plan_id }, now);
 
         // Completing the first child should fast-reject without scanning all 5,000 jobs
         let start = std::time::Instant::now();
@@ -4727,7 +4816,7 @@ mod tests {
             elapsed_first.as_millis() < 50,
             "first child completion took too long: {elapsed_first:?}"
         );
-        assert_eq!(store.plans[0].state, super::TransferPlanState::Planning);
+        assert_eq!(store.plans[0].state, super::TransferPlanState::Queued);
         assert_eq!(store.just_finished_plan, None);
 
         // Complete all remaining children except the last one
@@ -4739,7 +4828,7 @@ mod tests {
                 now,
             );
         }
-        assert_eq!(store.plans[0].state, super::TransferPlanState::Planning);
+        assert_eq!(store.plans[0].state, super::TransferPlanState::Queued);
 
         // Completing the final child (5001) transitions the plan to Completed
         store.apply_event(
@@ -4804,6 +4893,7 @@ mod tests {
             }),
             now,
         );
+        store.apply_event(&TransferEvent::PlanCompleted { plan_id: plan_1_id }, now);
 
         let plan_2_id = TransferPlanId(2);
         let root_2 = super::TransferJob {
@@ -4851,6 +4941,7 @@ mod tests {
             }),
             now,
         );
+        store.apply_event(&TransferEvent::PlanCompleted { plan_id: plan_2_id }, now);
 
         assert_eq!(store.jobs.len(), 2002);
         assert_eq!(store.find_job_index(TransferId(500)), Some(499));
@@ -4872,7 +4963,7 @@ mod tests {
 
         assert_eq!(store.plans[0].state, super::TransferPlanState::Completed);
         assert_eq!(store.just_finished_plan, Some(plan_1_id));
-        assert_eq!(store.plans[1].state, super::TransferPlanState::Planning);
+        assert_eq!(store.plans[1].state, super::TransferPlanState::Queued);
 
         // Complete Plan 2's children
         for id in 1003..=2002 {
