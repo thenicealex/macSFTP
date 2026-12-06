@@ -13,9 +13,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::pool::{
-    ConnectionManager, IdleChannelLease, SharedConnection, TransferChannelBudget,
-};
+use crate::pool::{ConnectionManager, IdleChannelLease, SharedConnection, TransferChannelBudget};
 use crate::session_actor::RemoteSessionRequest;
 use crate::transfer_job::{
     ConflictResolution, ConflictWaiter, PlanTransferFacts, TransferConflictContext,
@@ -1469,18 +1467,18 @@ impl TransferManager {
                 TransferTarget::Remote(connection) => {
                     let connection_key = connection.host_port_string.clone();
                     let retry_connection = connection.clone();
-                    let (idle_session, active_at_start, channel_lease) =
-                        match self.take_idle_session(plan_id, job.direction, &connection) {
-                            Some(pooled) => {
-                                let (active_at_start, lease) = pooled.lease.into_active();
-                                (Some(pooled.slot), active_at_start, lease)
-                            }
-                            None => {
-                                let (active_at_start, lease) =
-                                    connection.reserve_transfer_channel();
-                                (None, active_at_start, lease)
-                            }
-                        };
+                    let (idle_session, active_at_start, channel_lease) = match self
+                        .take_idle_session(plan_id, job.direction, &connection)
+                    {
+                        Some(pooled) => {
+                            let (active_at_start, lease) = pooled.lease.into_active();
+                            (Some(pooled.slot), active_at_start, lease)
+                        }
+                        None => {
+                            let (active_at_start, lease) = connection.reserve_transfer_channel();
+                            (None, active_at_start, lease)
+                        }
+                    };
                     self.spawn_transfer_task(transfer_id, async move {
                         // Opening a transfer channel costs several round trips (channel
                         // open, subsystem, SFTP init, limits). Awaiting it here would
@@ -4217,7 +4215,10 @@ mod tests {
         let (_, lease) = connection.reserve_transfer_channel();
         manager.return_idle_session(
             plan_a,
-            PooledTransferSession::new(Arc::new(TransferSessionSlot::new(upload)), lease.into_idle()),
+            PooledTransferSession::new(
+                Arc::new(TransferSessionSlot::new(upload)),
+                lease.into_idle(),
+            ),
         );
         assert_eq!(connection.active_channels(), 2);
         assert_eq!(connection.idle_transfer_channels(), 1);

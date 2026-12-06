@@ -860,81 +860,81 @@ pub(crate) async fn run_transfer_job(
                     .set_destination_root(destination.clone());
             }
             match (job.direction, transfer_session.session()) {
-            (
-                macsftp_core::TransferDirection::Upload,
-                TransferSession::Raw {
-                    session,
-                    chunk_size,
-                    ..
-                },
-            ) => {
-                upload_single_file_pipelined(
-                    &transfer_session,
-                    session,
-                    *chunk_size,
-                    &job,
-                    &event_tx,
-                    &cancel,
-                    &connection_key,
-                )
-                .await
-            }
-            (macsftp_core::TransferDirection::Upload, TransferSession::Standard(sftp)) => {
-                upload_transfer(
-                    &transfer_session,
-                    sftp,
-                    &job,
-                    &event_tx,
-                    &cancel,
-                    &connection_key,
-                )
-                .await
-            }
-            (
-                macsftp_core::TransferDirection::Download,
-                TransferSession::Raw {
-                    session,
-                    chunk_size,
-                    ..
-                },
-            ) => {
-                download_single_file_pipelined(
-                    &transfer_session,
-                    session,
-                    *chunk_size,
-                    &job,
-                    &event_tx,
-                    &cancel,
-                    may_clear_destination,
-                )
-                .await
-            }
-            (macsftp_core::TransferDirection::Download, TransferSession::Standard(sftp)) => {
-                download_single_file(
-                    &transfer_session,
-                    sftp,
-                    &job,
-                    &event_tx,
-                    &cancel,
-                    may_clear_destination,
-                )
-                .await
-            }
-            (macsftp_core::TransferDirection::LocalCopy, _) => {
-                local_copy_transfer(
-                    &transfer_session.facts,
-                    &job,
-                    &event_tx,
-                    &cancel,
-                    may_clear_destination,
-                )
-                .await
-            }
-            (macsftp_core::TransferDirection::RemoteTransfer, _) => Err(UserFacingError::new(
-                ErrorCode::Unknown,
-                "Invalid Relay Execution Path",
-                "Remote-to-remote transfers require dedicated source and destination sessions.",
-            )),
+                (
+                    macsftp_core::TransferDirection::Upload,
+                    TransferSession::Raw {
+                        session,
+                        chunk_size,
+                        ..
+                    },
+                ) => {
+                    upload_single_file_pipelined(
+                        &transfer_session,
+                        session,
+                        *chunk_size,
+                        &job,
+                        &event_tx,
+                        &cancel,
+                        &connection_key,
+                    )
+                    .await
+                }
+                (macsftp_core::TransferDirection::Upload, TransferSession::Standard(sftp)) => {
+                    upload_transfer(
+                        &transfer_session,
+                        sftp,
+                        &job,
+                        &event_tx,
+                        &cancel,
+                        &connection_key,
+                    )
+                    .await
+                }
+                (
+                    macsftp_core::TransferDirection::Download,
+                    TransferSession::Raw {
+                        session,
+                        chunk_size,
+                        ..
+                    },
+                ) => {
+                    download_single_file_pipelined(
+                        &transfer_session,
+                        session,
+                        *chunk_size,
+                        &job,
+                        &event_tx,
+                        &cancel,
+                        may_clear_destination,
+                    )
+                    .await
+                }
+                (macsftp_core::TransferDirection::Download, TransferSession::Standard(sftp)) => {
+                    download_single_file(
+                        &transfer_session,
+                        sftp,
+                        &job,
+                        &event_tx,
+                        &cancel,
+                        may_clear_destination,
+                    )
+                    .await
+                }
+                (macsftp_core::TransferDirection::LocalCopy, _) => {
+                    local_copy_transfer(
+                        &transfer_session.facts,
+                        &job,
+                        &event_tx,
+                        &cancel,
+                        may_clear_destination,
+                    )
+                    .await
+                }
+                (macsftp_core::TransferDirection::RemoteTransfer, _) => Err(UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Invalid Relay Execution Path",
+                    "Remote-to-remote transfers require dedicated source and destination sessions.",
+                )),
             }
         }
         Err(error) => {
@@ -4203,8 +4203,7 @@ async fn preserve_download_metadata(
     {
         #[cfg(unix)]
         {
-            let is_dir =
-                source_metadata.file_type() == SftpFileType::Dir || dest_meta.is_dir();
+            let is_dir = source_metadata.file_type() == SftpFileType::Dir || dest_meta.is_dir();
             // Strip special bits (SUID 0o4000, SGID 0o2000, sticky 0o1000)
             // to prevent privilege escalation or security risks.
             let safe_permissions = permissions & 0o777;
@@ -5457,7 +5456,7 @@ mod tests {
         #[cfg(unix)]
         #[tokio::test]
         async fn ensure_safe_local_directory_blocks_symlink_traversal_and_allows_macos_temp_ancestors()
-        {
+         {
             use std::os::unix::fs::symlink;
 
             let unique = std::env::temp_dir().join(format!(
@@ -5483,13 +5482,10 @@ mod tests {
 
             // 1. File, deep file, directory, and local copy targeting dest_root/sub/... must all fail.
             let file_via_link = LocalPath::new(dest_root.join("sub/pwn.txt").display().to_string());
-            let err = crate::transfer_job::ensure_local_parent_directory(
-                &slot,
-                &file_via_link,
-                &cancel,
-            )
-            .await
-            .expect_err("file download parent traversing symlink must be rejected");
+            let err =
+                crate::transfer_job::ensure_local_parent_directory(&slot, &file_via_link, &cancel)
+                    .await
+                    .expect_err("file download parent traversing symlink must be rejected");
             assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
 
             let deep_file_via_link =
@@ -5535,12 +5531,7 @@ mod tests {
                 ..russh_sftp::protocol::FileAttributes::empty()
             };
             let err = crate::transfer_job::download_directory(
-                &slot,
-                &dir_job,
-                &dir_attrs,
-                &event_tx,
-                &cancel,
-                false,
+                &slot, &dir_job, &dir_attrs, &event_tx, &cancel, false,
             )
             .await
             .expect_err("download_directory traversing symlink must be rejected");
@@ -5548,12 +5539,8 @@ mod tests {
             assert!(!outside.join("nested").exists());
 
             // 2. Normal nested real directory creation and valid relative symlink under macOS temp_dir succeed.
-            let real_nested_file = LocalPath::new(
-                dest_root
-                    .join("real/nested/ok.txt")
-                    .display()
-                    .to_string(),
-            );
+            let real_nested_file =
+                LocalPath::new(dest_root.join("real/nested/ok.txt").display().to_string());
             crate::transfer_job::ensure_local_parent_directory(&slot, &real_nested_file, &cancel)
                 .await
                 .expect("real nested directories under macOS temp_dir must succeed");
@@ -5647,7 +5634,8 @@ mod tests {
 
         #[cfg(unix)]
         #[tokio::test]
-        async fn ensure_safe_local_directory_blocks_case_collision_and_post_creation_symlink_swap() {
+        async fn ensure_safe_local_directory_blocks_case_collision_and_post_creation_symlink_swap()
+        {
             use std::os::unix::fs::symlink;
 
             let unique = std::env::temp_dir().join(format!(
@@ -5951,13 +5939,11 @@ mod tests {
             // Wait for both jobs to register their conflict prompts.
             let mut prompts = Vec::new();
             for _ in 0..2 {
-                let event = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    event_rx.recv_async(),
-                )
-                .await
-                .expect("conflict prompt should arrive")
-                .expect("event channel open");
+                let event =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), event_rx.recv_async())
+                        .await
+                        .expect("conflict prompt should arrive")
+                        .expect("event channel open");
                 match event {
                     macsftp_core::AppEvent::TransferConflict(prompt) => prompts.push(prompt),
                     other => panic!("expected TransferConflict, got {other:?}"),
@@ -6020,11 +6006,7 @@ mod tests {
             );
 
             // Subsequent job C using the stored plan policy also gets its own unique copy name.
-            let mut job_c = make_job(
-                3,
-                &dst_c,
-                stored_policy.expect("policy stored"),
-            );
+            let mut job_c = make_job(3, &dst_c, stored_policy.expect("policy stored"));
             crate::transfer_job::resolve_transfer_conflict(
                 crate::transfer_job::ConflictSessions {
                     source: None,
@@ -6093,8 +6075,7 @@ mod tests {
             let no_ext = unique.join("README");
             std::fs::write(&no_ext, b"v0").expect("write README");
             std::fs::write(unique.join("README (copy)"), b"v1").expect("write README copy");
-            job.destination =
-                TransferEndpoint::Local(LocalPath::new(no_ext.display().to_string()));
+            job.destination = TransferEndpoint::Local(LocalPath::new(no_ext.display().to_string()));
             crate::transfer_job::rename_to_unique_copy_destination(None, &mut job)
                 .await
                 .expect("should find incremented extensionless copy name");

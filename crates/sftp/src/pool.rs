@@ -143,7 +143,10 @@ impl ChannelAccounting {
         next
     }
 
-    pub(crate) fn decrement_active_transfers(&self, count: usize) -> (ChannelCounts, ChannelCounts) {
+    pub(crate) fn decrement_active_transfers(
+        &self,
+        count: usize,
+    ) -> (ChannelCounts, ChannelCounts) {
         self.update(|mut counts| {
             counts.active_transfers = counts.active_transfers.saturating_sub(count);
             counts
@@ -199,9 +202,7 @@ impl ChannelAccounting {
         // same-server relay alongside open browsing tabs) to start so long as
         // it fits under the negotiated ceiling.
         if counts.active_transfers == 0 {
-            cap = cap
-                .max(counts.browsing.saturating_add(needed))
-                .min(ceiling);
+            cap = cap.max(counts.browsing.saturating_add(needed)).min(ceiling);
         }
         if counts.total().saturating_add(additional_needed) <= cap {
             TransferChannelBudget::Ready
@@ -1459,11 +1460,13 @@ mod tests {
 
         // Simulate 2 browsing tabs on one SharedConnection with initial slow-start cap = 2,
         // ceiling = 9: a same-server relay needing 2 channels must be Ready (not deadlocked!).
-        connection.channels.set_counts_for_test(super::ChannelCounts {
-            browsing: 2,
-            active_transfers: 0,
-            idle_transfers: 0,
-        });
+        connection
+            .channels
+            .set_counts_for_test(super::ChannelCounts {
+                browsing: 2,
+                active_transfers: 0,
+                idle_transfers: 0,
+            });
         connection.channels.max_transfer_channels.store(
             MIN_CHANNELS_PER_CONNECTION,
             std::sync::atomic::Ordering::Release,
@@ -1489,11 +1492,13 @@ mod tests {
         assert_eq!(connection.active_transfer_channels(), 0);
 
         // Tight bastion ceiling=2 with 1 browsing channel: needed=2 can never fit -> ExceedsCeiling.
-        connection.channels.set_counts_for_test(super::ChannelCounts {
-            browsing: 1,
-            active_transfers: 0,
-            idle_transfers: 0,
-        });
+        connection
+            .channels
+            .set_counts_for_test(super::ChannelCounts {
+                browsing: 1,
+                active_transfers: 0,
+                idle_transfers: 0,
+            });
         connection.cap_transfer_concurrency(2);
         assert_eq!(
             connection.transfer_channel_budget(2, 0),

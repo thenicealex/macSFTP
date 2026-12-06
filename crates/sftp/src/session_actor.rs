@@ -1100,8 +1100,8 @@ mod tests {
 
     #[tokio::test]
     async fn remote_session_actor_releases_browsing_channel_when_aborted() {
-        use std::sync::{Arc, Mutex};
         use super::*;
+        use std::sync::{Arc, Mutex};
 
         let Some(server) = macsftp_test_support::SshTestServer::spawn() else {
             eprintln!("skipping test: sshd not available");
@@ -1150,14 +1150,8 @@ mod tests {
             .await
             .expect("open browsing sftp");
 
-        let actor = RemoteSessionActor::new(
-            TabId(1),
-            SessionId(1),
-            1,
-            shared.clone(),
-            sftp,
-            event_tx,
-        );
+        let actor =
+            RemoteSessionActor::new(TabId(1), SessionId(1), 1, shared.clone(), sftp, event_tx);
         assert_eq!(
             shared.active_channels(),
             1,

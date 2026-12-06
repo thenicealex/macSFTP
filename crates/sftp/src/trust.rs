@@ -77,7 +77,11 @@ impl TrustRegistry {
                 // send() fails if the receiver was already dropped
                 // (actor cancelled). That's fine — the decision is
                 // just lost, which is the correct behavior.
-                if entry.responder.send(TrustResolution::Decision(decision)).is_err() {
+                if entry
+                    .responder
+                    .send(TrustResolution::Decision(decision))
+                    .is_err()
+                {
                     tracing::debug!(request_id = request_id.0, "trust decision receiver dropped");
                 }
                 true
@@ -103,7 +107,10 @@ impl TrustRegistry {
         let count = stale_ids.len();
         for id in stale_ids {
             if let Some(entry) = requests.remove(&id)
-                && entry.responder.send(TrustResolution::OwnerCancelled).is_err()
+                && entry
+                    .responder
+                    .send(TrustResolution::OwnerCancelled)
+                    .is_err()
             {
                 tracing::debug!(request_id = id.0, "stale trust receiver already dropped");
             }
@@ -125,7 +132,10 @@ impl TrustRegistry {
         let count = tab_ids.len();
         for id in tab_ids {
             if let Some(entry) = requests.remove(&id)
-                && entry.responder.send(TrustResolution::OwnerCancelled).is_err()
+                && entry
+                    .responder
+                    .send(TrustResolution::OwnerCancelled)
+                    .is_err()
             {
                 tracing::debug!(request_id = id.0, "tab trust receiver already dropped");
             }
@@ -174,10 +184,7 @@ impl std::fmt::Debug for TrustRegistry {
 mod tests {
     use super::*;
 
-    fn entry(
-        tab_id: u64,
-        epoch: u64,
-    ) -> (TrustRegistryEntry, oneshot::Receiver<TrustResolution>) {
+    fn entry(tab_id: u64, epoch: u64) -> (TrustRegistryEntry, oneshot::Receiver<TrustResolution>) {
         let (tx, rx) = oneshot::channel();
         (
             TrustRegistryEntry {
@@ -202,7 +209,10 @@ mod tests {
         assert_eq!(registry.pending_count(), 0);
 
         let decision = rx.blocking_recv().expect("decision should be received");
-        assert_eq!(decision, TrustResolution::Decision(TrustDecision::TrustAndSave));
+        assert_eq!(
+            decision,
+            TrustResolution::Decision(TrustDecision::TrustAndSave)
+        );
     }
 
     #[test]

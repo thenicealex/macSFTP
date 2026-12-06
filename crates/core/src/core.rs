@@ -7799,11 +7799,7 @@ mod tests {
             TransferState::Skipped,
             TransferState::Failed {
                 retryable: true,
-                error: UserFacingError::new(
-                    ErrorCode::Unknown,
-                    "Failed",
-                    "Transfer failed",
-                ),
+                error: UserFacingError::new(ErrorCode::Unknown, "Failed", "Transfer failed"),
             },
         ];
 
@@ -7859,7 +7855,10 @@ mod tests {
                 ),
                 "late Conflict event must be ignored for state {state:?}"
             );
-            assert_eq!(store.find_job(transfer_id).expect("job exists").state, state);
+            assert_eq!(
+                store.find_job(transfer_id).expect("job exists").state,
+                state
+            );
             assert!(
                 store.pending_conflicts.is_empty(),
                 "late Conflict event must not populate pending_conflicts"

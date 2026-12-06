@@ -3073,8 +3073,7 @@ mod tests {
             .fixture_dir
             .join("runtime-leader-handoff-known-hosts");
         let trust_config = HostTrustConfig::new(known_hosts_path, None);
-        let mut controller =
-            RuntimeController::start(RuntimeBridgeConfig::default(), trust_config);
+        let mut controller = RuntimeController::start(RuntimeBridgeConfig::default(), trust_config);
         let client = controller.client();
         let mut events = controller
             .take_event_receiver()
@@ -3090,8 +3089,7 @@ mod tests {
             },
             route: macsftp_core::ResolvedConnectionRoute::Direct,
         };
-        let shared_pool_identity =
-            macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(77));
+        let shared_pool_identity = macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(77));
 
         // Tab A (leader) and Tab B (follower) concurrently connect with the same pool key.
         client
@@ -3186,8 +3184,7 @@ mod tests {
             .fixture_dir
             .join("runtime-explicit-reject-known-hosts");
         let trust_config = HostTrustConfig::new(known_hosts_path, None);
-        let mut controller =
-            RuntimeController::start(RuntimeBridgeConfig::default(), trust_config);
+        let mut controller = RuntimeController::start(RuntimeBridgeConfig::default(), trust_config);
         let client = controller.client();
         let mut events = controller
             .take_event_receiver()
@@ -3203,8 +3200,7 @@ mod tests {
             },
             route: macsftp_core::ResolvedConnectionRoute::Direct,
         };
-        let shared_pool_identity =
-            macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(78));
+        let shared_pool_identity = macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(78));
 
         client
             .try_send(AppCommand::ConnectTab(ConnectCommand {

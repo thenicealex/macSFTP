@@ -217,7 +217,10 @@ mod tests {
         // Tab close yields OwnerCancelled.
         assert_eq!(registry.reject_all_for_tab(TabId(2)), 1);
         assert_eq!(
-            receivers.remove(0).await.expect("closed-tab receiver wakes"),
+            receivers
+                .remove(0)
+                .await
+                .expect("closed-tab receiver wakes"),
             KeyboardInteractiveResolution::OwnerCancelled
         );
     }
