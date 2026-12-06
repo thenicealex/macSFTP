@@ -158,20 +158,6 @@ impl PlanTransferFacts {
             *guard = Some(root);
         }
     }
-
-    pub(crate) fn directory_verified(&self, path: &str) -> bool {
-        self.verified_directories
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(path)
-    }
-
-    pub(crate) fn mark_directory_verified(&self, path: String) {
-        self.verified_directories
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(path);
-    }
 }
 
 pub(crate) struct TransferSessionSlot {
@@ -818,14 +804,6 @@ pub(crate) async fn run_transfer_job(
     connection_key: String,
     may_clear_destination: bool,
 ) -> TransferJobOutcome {
-    if may_clear_destination
-        && job.direction == macsftp_core::TransferDirection::Download
-        && let TransferEndpoint::Local(destination) = &job.destination
-    {
-        transfer_session
-            .facts
-            .set_destination_root(destination.clone());
-    }
     // Conflict prompt details for downloads perform a best-effort remote stat;
     // its errors are not propagated, so only upload sessions are known clean.
     let mut skipped_during_conflict = false;
@@ -857,7 +835,16 @@ pub(crate) async fn run_transfer_job(
     )
     .await
     {
-        Ok(()) => match (job.direction, transfer_session.session()) {
+        Ok(()) => {
+            if may_clear_destination
+                && job.direction == macsftp_core::TransferDirection::Download
+                && let TransferEndpoint::Local(destination) = &job.destination
+            {
+                transfer_session
+                    .facts
+                    .set_destination_root(destination.clone());
+            }
+            match (job.direction, transfer_session.session()) {
             (
                 macsftp_core::TransferDirection::Upload,
                 TransferSession::Raw {
@@ -933,7 +920,8 @@ pub(crate) async fn run_transfer_job(
                 "Invalid Relay Execution Path",
                 "Remote-to-remote transfers require dedicated source and destination sessions.",
             )),
-        },
+            }
+        }
         Err(error) => {
             skipped_during_conflict =
                 error.code == ErrorCode::Cancelled && job.direction == TransferDirection::Upload;
@@ -1001,6 +989,10 @@ pub(crate) async fn run_local_copy_job(
     .await
     {
         Ok(()) => {
+            if may_clear_destination && let TransferEndpoint::Local(destination) = &job.destination
+            {
+                facts.set_destination_root(destination.clone());
+            }
             local_copy_transfer(&facts, &job, &event_tx, &cancel, may_clear_destination).await
         }
         Err(error) => Err(error),
@@ -2999,10 +2991,10 @@ async fn download_symlink_raw(
         destination,
         &target,
     )?;
+    ensure_local_parent_directory(transfer_session, destination, cancel).await?;
     if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
         remove_downloaded_file_destination(destination.as_str()).await?;
     }
-    ensure_local_parent_directory(transfer_session, destination, cancel).await?;
     tokio::fs::symlink(target, destination.as_str())
         .await
         .map_err(|error| local_transfer_error("Local Link Creation Failed", &error))
@@ -3386,27 +3378,13 @@ async fn download_directory(
     if may_clear_destination && matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
         remove_local_destination(destination.as_str()).await?;
     }
-    if !transfer_session.directory_verified(destination.as_str()) {
-        tokio::select! {
-            _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
-            result = tokio::fs::create_dir_all(destination.as_str()) => result.map_err(|error| {
-                local_transfer_error("Download Folder Creation Failed", &error)
-            })?,
-        }
-        let dest_path = std::path::Path::new(destination.as_str());
-        let mut curr: &std::path::Path = dest_path;
-        while !curr.as_os_str().is_empty() {
-            let curr_str = curr.to_string_lossy();
-            if transfer_session.directory_verified(&curr_str) {
-                break;
-            }
-            transfer_session.mark_directory_verified(curr_str.to_string());
-            match curr.parent() {
-                Some(p) => curr = p,
-                None => break,
-            }
-        }
-    }
+    ensure_safe_local_directory(
+        transfer_session.destination_root().as_ref(),
+        Path::new(destination.as_str()),
+        cancel,
+        "Download Folder Creation Failed",
+    )
+    .await?;
     preserve_download_metadata(job, source_metadata, event_tx).await;
     Ok(())
 }
@@ -3438,37 +3416,16 @@ async fn ensure_local_parent_directory_with_facts(
     destination: &LocalPath,
     cancel: &CancellationToken,
 ) -> Result<(), UserFacingError> {
-    let Some(parent) = std::path::Path::new(destination.as_str()).parent() else {
+    let Some(parent) = Path::new(destination.as_str()).parent() else {
         return Ok(());
     };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let parent_str = parent.to_string_lossy();
-    if facts.directory_verified(&parent_str) {
-        return Ok(());
-    }
-    tokio::select! {
-        _ = cancel.cancelled() => Err(cancelled_transfer_error()),
-        result = tokio::fs::create_dir_all(parent) => {
-            result.map_err(|error| {
-                local_transfer_error("Copy Folder Creation Failed", &error)
-            })?;
-            let mut curr = parent;
-            while !curr.as_os_str().is_empty() {
-                let curr_str = curr.to_string_lossy();
-                if facts.directory_verified(&curr_str) {
-                    break;
-                }
-                facts.mark_directory_verified(curr_str.to_string());
-                match curr.parent() {
-                    Some(p) => curr = p,
-                    None => break,
-                }
-            }
-            Ok(())
-        }
-    }
+    ensure_safe_local_directory(
+        facts.destination_root().as_ref(),
+        parent,
+        cancel,
+        "Copy Folder Creation Failed",
+    )
+    .await
 }
 
 async fn local_copy_transfer(
@@ -3642,27 +3599,13 @@ async fn local_copy_directory(
     if may_clear_destination && matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
         remove_local_destination(destination.as_str()).await?;
     }
-    if !facts.directory_verified(destination.as_str()) {
-        tokio::select! {
-            _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
-            result = tokio::fs::create_dir_all(destination.as_str()) => result.map_err(|error| {
-                local_transfer_error("Copy Folder Creation Failed", &error)
-            })?,
-        }
-        let dest_path = Path::new(destination.as_str());
-        let mut curr = dest_path;
-        while !curr.as_os_str().is_empty() {
-            let curr_str = curr.to_string_lossy();
-            if facts.directory_verified(&curr_str) {
-                break;
-            }
-            facts.mark_directory_verified(curr_str.to_string());
-            match curr.parent() {
-                Some(parent) => curr = parent,
-                None => break,
-            }
-        }
-    }
+    ensure_safe_local_directory(
+        facts.destination_root().as_ref(),
+        Path::new(destination.as_str()),
+        cancel,
+        "Copy Folder Creation Failed",
+    )
+    .await?;
     preserve_local_copy_metadata(job, source_metadata, event_tx).await;
     Ok(())
 }
@@ -3706,40 +3649,30 @@ async fn preserve_local_copy_metadata(
     let TransferEndpoint::Local(destination) = &job.destination else {
         return;
     };
-    let result = async {
-        if job.metadata_policy.preserve_permissions {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-                let safe_permissions = source_metadata.mode() & 0o777;
-                let mode = if source_metadata.is_dir() {
-                    safe_permissions | 0o700
-                } else {
-                    safe_permissions
-                };
-                tokio::fs::set_permissions(
-                    destination.as_str(),
-                    std::fs::Permissions::from_mode(mode),
-                )
-                .await?;
-            }
-        }
-        if job.metadata_policy.preserve_mtime
-            && let Ok(modified) = source_metadata.modified()
+    let mode = if job.metadata_policy.preserve_permissions {
+        #[cfg(unix)]
         {
-            let destination = destination.as_str().to_string();
-            tokio::task::spawn_blocking(move || {
-                let file = std::fs::File::open(destination)?;
-                file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            use std::os::unix::fs::MetadataExt;
+            let safe_permissions = source_metadata.mode() & 0o777;
+            Some(if source_metadata.is_dir() {
+                safe_permissions | 0o700
+            } else {
+                safe_permissions
             })
-            .await
-            .map_err(std::io::Error::other)??;
         }
-        Ok::<(), std::io::Error>(())
-    }
-    .await;
-    if let Err(error) = result {
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    } else {
+        None
+    };
+    let modified = if job.metadata_policy.preserve_mtime {
+        source_metadata.modified().ok()
+    } else {
+        None
+    };
+    if let Err(error) = apply_local_metadata_no_follow(destination.as_str(), mode, modified).await {
         emit_metadata_warning(event_tx, job.id, error.to_string()).await;
     }
 }
@@ -3822,10 +3755,10 @@ async fn download_symlink(
         destination,
         &target,
     )?;
+    ensure_local_parent_directory(transfer_session, destination, cancel).await?;
     if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
         remove_downloaded_file_destination(destination.as_str()).await?;
     }
-    ensure_local_parent_directory(transfer_session, destination, cancel).await?;
     tokio::fs::symlink(target, destination.as_str())
         .await
         .map_err(|error| local_transfer_error("Local Link Creation Failed", &error))
@@ -3941,42 +3874,169 @@ async fn remove_local_destination(destination: &str) -> Result<(), UserFacingErr
     }
 }
 
+fn unsafe_local_destination_error(detail: &str) -> UserFacingError {
+    let mut error = UserFacingError::new(
+        ErrorCode::UnsupportedSymlink,
+        "Unsafe Local Destination",
+        "The destination path traverses or targets a symbolic link and cannot be written safely.",
+    );
+    error.detail = Some(detail.to_string());
+    error
+}
+
+async fn ensure_real_directory_component(
+    path: &Path,
+    cancel: &CancellationToken,
+    error_title: &'static str,
+) -> Result<(), UserFacingError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_transfer_error());
+    }
+    let metadata_result = tokio::select! {
+        _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+        result = tokio::fs::symlink_metadata(path) => result,
+    };
+    match metadata_result {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(unsafe_local_destination_error(
+                    "Refusing to traverse or write into a symbolic link directory.",
+                ));
+            }
+            if !metadata.is_dir() {
+                return Err(UserFacingError::new(
+                    ErrorCode::FileExists,
+                    error_title,
+                    "A non-directory item already exists along the destination path.",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let create_result = tokio::select! {
+                _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+                result = tokio::fs::create_dir(path) => result,
+            };
+            match create_result {
+                Ok(()) => Ok(()),
+                Err(create_error) if create_error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let recheck = tokio::select! {
+                        _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+                        result = tokio::fs::symlink_metadata(path) => result,
+                    }
+                    .map_err(|err| local_transfer_error(error_title, &err))?;
+                    if recheck.file_type().is_symlink() {
+                        return Err(unsafe_local_destination_error(
+                            "Refusing to traverse or write into a symbolic link directory.",
+                        ));
+                    }
+                    if !recheck.is_dir() {
+                        return Err(UserFacingError::new(
+                            ErrorCode::FileExists,
+                            error_title,
+                            "A non-directory item already exists along the destination path.",
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(create_error) => Err(local_transfer_error(error_title, &create_error)),
+            }
+        }
+        Err(error) => Err(local_transfer_error(error_title, &error)),
+    }
+}
+
+async fn ensure_single_anchor_directory(
+    anchor: &Path,
+    cancel: &CancellationToken,
+    error_title: &'static str,
+) -> Result<(), UserFacingError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_transfer_error());
+    }
+    let metadata_result = tokio::select! {
+        _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+        result = tokio::fs::symlink_metadata(anchor) => result,
+    };
+    if let Err(error) = metadata_result
+        && error.kind() == std::io::ErrorKind::NotFound
+        && let Some(parent) = anchor.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+            result = tokio::fs::create_dir_all(parent) => {
+                result.map_err(|err| local_transfer_error(error_title, &err))?;
+            }
+        }
+    }
+    ensure_real_directory_component(anchor, cancel, error_title).await
+}
+
+/// Ensure `target_dir` exists as a chain of real directories from
+/// `destination_root` downward, refusing any symlink at or below
+/// `destination_root` while permitting OS system symlinks above it
+/// (such as macOS `/var -> /private/var` and `/tmp -> /private/tmp`).
+async fn ensure_safe_local_directory(
+    destination_root: Option<&LocalPath>,
+    target_dir: &Path,
+    cancel: &CancellationToken,
+    error_title: &'static str,
+) -> Result<(), UserFacingError> {
+    if target_dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let Some(root) = destination_root else {
+        return ensure_single_anchor_directory(target_dir, cancel, error_title).await;
+    };
+    let root_path = Path::new(root.as_str());
+    if let Ok(relative) = target_dir.strip_prefix(root_path) {
+        ensure_single_anchor_directory(root_path, cancel, error_title).await?;
+        let mut current = root_path.to_path_buf();
+        for component in relative.components() {
+            match component {
+                Component::CurDir => {}
+                Component::Normal(segment) => {
+                    current.push(segment);
+                    ensure_real_directory_component(&current, cancel, error_title).await?;
+                }
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(unsafe_local_destination_error(
+                        "The destination path contains an unsafe relative segment.",
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    // Single-file downloads have `destination_root == destination`, so their
+    // parent directory is strictly above `destination_root` (e.g. `/tmp`).
+    if root_path.strip_prefix(target_dir).is_ok() {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+            result = tokio::fs::create_dir_all(target_dir) => {
+                return result.map_err(|err| local_transfer_error(error_title, &err));
+            }
+        }
+    }
+    ensure_single_anchor_directory(target_dir, cancel, error_title).await
+}
+
 async fn ensure_local_parent_directory(
     transfer_session: &TransferSessionSlot,
     destination: &LocalPath,
     cancel: &CancellationToken,
 ) -> Result<(), UserFacingError> {
-    let Some(parent) = std::path::Path::new(destination.as_str()).parent() else {
+    let Some(parent) = Path::new(destination.as_str()).parent() else {
         return Ok(());
     };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let parent_str = parent.to_string_lossy();
-    if transfer_session.directory_verified(&parent_str) {
-        return Ok(());
-    }
-    tokio::select! {
-        _ = cancel.cancelled() => Err(cancelled_transfer_error()),
-        result = tokio::fs::create_dir_all(parent) => {
-            result.map_err(|error| {
-                local_transfer_error("Download Folder Creation Failed", &error)
-            })?;
-            let mut curr = parent;
-            while !curr.as_os_str().is_empty() {
-                let curr_str = curr.to_string_lossy();
-                if transfer_session.directory_verified(&curr_str) {
-                    break;
-                }
-                transfer_session.mark_directory_verified(curr_str.to_string());
-                match curr.parent() {
-                    Some(p) => curr = p,
-                    None => break,
-                }
-            }
-            Ok(())
-        }
-    }
+    ensure_safe_local_directory(
+        transfer_session.destination_root().as_ref(),
+        parent,
+        cancel,
+        "Download Folder Creation Failed",
+    )
+    .await
 }
 
 fn local_destination_create_error(error: std::io::Error) -> UserFacingError {
@@ -3991,6 +4051,72 @@ fn local_destination_create_error(error: std::io::Error) -> UserFacingError {
     local_transfer_error("Downloaded File Creation Failed", &error)
 }
 
+async fn apply_local_metadata_no_follow(
+    destination: &str,
+    mode: Option<u32>,
+    modified: Option<std::time::SystemTime>,
+) -> std::io::Result<()> {
+    if mode.is_none() && modified.is_none() {
+        return Ok(());
+    }
+    let dest_meta = tokio::fs::symlink_metadata(destination).await?;
+    if dest_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to modify metadata through a symbolic link",
+        ));
+    }
+    let destination = destination.to_string();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Permanent Darwin ABI constant (`<sys/fcntl.h>` `O_NOFOLLOW`).
+            const MACOS_O_NOFOLLOW: i32 = 0x0100;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(MACOS_O_NOFOLLOW)
+                .open(&destination)?;
+            if let Some(mode) = mode {
+                file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            if let Some(modified) = modified {
+                file.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let recheck = std::fs::symlink_metadata(&destination)?;
+            if recheck.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to modify metadata through a symbolic link",
+                ));
+            }
+            #[cfg(unix)]
+            if let Some(mode) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&destination, std::fs::Permissions::from_mode(mode))?;
+            }
+            if let Some(modified) = modified {
+                let recheck = std::fs::symlink_metadata(&destination)?;
+                if recheck.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to modify metadata through a symbolic link",
+                    ));
+                }
+                let file = std::fs::File::open(&destination)?;
+                file.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+            }
+            Ok(())
+        }
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 async fn preserve_download_metadata(
     job: &TransferJob,
     source_metadata: &FileAttributes,
@@ -3999,55 +4125,56 @@ async fn preserve_download_metadata(
     let TransferEndpoint::Local(destination) = &job.destination else {
         return;
     };
-    let result = async {
-        if job.metadata_policy.preserve_permissions
-            && let Some(permissions) = source_metadata.permissions
-        {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-
-                let is_dir = source_metadata.file_type() == SftpFileType::Dir
-                    || tokio::fs::metadata(destination.as_str())
-                        .await
-                        .map(|m| m.is_dir())
-                        .unwrap_or(false);
-                // Strip special bits (SUID 0o4000, SGID 0o2000, sticky 0o1000)
-                // to prevent privilege escalation or security risks.
-                let safe_permissions = permissions & 0o777;
-                let mode = if is_dir {
-                    // OpenSSH/POSIX sftp semantics: directories must retain
-                    // owner read/write/execute (0o700) so files inside them
-                    // can be written during download and manipulated locally.
-                    safe_permissions | 0o700
-                } else {
-                    safe_permissions
-                };
-
-                tokio::fs::set_permissions(
-                    destination.as_str(),
-                    std::fs::Permissions::from_mode(mode),
-                )
-                .await?;
-            }
+    let dest_meta = match tokio::fs::symlink_metadata(destination.as_str()).await {
+        Ok(meta) => meta,
+        Err(error) => {
+            emit_metadata_warning(event_tx, job.id, error.to_string()).await;
+            return;
         }
-        if job.metadata_policy.preserve_mtime
-            && let Some(mtime) = source_metadata.mtime
-        {
-            let destination = destination.as_str().to_string();
-            tokio::task::spawn_blocking(move || {
-                let file = std::fs::File::open(destination)?;
-                file.set_times(std::fs::FileTimes::new().set_modified(
-                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime.into()),
-                ))
-            })
-            .await
-            .map_err(std::io::Error::other)??;
-        }
-        Ok::<(), std::io::Error>(())
+    };
+    if dest_meta.file_type().is_symlink() {
+        emit_metadata_warning(
+            event_tx,
+            job.id,
+            "refusing to modify metadata through a symbolic link".to_string(),
+        )
+        .await;
+        return;
     }
-    .await;
-    if let Err(error) = result {
+    let mode = if job.metadata_policy.preserve_permissions
+        && let Some(permissions) = source_metadata.permissions
+    {
+        #[cfg(unix)]
+        {
+            let is_dir =
+                source_metadata.file_type() == SftpFileType::Dir || dest_meta.is_dir();
+            // Strip special bits (SUID 0o4000, SGID 0o2000, sticky 0o1000)
+            // to prevent privilege escalation or security risks.
+            let safe_permissions = permissions & 0o777;
+            Some(if is_dir {
+                // OpenSSH/POSIX sftp semantics: directories must retain
+                // owner read/write/execute (0o700) so files inside them
+                // can be written during download and manipulated locally.
+                safe_permissions | 0o700
+            } else {
+                safe_permissions
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    } else {
+        None
+    };
+    let modified = if job.metadata_policy.preserve_mtime
+        && let Some(mtime) = source_metadata.mtime
+    {
+        Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime.into()))
+    } else {
+        None
+    };
+    if let Err(error) = apply_local_metadata_no_follow(destination.as_str(), mode, modified).await {
         emit_metadata_warning(event_tx, job.id, error.to_string()).await;
     }
 }
@@ -5268,6 +5395,408 @@ mod tests {
                 remote_relay_destination(&RemotePath::new("/dst/dir"), "sub\\win").is_err(),
                 "backslash must be rejected"
             );
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn ensure_safe_local_directory_blocks_symlink_traversal_and_allows_macos_temp_ancestors()
+        {
+            use std::os::unix::fs::symlink;
+
+            let unique = std::env::temp_dir().join(format!(
+                "macsftp-symlink-traversal-guard-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let outside = unique.join("outside");
+            let dest_root = unique.join("dest_root");
+            std::fs::create_dir_all(&outside).expect("create outside dir");
+            std::fs::create_dir_all(&dest_root).expect("create dest_root");
+            symlink(&outside, dest_root.join("sub")).expect("create symlinked subdir");
+
+            let facts = crate::transfer_job::PlanTransferFacts::default();
+            let root_local = LocalPath::new(dest_root.display().to_string());
+            facts.set_destination_root(root_local.clone());
+            let mut slot = TransferSessionSlot::for_test();
+            slot.facts = facts.clone();
+            let cancel = CancellationToken::new();
+
+            // 1. File, deep file, directory, and local copy targeting dest_root/sub/... must all fail.
+            let file_via_link = LocalPath::new(dest_root.join("sub/pwn.txt").display().to_string());
+            let err = crate::transfer_job::ensure_local_parent_directory(
+                &slot,
+                &file_via_link,
+                &cancel,
+            )
+            .await
+            .expect_err("file download parent traversing symlink must be rejected");
+            assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
+
+            let deep_file_via_link =
+                LocalPath::new(dest_root.join("sub/deep/pwn.txt").display().to_string());
+            let err = crate::transfer_job::ensure_local_parent_directory(
+                &slot,
+                &deep_file_via_link,
+                &cancel,
+            )
+            .await
+            .expect_err("nested parent traversing symlink must be rejected");
+            assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
+            assert!(
+                !outside.join("deep").exists(),
+                "outside directory must remain completely untouched"
+            );
+
+            let err = crate::transfer_job::ensure_local_parent_directory_with_facts(
+                &facts,
+                &deep_file_via_link,
+                &cancel,
+            )
+            .await
+            .expect_err("local copy parent traversing symlink must be rejected");
+            assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
+
+            let (event_tx, _event_rx) = flume::bounded(16);
+            let dir_job = TransferJob {
+                id: TransferId(701),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/remote/sub/nested")),
+                destination: TransferEndpoint::Local(LocalPath::new(
+                    dest_root.join("sub/nested").display().to_string(),
+                )),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::OverwriteAll,
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            };
+            let dir_attrs = russh_sftp::protocol::FileAttributes {
+                permissions: Some(0o040755),
+                ..russh_sftp::protocol::FileAttributes::empty()
+            };
+            let err = crate::transfer_job::download_directory(
+                &slot,
+                &dir_job,
+                &dir_attrs,
+                &event_tx,
+                &cancel,
+                false,
+            )
+            .await
+            .expect_err("download_directory traversing symlink must be rejected");
+            assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
+            assert!(!outside.join("nested").exists());
+
+            // 2. Normal nested real directory creation and valid relative symlink under macOS temp_dir succeed.
+            let real_nested_file = LocalPath::new(
+                dest_root
+                    .join("real/nested/ok.txt")
+                    .display()
+                    .to_string(),
+            );
+            crate::transfer_job::ensure_local_parent_directory(&slot, &real_nested_file, &cancel)
+                .await
+                .expect("real nested directories under macOS temp_dir must succeed");
+            assert!(dest_root.join("real/nested").is_dir());
+            crate::transfer_job::validate_download_symlink_target(
+                Some(&root_local),
+                &LocalPath::new(dest_root.join("real/nested/rel").display().to_string()),
+                "../sibling",
+            )
+            .expect("valid relative symlink inside real nested dir must be allowed");
+
+            // 3. Single-file download directly into `/tmp/<file>` must not falsely reject macOS `/tmp -> /private/tmp`.
+            let single_file_root = LocalPath::new(format!(
+                "/tmp/macsftp-single-file-anchor-{}.txt",
+                std::process::id()
+            ));
+            crate::transfer_job::ensure_safe_local_directory(
+                Some(&single_file_root),
+                std::path::Path::new("/tmp"),
+                &cancel,
+                "Download Folder Creation Failed",
+            )
+            .await
+            .expect("macOS /tmp ancestor above destination_root must be permitted");
+
+            let _ = std::fs::remove_dir_all(&unique);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn download_directory_rejects_symlink_destination_root_when_not_clearing() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let unique = std::env::temp_dir().join(format!(
+                "macsftp-symlink-root-dir-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let outside = unique.join("outside");
+            let dest_link = unique.join("dest_root");
+            std::fs::create_dir_all(&outside).expect("create outside");
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700))
+                .expect("set outside mode");
+            symlink(&outside, &dest_link).expect("create root symlink");
+
+            let facts = crate::transfer_job::PlanTransferFacts::default();
+            facts.set_destination_root(LocalPath::new(dest_link.display().to_string()));
+            let mut slot = TransferSessionSlot::for_test();
+            slot.facts = facts;
+
+            let (event_tx, _event_rx) = flume::bounded(16);
+            let cancel = CancellationToken::new();
+            let job = TransferJob {
+                id: TransferId(702),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/remote/root")),
+                destination: TransferEndpoint::Local(LocalPath::new(
+                    dest_link.display().to_string(),
+                )),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::Ask,
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            };
+            let attrs = russh_sftp::protocol::FileAttributes {
+                permissions: Some(0o040755),
+                ..russh_sftp::protocol::FileAttributes::empty()
+            };
+            let err = crate::transfer_job::download_directory(
+                &slot, &job, &attrs, &event_tx, &cancel, false,
+            )
+            .await
+            .expect_err("symlink destination_root must be rejected when not clearing");
+            assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
+            let outside_mode = std::fs::symlink_metadata(&outside)
+                .expect("stat outside")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                outside_mode, 0o700,
+                "outside directory mode must not be modified through symlink"
+            );
+
+            let _ = std::fs::remove_dir_all(&unique);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn ensure_safe_local_directory_blocks_case_collision_and_post_creation_symlink_swap() {
+            use std::os::unix::fs::symlink;
+
+            let unique = std::env::temp_dir().join(format!(
+                "macsftp-symlink-case-swap-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let outside = unique.join("outside");
+            let dest_root = unique.join("dest_root");
+            let real_dir = dest_root.join("real");
+            std::fs::create_dir_all(&outside).expect("create outside");
+            std::fs::create_dir_all(&real_dir).expect("create real dir");
+            // Legal relative symlink `Sub -> real` inside `dest_root`.
+            symlink("real", dest_root.join("Sub")).expect("create relative symlink Sub");
+
+            let root_local = LocalPath::new(dest_root.display().to_string());
+            let cancel = CancellationToken::new();
+
+            // Exact-case traversal through `Sub` is always rejected.
+            let err = crate::transfer_job::ensure_safe_local_directory(
+                Some(&root_local),
+                &dest_root.join("Sub/nested"),
+                &cancel,
+                "Download Folder Creation Failed",
+            )
+            .await
+            .expect_err("traversing symlink Sub must be rejected");
+            assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
+            assert!(!real_dir.join("nested").exists());
+
+            // On case-insensitive filesystems (default macOS APFS), `sub` resolves to `Sub`
+            // and must also be rejected rather than writing into `real/`.
+            if std::fs::symlink_metadata(dest_root.join("sub")).is_ok() {
+                let err = crate::transfer_job::ensure_safe_local_directory(
+                    Some(&root_local),
+                    &dest_root.join("sub/nested"),
+                    &cancel,
+                    "Download Folder Creation Failed",
+                )
+                .await
+                .expect_err("case-colliding `sub` resolving to symlink `Sub` must be rejected");
+                assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
+                assert!(!real_dir.join("nested").exists());
+            }
+
+            // Even after a real directory is verified once, swapping it to a symlink must be
+            // caught on the next call (no stale verified_directories cache bypass).
+            let swappable = dest_root.join("swappable");
+            crate::transfer_job::ensure_safe_local_directory(
+                Some(&root_local),
+                &swappable,
+                &cancel,
+                "Download Folder Creation Failed",
+            )
+            .await
+            .expect("initial real dir creation should succeed");
+            std::fs::remove_dir(&swappable).expect("remove real dir");
+            symlink(&outside, &swappable).expect("swap dir with symlink to outside");
+
+            let err = crate::transfer_job::ensure_safe_local_directory(
+                Some(&root_local),
+                &swappable.join("payload_dir"),
+                &cancel,
+                "Download Folder Creation Failed",
+            )
+            .await
+            .expect_err("swapped symlink must be rejected without stale cache bypass");
+            assert_eq!(err.code, ErrorCode::UnsupportedSymlink);
+            assert!(!outside.join("payload_dir").exists());
+
+            let _ = std::fs::remove_dir_all(&unique);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn preserve_download_metadata_does_not_follow_symlinks() {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let unique = std::env::temp_dir().join(format!(
+                "macsftp-preserve-meta-symlink-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0)
+            ));
+            let outside = unique.join("outside");
+            let dest = unique.join("dest");
+            std::fs::create_dir_all(&outside).expect("create outside");
+            std::fs::create_dir_all(&dest).expect("create dest");
+
+            let outside_file = outside.join("secret.txt");
+            std::fs::write(&outside_file, b"keep-me-safe").expect("write outside file");
+            std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod outside file");
+            let original_mtime =
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+            std::fs::File::open(&outside_file)
+                .expect("open outside file")
+                .set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+                .expect("set outside mtime");
+
+            let outside_dir = outside.join("secret_dir");
+            std::fs::create_dir(&outside_dir).expect("create outside dir");
+            std::fs::set_permissions(&outside_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod outside dir");
+            std::fs::File::open(&outside_dir)
+                .expect("open outside dir")
+                .set_times(std::fs::FileTimes::new().set_modified(original_mtime))
+                .expect("set outside dir mtime");
+
+            let link_file = dest.join("link_file");
+            let link_dir = dest.join("link_dir");
+            symlink(&outside_file, &link_file).expect("symlink file");
+            symlink(&outside_dir, &link_dir).expect("symlink dir");
+
+            let (event_tx, event_rx) = flume::bounded(16);
+            let file_job = TransferJob {
+                id: TransferId(703),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/remote/a")),
+                destination: TransferEndpoint::Local(LocalPath::new(
+                    link_file.display().to_string(),
+                )),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::OverwriteAll,
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            };
+            let attacker_attrs = russh_sftp::protocol::FileAttributes {
+                permissions: Some(0o777),
+                mtime: Some(1_710_000_000),
+                ..russh_sftp::protocol::FileAttributes::empty()
+            };
+            crate::transfer_job::preserve_download_metadata(&file_job, &attacker_attrs, &event_tx)
+                .await;
+
+            let dir_job = TransferJob {
+                id: TransferId(704),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/remote/d")),
+                destination: TransferEndpoint::Local(LocalPath::new(
+                    link_dir.display().to_string(),
+                )),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::OverwriteAll,
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            };
+            let attacker_dir_attrs = russh_sftp::protocol::FileAttributes {
+                permissions: Some(0o040777),
+                mtime: Some(1_710_000_000),
+                ..russh_sftp::protocol::FileAttributes::empty()
+            };
+            crate::transfer_job::preserve_download_metadata(
+                &dir_job,
+                &attacker_dir_attrs,
+                &event_tx,
+            )
+            .await;
+
+            let file_meta = std::fs::symlink_metadata(&outside_file).expect("stat outside file");
+            assert_eq!(
+                file_meta.permissions().mode() & 0o777,
+                0o600,
+                "outside file permissions must not be changed through symlink"
+            );
+            assert_eq!(
+                file_meta.modified().expect("outside file mtime"),
+                original_mtime,
+                "outside file mtime must not be changed through symlink"
+            );
+
+            let dir_meta = std::fs::symlink_metadata(&outside_dir).expect("stat outside dir");
+            assert_eq!(
+                dir_meta.permissions().mode() & 0o777,
+                0o700,
+                "outside dir permissions must not be changed through symlink"
+            );
+            assert_eq!(
+                dir_meta.modified().expect("outside dir mtime"),
+                original_mtime,
+                "outside dir mtime must not be changed through symlink"
+            );
+
+            let mut warnings = 0;
+            while let Ok(event) = event_rx.try_recv() {
+                if matches!(
+                    event,
+                    macsftp_core::AppEvent::TransferWarning(w)
+                        if w.code == ErrorCode::MetadataPreservationFailed
+                ) {
+                    warnings += 1;
+                }
+            }
+            assert_eq!(
+                warnings, 2,
+                "both symlink metadata attempts must emit MetadataPreservationFailed warnings"
+            );
+
+            let _ = std::fs::remove_dir_all(&unique);
         }
     }
 }
