@@ -18,9 +18,9 @@ use crate::pool::{
 };
 use crate::session_actor::RemoteSessionRequest;
 use crate::transfer_job::{
-    ConflictWaiter, PlanTransferFacts, TransferConflictContext, TransferJobOutcome,
-    TransferSessionSlot, open_transfer_session, run_local_copy_job, run_remote_relay_job,
-    run_transfer_job,
+    ConflictResolution, ConflictWaiter, PlanTransferFacts, TransferConflictContext,
+    TransferJobOutcome, TransferSessionSlot, open_transfer_session, run_local_copy_job,
+    run_remote_relay_job, run_transfer_job,
 };
 use crate::transfer_planner::{new_plan, plan_local_copy, plan_local_upload};
 
@@ -538,7 +538,10 @@ impl TransferManager {
             } => {
                 if let Ok(mut waiters) = self.conflict_waiters.lock()
                     && let Some(waiter) = waiters.remove(&request_id)
-                    && waiter.sender.send(decision).is_err()
+                    && waiter
+                        .sender
+                        .send(ConflictResolution::Decision(decision))
+                        .is_err()
                 {
                     warn!("conflict decision receiver was dropped");
                 }

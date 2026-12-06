@@ -31,15 +31,24 @@ pub(crate) struct TransferConflictContext {
     pub(crate) plan_policies: Arc<Mutex<HashMap<TransferPlanId, ConflictPolicy>>>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ConflictResolution {
+    Decision(ConflictDecision),
+    /// Wakes concurrent waiters of the same plan after another job chose
+    /// `Rename { apply_to_all: true }` so each waiter picks its own unique
+    /// copy suffix instead of reusing the first job's explicit name.
+    AppendCopySuffix,
+}
+
 pub(crate) struct ConflictWaiter {
     pub(crate) plan_id: TransferPlanId,
-    pub(crate) sender: oneshot::Sender<ConflictDecision>,
+    pub(crate) sender: oneshot::Sender<ConflictResolution>,
 }
 
 fn resolve_waiters_for_plan(
     waiters: &Arc<Mutex<HashMap<ConflictRequestId, ConflictWaiter>>>,
     plan_id: TransferPlanId,
-    decision: ConflictDecision,
+    resolution: ConflictResolution,
 ) {
     let Ok(mut waiters) = waiters.lock() else {
         return;
@@ -49,8 +58,14 @@ fn resolve_waiters_for_plan(
         .filter_map(|(request_id, waiter)| (waiter.plan_id == plan_id).then_some(*request_id))
         .collect();
     for request_id in request_ids {
-        if let Some(waiter) = waiters.remove(&request_id) {
-            let _ = waiter.sender.send(decision.clone());
+        if let Some(waiter) = waiters.remove(&request_id)
+            && waiter.sender.send(resolution.clone()).is_err()
+        {
+            warn!(
+                request_id = request_id.0,
+                plan_id = plan_id.0,
+                "conflict waiter receiver dropped before plan-wide resolution"
+            );
         }
     }
 }
@@ -1136,21 +1151,22 @@ async fn resolve_transfer_conflict(
     match job.conflict_policy.clone() {
         ConflictPolicy::OverwriteAll => Ok(()),
         ConflictPolicy::SkipAll => Err(cancelled_transfer_error()),
-        ConflictPolicy::RenameAll(strategy) => {
-            let new_name = match strategy {
-                RenameStrategy::AppendCopySuffix => copy_name_for_destination(&job.destination),
-                RenameStrategy::ExplicitName(name) => name,
-            };
-            rename_destination(job, &new_name)?;
-            if destination_exists(sessions.destination, job).await? {
-                return Err(UserFacingError::new(
-                    ErrorCode::FileExists,
-                    "Destination already exists",
-                    "Choose another name and try again.",
-                ));
+        ConflictPolicy::RenameAll(strategy) => match strategy {
+            RenameStrategy::AppendCopySuffix => {
+                rename_to_unique_copy_destination(sessions.destination, job).await
             }
-            Ok(())
-        }
+            RenameStrategy::ExplicitName(name) => {
+                rename_destination(job, &name)?;
+                if destination_exists(sessions.destination, job).await? {
+                    return Err(UserFacingError::new(
+                        ErrorCode::FileExists,
+                        "Destination already exists",
+                        "Choose another name and try again.",
+                    ));
+                }
+                Ok(())
+            }
+        },
         ConflictPolicy::Ask => {
             let request_id =
                 ConflictRequestId(conflict_context.next_id.fetch_add(1, Ordering::Relaxed));
@@ -1190,15 +1206,20 @@ async fn resolve_transfer_conflict(
                         "The application stopped receiving transfer updates.",
                     )
                 })?;
-            let decision = tokio::select! {
-                _ = cancel.cancelled() => ConflictDecision::CancelJob,
-                result = decision_rx => result.unwrap_or(ConflictDecision::CancelJob),
+            let resolution = tokio::select! {
+                _ = cancel.cancelled() => ConflictResolution::Decision(ConflictDecision::CancelJob),
+                result = decision_rx => result.unwrap_or(ConflictResolution::Decision(ConflictDecision::CancelJob)),
             };
             if let Ok(mut waiters) = conflict_context.waiters.lock() {
                 waiters.remove(&request_id);
             }
-            match decision {
-                ConflictDecision::Overwrite { apply_to_all } => {
+            match resolution {
+                ConflictResolution::AppendCopySuffix => {
+                    job.conflict_policy =
+                        ConflictPolicy::RenameAll(RenameStrategy::AppendCopySuffix);
+                    rename_to_unique_copy_destination(sessions.destination, job).await
+                }
+                ConflictResolution::Decision(ConflictDecision::Overwrite { apply_to_all }) => {
                     job.conflict_policy = ConflictPolicy::OverwriteAll;
                     if apply_to_all && let Ok(mut policies) = conflict_context.plan_policies.lock()
                     {
@@ -1208,14 +1229,14 @@ async fn resolve_transfer_conflict(
                         resolve_waiters_for_plan(
                             &conflict_context.waiters,
                             plan_id,
-                            ConflictDecision::Overwrite {
+                            ConflictResolution::Decision(ConflictDecision::Overwrite {
                                 apply_to_all: false,
-                            },
+                            }),
                         );
                     }
                     Ok(())
                 }
-                ConflictDecision::Skip { apply_to_all } => {
+                ConflictResolution::Decision(ConflictDecision::Skip { apply_to_all }) => {
                     if apply_to_all && let Ok(mut policies) = conflict_context.plan_policies.lock()
                     {
                         policies.insert(plan_id, ConflictPolicy::SkipAll);
@@ -1224,17 +1245,17 @@ async fn resolve_transfer_conflict(
                         resolve_waiters_for_plan(
                             &conflict_context.waiters,
                             plan_id,
-                            ConflictDecision::Skip {
+                            ConflictResolution::Decision(ConflictDecision::Skip {
                                 apply_to_all: false,
-                            },
+                            }),
                         );
                     }
                     Err(cancelled_transfer_error())
                 }
-                ConflictDecision::Rename {
+                ConflictResolution::Decision(ConflictDecision::Rename {
                     new_name,
                     apply_to_all,
-                } => {
+                }) => {
                     rename_destination(job, &new_name)?;
                     if destination_exists(sessions.destination, job).await? {
                         return Err(UserFacingError::new(
@@ -1243,16 +1264,24 @@ async fn resolve_transfer_conflict(
                             "Choose another name and try again.",
                         ));
                     }
-                    if apply_to_all && let Ok(mut policies) = conflict_context.plan_policies.lock()
-                    {
-                        policies.insert(
+                    if apply_to_all {
+                        if let Ok(mut policies) = conflict_context.plan_policies.lock() {
+                            policies.insert(
+                                plan_id,
+                                ConflictPolicy::RenameAll(RenameStrategy::AppendCopySuffix),
+                            );
+                        }
+                        resolve_waiters_for_plan(
+                            &conflict_context.waiters,
                             plan_id,
-                            ConflictPolicy::RenameAll(RenameStrategy::ExplicitName(new_name)),
+                            ConflictResolution::AppendCopySuffix,
                         );
                     }
                     Ok(())
                 }
-                ConflictDecision::CancelJob => Err(cancelled_transfer_error()),
+                ConflictResolution::Decision(ConflictDecision::CancelJob) => {
+                    Err(cancelled_transfer_error())
+                }
             }
         }
     }
@@ -1473,16 +1502,44 @@ fn rename_destination(job: &mut TransferJob, new_name: &str) -> Result<(), UserF
     Ok(())
 }
 
-fn copy_name_for_destination(destination: &TransferEndpoint) -> String {
+const MAX_COPY_SUFFIX_ATTEMPTS: usize = 1000;
+
+fn copy_name_for_destination_attempt(destination: &TransferEndpoint, attempt: usize) -> String {
     let path = match destination {
         TransferEndpoint::Local(path) => path.as_str(),
         TransferEndpoint::Remote(path) => path.as_str(),
     };
     let name = path.rsplit('/').next().unwrap_or(path);
+    let suffix = if attempt <= 1 {
+        " (copy)".to_string()
+    } else {
+        format!(" (copy {attempt})")
+    };
     match name.rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => format!("{stem} (copy).{extension}"),
-        _ => format!("{name} (copy)"),
+        Some((stem, extension)) if !stem.is_empty() => format!("{stem}{suffix}.{extension}"),
+        _ => format!("{name}{suffix}"),
     }
+}
+
+async fn rename_to_unique_copy_destination(
+    destination_session: Option<&TransferSession>,
+    job: &mut TransferJob,
+) -> Result<(), UserFacingError> {
+    let original_destination = job.destination.clone();
+    for attempt in 1..=MAX_COPY_SUFFIX_ATTEMPTS {
+        let candidate_name = copy_name_for_destination_attempt(&original_destination, attempt);
+        job.destination = original_destination.clone();
+        rename_destination(job, &candidate_name)?;
+        if !destination_exists(destination_session, job).await? {
+            return Ok(());
+        }
+    }
+    job.destination = original_destination;
+    Err(UserFacingError::new(
+        ErrorCode::FileExists,
+        "Destination already exists",
+        "Choose another name and try again.",
+    ))
 }
 
 async fn upload_transfer(
@@ -5794,6 +5851,258 @@ mod tests {
             assert_eq!(
                 warnings, 2,
                 "both symlink metadata attempts must emit MetadataPreservationFailed warnings"
+            );
+
+            let _ = std::fs::remove_dir_all(&unique);
+        }
+
+        #[tokio::test]
+        async fn rename_apply_to_all_uses_append_copy_suffix_and_wakes_concurrent_waiters() {
+            use std::collections::HashMap;
+            use std::sync::atomic::AtomicU64;
+            use std::sync::{Arc, Mutex};
+
+            let unique = std::env::temp_dir().join(format!(
+                "macsftp-rename-apply-all-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&unique).expect("create temp dir");
+            let dst_a = unique.join("alpha.txt");
+            let dst_b = unique.join("beta.txt");
+            let dst_c = unique.join("gamma.txt");
+            std::fs::write(&dst_a, b"existing-a").expect("write existing alpha");
+            std::fs::write(&dst_b, b"existing-b").expect("write existing beta");
+            std::fs::write(&dst_c, b"existing-c").expect("write existing gamma");
+            for id in 1..=3 {
+                std::fs::write(unique.join(format!("src-{id}.txt")), b"source-payload")
+                    .expect("write source file");
+            }
+
+            let plan_id = TransferPlanId(301);
+            let waiters = Arc::new(Mutex::new(HashMap::new()));
+            let plan_policies = Arc::new(Mutex::new(HashMap::new()));
+            let context = crate::transfer_job::TransferConflictContext {
+                waiters: Arc::clone(&waiters),
+                next_id: Arc::new(AtomicU64::new(1)),
+                plan_policies: Arc::clone(&plan_policies),
+            };
+            let (event_tx, event_rx) = flume::bounded(16);
+            let cancel = CancellationToken::new();
+
+            let make_job = |id: u64, dst: &std::path::Path, policy: ConflictPolicy| TransferJob {
+                id: TransferId(id),
+                direction: TransferDirection::LocalCopy,
+                source: TransferEndpoint::Local(LocalPath::new(
+                    unique.join(format!("src-{id}.txt")).display().to_string(),
+                )),
+                destination: TransferEndpoint::Local(LocalPath::new(dst.display().to_string())),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: policy,
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            };
+
+            let mut job_a = make_job(1, &dst_a, ConflictPolicy::Ask);
+            let mut job_b = make_job(2, &dst_b, ConflictPolicy::Ask);
+
+            let tx_a = event_tx.clone();
+            let cancel_a = cancel.clone();
+            let ctx_a = context.clone();
+            let task_a = tokio::spawn(async move {
+                let res = crate::transfer_job::resolve_transfer_conflict(
+                    crate::transfer_job::ConflictSessions {
+                        source: None,
+                        destination: None,
+                    },
+                    &mut job_a,
+                    plan_id,
+                    &tx_a,
+                    &cancel_a,
+                    ctx_a,
+                )
+                .await;
+                (res, job_a)
+            });
+
+            let tx_b = event_tx.clone();
+            let cancel_b = cancel.clone();
+            let ctx_b = context.clone();
+            let task_b = tokio::spawn(async move {
+                let res = crate::transfer_job::resolve_transfer_conflict(
+                    crate::transfer_job::ConflictSessions {
+                        source: None,
+                        destination: None,
+                    },
+                    &mut job_b,
+                    plan_id,
+                    &tx_b,
+                    &cancel_b,
+                    ctx_b,
+                )
+                .await;
+                (res, job_b)
+            });
+
+            // Wait for both jobs to register their conflict prompts.
+            let mut prompts = Vec::new();
+            for _ in 0..2 {
+                let event = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    event_rx.recv_async(),
+                )
+                .await
+                .expect("conflict prompt should arrive")
+                .expect("event channel open");
+                match event {
+                    macsftp_core::AppEvent::TransferConflict(prompt) => prompts.push(prompt),
+                    other => panic!("expected TransferConflict, got {other:?}"),
+                }
+            }
+            let prompt_a = prompts
+                .iter()
+                .find(|p| p.transfer_id == TransferId(1))
+                .expect("prompt for job A");
+
+            // Resolve job A with Rename + apply_to_all = true.
+            let waiter_a = waiters
+                .lock()
+                .expect("lock waiters")
+                .remove(&prompt_a.request_id)
+                .expect("waiter A registered");
+            waiter_a
+                .sender
+                .send(crate::transfer_job::ConflictResolution::Decision(
+                    macsftp_core::ConflictDecision::Rename {
+                        new_name: "custom-alpha.txt".to_string(),
+                        apply_to_all: true,
+                    },
+                ))
+                .expect("send decision to job A");
+
+            let (res_a, job_a) = task_a.await.expect("task A must not panic");
+            res_a.expect("job A must succeed with explicit name");
+            assert_eq!(
+                job_a.destination,
+                TransferEndpoint::Local(LocalPath::new(
+                    unique.join("custom-alpha.txt").display().to_string()
+                ))
+            );
+
+            // Concurrent waiter B must be woken automatically and renamed with its own copy suffix.
+            let (res_b, job_b) = tokio::time::timeout(std::time::Duration::from_secs(5), task_b)
+                .await
+                .expect("concurrent waiter B must be woken by apply_to_all")
+                .expect("task B must not panic");
+            res_b.expect("job B must succeed via AppendCopySuffix");
+            assert_eq!(
+                job_b.destination,
+                TransferEndpoint::Local(LocalPath::new(
+                    unique.join("beta (copy).txt").display().to_string()
+                ))
+            );
+
+            // Plan policy must be AppendCopySuffix (not ExplicitName("custom-alpha.txt")).
+            let stored_policy = plan_policies
+                .lock()
+                .expect("lock plan_policies")
+                .get(&plan_id)
+                .cloned();
+            assert_eq!(
+                stored_policy,
+                Some(ConflictPolicy::RenameAll(
+                    macsftp_core::RenameStrategy::AppendCopySuffix
+                ))
+            );
+
+            // Subsequent job C using the stored plan policy also gets its own unique copy name.
+            let mut job_c = make_job(
+                3,
+                &dst_c,
+                stored_policy.expect("policy stored"),
+            );
+            crate::transfer_job::resolve_transfer_conflict(
+                crate::transfer_job::ConflictSessions {
+                    source: None,
+                    destination: None,
+                },
+                &mut job_c,
+                plan_id,
+                &event_tx,
+                &cancel,
+                context,
+            )
+            .await
+            .expect("job C must succeed with unique copy name");
+            assert_eq!(
+                job_c.destination,
+                TransferEndpoint::Local(LocalPath::new(
+                    unique.join("gamma (copy).txt").display().to_string()
+                ))
+            );
+
+            let _ = std::fs::remove_dir_all(&unique);
+        }
+
+        #[tokio::test]
+        async fn append_copy_suffix_increments_until_first_available_name() {
+            let unique = std::env::temp_dir().join(format!(
+                "macsftp-copy-suffix-inc-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&unique).expect("create temp dir");
+            let base = unique.join("report.txt");
+            std::fs::write(&base, b"v0").expect("write base");
+            std::fs::write(unique.join("report (copy).txt"), b"v1").expect("write copy 1");
+            std::fs::write(unique.join("report (copy 2).txt"), b"v2").expect("write copy 2");
+
+            let mut job = TransferJob {
+                id: TransferId(401),
+                direction: TransferDirection::LocalCopy,
+                source: TransferEndpoint::Local(LocalPath::new(
+                    unique.join("src.txt").display().to_string(),
+                )),
+                destination: TransferEndpoint::Local(LocalPath::new(base.display().to_string())),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::RenameAll(
+                    macsftp_core::RenameStrategy::AppendCopySuffix,
+                ),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            };
+            crate::transfer_job::rename_to_unique_copy_destination(None, &mut job)
+                .await
+                .expect("should find first available incremented copy name");
+            assert_eq!(
+                job.destination,
+                TransferEndpoint::Local(LocalPath::new(
+                    unique.join("report (copy 3).txt").display().to_string()
+                ))
+            );
+
+            // Also verify extensionless filename format.
+            let no_ext = unique.join("README");
+            std::fs::write(&no_ext, b"v0").expect("write README");
+            std::fs::write(unique.join("README (copy)"), b"v1").expect("write README copy");
+            job.destination =
+                TransferEndpoint::Local(LocalPath::new(no_ext.display().to_string()));
+            crate::transfer_job::rename_to_unique_copy_destination(None, &mut job)
+                .await
+                .expect("should find incremented extensionless copy name");
+            assert_eq!(
+                job.destination,
+                TransferEndpoint::Local(LocalPath::new(
+                    unique.join("README (copy 2)").display().to_string()
+                ))
             );
 
             let _ = std::fs::remove_dir_all(&unique);

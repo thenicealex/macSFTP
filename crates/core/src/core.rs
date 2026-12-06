@@ -1323,6 +1323,16 @@ pub struct TransferStore {
     pub just_finished_plan: Option<TransferPlanId>,
 }
 
+fn is_terminal_or_cancelling(state: &TransferState) -> bool {
+    matches!(
+        state,
+        TransferState::Cancelling
+            | TransferState::Completed
+            | TransferState::Skipped
+            | TransferState::Failed { .. }
+    )
+}
+
 impl TransferStore {
     pub fn find_plan(&self, plan_id: TransferPlanId) -> Option<&TransferPlan> {
         self.plans.iter().find(|plan| plan.id == plan_id)
@@ -1509,8 +1519,36 @@ impl TransferStore {
                     error: error.clone(),
                 },
             ),
-            TransferEvent::Running(snapshot) => self.upsert_job(snapshot.job.clone()),
+            TransferEvent::Running(snapshot) => {
+                if let Some(job_index) = self.find_job_index(snapshot.job.id) {
+                    let existing = &mut self.jobs[job_index];
+                    if is_terminal_or_cancelling(&existing.state) {
+                        return false;
+                    }
+                    let mut updated = snapshot.job.clone();
+                    let mut merged_warnings = existing.warnings.clone();
+                    for warning in &snapshot.job.warnings {
+                        if !merged_warnings.contains(warning) {
+                            merged_warnings.push(warning.clone());
+                        }
+                    }
+                    updated.warnings = merged_warnings;
+                    if *existing == updated {
+                        false
+                    } else {
+                        *existing = updated;
+                        true
+                    }
+                } else {
+                    self.upsert_job(snapshot.job.clone())
+                }
+            }
             TransferEvent::Conflict(prompt) => {
+                if let Some(job_index) = self.find_job_index(prompt.transfer_id)
+                    && is_terminal_or_cancelling(&self.jobs[job_index].state)
+                {
+                    return false;
+                }
                 let waiting = self.set_job_state(
                     prompt.transfer_id,
                     TransferState::WaitingForConflictDecision {
@@ -1534,13 +1572,7 @@ impl TransferStore {
                     return false;
                 };
                 let job = &mut self.jobs[job_index];
-                if matches!(
-                    job.state,
-                    TransferState::Cancelling
-                        | TransferState::Completed
-                        | TransferState::Skipped
-                        | TransferState::Failed { .. }
-                ) {
+                if is_terminal_or_cancelling(&job.state) {
                     return false;
                 }
                 let started_at = match job.state {
@@ -7752,6 +7784,143 @@ mod tests {
             store
                 .find_active_for_connection_remote_path(&key, &RemotePath::new("/srv/other.txt"))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn late_running_and_conflict_events_are_ignored_for_cancelling_and_terminal_jobs() {
+        use super::{ErrorCode, TransferConflictPrompt, TransferSnapshot, UserFacingError};
+
+        let now = Timestamp::from_secs_since_epoch(100);
+        let plan_id = TransferPlanId(1);
+        let states = [
+            TransferState::Cancelling,
+            TransferState::Completed,
+            TransferState::Skipped,
+            TransferState::Failed {
+                retryable: true,
+                error: UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Failed",
+                    "Transfer failed",
+                ),
+            },
+        ];
+
+        for (index, state) in states.into_iter().enumerate() {
+            let mut store = TransferStore::default();
+            let transfer_id = TransferId(500 + index as u64);
+            let mut job = TransferJob {
+                id: transfer_id,
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+                destination: TransferEndpoint::Local(LocalPath::new("/tmp/a.txt")),
+                state: state.clone(),
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::Ask,
+                warnings: Vec::new(),
+                created_at: now,
+            };
+            store.upsert_job(job.clone());
+
+            // Late Running event must be ignored and leave state & is_cancellable() untouched.
+            job.state = TransferState::Running {
+                bytes_done: 0,
+                bytes_total: Some(100),
+                started_at: now,
+            };
+            assert!(
+                !store.apply_event(
+                    &TransferEvent::Running(TransferSnapshot { job: job.clone() }),
+                    now,
+                ),
+                "late Running event must be ignored for state {state:?}"
+            );
+            let current = store.find_job(transfer_id).expect("job exists");
+            assert_eq!(current.state, state);
+            assert!(
+                !current.is_cancellable(),
+                "is_cancellable() must remain false for state {state:?}"
+            );
+
+            // Late Conflict event must also be ignored and leave pending_conflicts empty.
+            assert!(
+                !store.apply_event(
+                    &TransferEvent::Conflict(TransferConflictPrompt {
+                        request_id: ConflictRequestId(900 + index as u64),
+                        plan_id,
+                        transfer_id,
+                        source: job.source.clone(),
+                        destination: job.destination.clone(),
+                        source_size: Some(100),
+                        source_modified_at: Some(now),
+                    }),
+                    now,
+                ),
+                "late Conflict event must be ignored for state {state:?}"
+            );
+            assert_eq!(store.find_job(transfer_id).expect("job exists").state, state);
+            assert!(
+                store.pending_conflicts.is_empty(),
+                "late Conflict event must not populate pending_conflicts"
+            );
+        }
+    }
+
+    #[test]
+    fn running_event_on_queued_job_transitions_to_running_and_preserves_existing_warnings() {
+        use super::{ErrorCode, TransferSnapshot, TransferWarning};
+
+        let now = Timestamp::from_secs_since_epoch(200);
+        let mut store = TransferStore::default();
+        let transfer_id = TransferId(601);
+        let existing_warning = TransferWarning {
+            transfer_id,
+            code: ErrorCode::MetadataPreservationFailed,
+            message: "Existing warning".to_string(),
+            detail: Some("detail".to_string()),
+        };
+        let queued_job = TransferJob {
+            id: transfer_id,
+            direction: TransferDirection::Upload,
+            source: TransferEndpoint::Local(LocalPath::new("/tmp/a.txt")),
+            destination: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+            state: TransferState::Queued,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::Ask,
+            warnings: vec![existing_warning.clone()],
+            created_at: now,
+        };
+        store.upsert_job(queued_job.clone());
+
+        let running_snapshot = TransferJob {
+            state: TransferState::Running {
+                bytes_done: 0,
+                bytes_total: Some(512),
+                started_at: now,
+            },
+            warnings: Vec::new(),
+            ..queued_job
+        };
+        assert!(store.apply_event(
+            &TransferEvent::Running(TransferSnapshot {
+                job: running_snapshot,
+            }),
+            now,
+        ));
+        let updated = store.find_job(transfer_id).expect("job exists");
+        assert!(matches!(
+            updated.state,
+            TransferState::Running {
+                bytes_done: 0,
+                bytes_total: Some(512),
+                ..
+            }
+        ));
+        assert_eq!(
+            updated.warnings,
+            vec![existing_warning],
+            "Running snapshot must preserve warnings already recorded on the job"
         );
     }
 }
