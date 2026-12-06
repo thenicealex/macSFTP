@@ -71,7 +71,10 @@ pub struct RemoteSessionActor {
     session_id: SessionId,
     session_epoch: u64,
     shared_connection: std::sync::Arc<crate::pool::SharedConnection>,
+    // Declared before `_browsing_guard` so the SFTP session channel drops
+    // before the browsing channel count is decremented.
     sftp: russh_sftp::client::SftpSession,
+    _browsing_guard: crate::pool::BrowsingChannelGuard,
     event_tx: flume::Sender<AppEvent>,
 }
 
@@ -138,12 +141,14 @@ impl RemoteSessionActor {
         sftp: russh_sftp::client::SftpSession,
         event_tx: flume::Sender<AppEvent>,
     ) -> Self {
+        let browsing_guard = shared_connection.acquire_browsing_channel();
         Self {
             tab_id,
             session_id,
             session_epoch,
             shared_connection,
             sftp,
+            _browsing_guard: browsing_guard,
             event_tx,
         }
     }
@@ -173,10 +178,6 @@ impl RemoteSessionActor {
                 },
             )))
             .await;
-
-        self.shared_connection
-            .active_channels
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         loop {
             tokio::select! {
@@ -217,15 +218,6 @@ impl RemoteSessionActor {
                 }
             }
         }
-
-        self.shared_connection
-            .active_channels
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-        *self
-            .shared_connection
-            .last_used
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = std::time::Instant::now();
     }
 
     async fn handle_request(&self, scope: &RemoteEventScope, request: RemoteSessionRequest) {
@@ -1104,5 +1096,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn remote_session_actor_releases_browsing_channel_when_aborted() {
+        use std::sync::{Arc, Mutex};
+        use super::*;
+
+        let Some(server) = macsftp_test_support::SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let manager = Arc::new(crate::pool::ConnectionManager::new());
+        let known_hosts_path = server.fixture_dir.join("actor-abort-raii-known-hosts");
+        std::fs::write(
+            &known_hosts_path,
+            format!("[127.0.0.1]:{} {}\n", server.port, server.host_public_key),
+        )
+        .expect("write known_hosts");
+        let known_hosts = Arc::new(Mutex::new(crate::known_hosts::KnownHostsStore::load(
+            &known_hosts_path,
+            None,
+        )));
+        let trust_config = Arc::new(HostTrustConfig::new(known_hosts_path, None));
+        let trust_registry = Arc::new(crate::trust::TrustRegistry::new());
+        let (event_tx, event_rx) = flume::bounded(16);
+        let settings = macsftp_core::ConnectionSettings {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            username: server.username.clone(),
+            auth: macsftp_core::AuthCredential::PrivateKey {
+                key_path: server.client_key_path.display().to_string(),
+                passphrase: None,
+            },
+            route: macsftp_core::ResolvedConnectionRoute::Direct,
+        };
+        let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+        let mut rx = manager.get_or_connect(
+            &settings,
+            &macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(92)),
+            &scope,
+            known_hosts,
+            trust_config,
+            trust_registry,
+            event_tx.clone(),
+        );
+        let shared = rx
+            .recv()
+            .await
+            .expect("broadcast")
+            .expect("connect to test sshd");
+        let sftp = open_transfer_sftp(&shared.handle)
+            .await
+            .expect("open browsing sftp");
+
+        let actor = RemoteSessionActor::new(
+            TabId(1),
+            SessionId(1),
+            1,
+            shared.clone(),
+            sftp,
+            event_tx,
+        );
+        assert_eq!(
+            shared.active_channels(),
+            1,
+            "constructing RemoteSessionActor must account for its browsing channel"
+        );
+
+        let (_req_tx, req_rx) = flume::bounded(8);
+        let cancel = CancellationToken::new();
+        let join = tokio::spawn(actor.run(cancel, req_rx));
+
+        // Wait until the actor emits TabConnected so we know it is inside its select loop.
+        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv_async())
+            .await
+            .expect("actor should emit TabConnected")
+            .expect("event channel open");
+        assert!(matches!(event, AppEvent::TabConnected(_)));
+        assert_eq!(shared.active_channels(), 1);
+
+        // Simulate shutdown_session_tasks timeout calling join.abort().
+        join.abort();
+        let join_result = join.await;
+        assert!(
+            join_result.is_err_and(|error| error.is_cancelled()),
+            "aborted actor task should report cancellation"
+        );
+        assert_eq!(
+            shared.active_channels(),
+            0,
+            "aborting RemoteSessionActor::run must release browsing channel via RAII"
+        );
     }
 }

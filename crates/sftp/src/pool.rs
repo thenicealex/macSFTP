@@ -39,35 +39,157 @@ pub(crate) enum TransferChannelBudget {
     ExceedsCeiling,
 }
 
-pub struct SharedConnection {
-    pub connection_key: ConnectionKey,
-    pub handle: client::Handle<ClientHandler>,
-    pub remote_root: String,
-    pub host_port_string: String,
-    pub active_channels: AtomicUsize,
-    pub active_transfer_channels: AtomicUsize,
-    pub max_transfer_channels: AtomicUsize,
-    pub transfer_channel_ceiling: AtomicUsize,
-    pub last_used: Mutex<Instant>,
-    pub connection_lost: CancellationToken,
-    /// Classified cause of the physical drop, recorded by the russh
-    /// handler before `connection_lost` fires (see `ClientHandler`).
-    pub disconnect_cause: Arc<std::sync::Mutex<Option<PhysicalDisconnectCause>>>,
+/// Snapshot of live SSH channels accounted on a [`SharedConnection`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ChannelCounts {
+    pub(crate) browsing: usize,
+    pub(crate) active_transfers: usize,
+    pub(crate) idle_transfers: usize,
 }
 
-impl SharedConnection {
+impl ChannelCounts {
+    pub(crate) const fn total(self) -> usize {
+        self.browsing
+            .saturating_add(self.active_transfers)
+            .saturating_add(self.idle_transfers)
+    }
+
+    fn pack(self) -> u64 {
+        let browsing = u64::from(u16::try_from(self.browsing).unwrap_or(u16::MAX));
+        let active = u64::from(u16::try_from(self.active_transfers).unwrap_or(u16::MAX));
+        let idle = u64::from(u16::try_from(self.idle_transfers).unwrap_or(u16::MAX));
+        browsing | (active << 16) | (idle << 32)
+    }
+
+    const fn unpack(bits: u64) -> Self {
+        Self {
+            browsing: (bits & 0xFFFF) as usize,
+            active_transfers: ((bits >> 16) & 0xFFFF) as usize,
+            idle_transfers: ((bits >> 32) & 0xFFFF) as usize,
+        }
+    }
+}
+
+/// Lock-free, single-word channel accounting and transfer concurrency cap.
+///
+/// Packing `browsing`, `active_transfers`, and `idle_transfers` into one
+/// `AtomicU64` eliminates torn reads between counters and lets state
+/// transitions (`active <-> idle`) happen in one atomic CAS without total
+/// channel count flicker or `fetch_sub` underflow wrap-around.
+pub(crate) struct ChannelAccounting {
+    counts: AtomicU64,
+    pub(crate) max_transfer_channels: AtomicUsize,
+    pub(crate) transfer_channel_ceiling: AtomicUsize,
+}
+
+impl ChannelAccounting {
+    pub(crate) fn new() -> Self {
+        Self {
+            counts: AtomicU64::new(0),
+            max_transfer_channels: AtomicUsize::new(MIN_CHANNELS_PER_CONNECTION),
+            transfer_channel_ceiling: AtomicUsize::new(DEFAULT_MAX_CHANNELS_PER_CONNECTION),
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> ChannelCounts {
+        ChannelCounts::unpack(self.counts.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    fn update<F>(&self, mut transform: F) -> (ChannelCounts, ChannelCounts)
+    where
+        F: FnMut(ChannelCounts) -> ChannelCounts,
+    {
+        let mut updated = ChannelCounts::default();
+        let prev_bits = match self.counts.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |bits| {
+                let next = transform(ChannelCounts::unpack(bits));
+                updated = next;
+                Some(next.pack())
+            },
+        ) {
+            Ok(bits) | Err(bits) => bits,
+        };
+        (ChannelCounts::unpack(prev_bits), updated)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_counts_for_test(&self, counts: ChannelCounts) {
+        self.counts
+            .store(counts.pack(), std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn increment_browsing(&self) -> ChannelCounts {
+        let (_, next) = self.update(|mut counts| {
+            counts.browsing = counts.browsing.saturating_add(1);
+            counts
+        });
+        next
+    }
+
+    pub(crate) fn decrement_browsing(&self) -> (ChannelCounts, ChannelCounts) {
+        self.update(|mut counts| {
+            counts.browsing = counts.browsing.saturating_sub(1);
+            counts
+        })
+    }
+
+    pub(crate) fn increment_active_transfers(&self, count: usize) -> ChannelCounts {
+        let (_, next) = self.update(|mut counts| {
+            counts.active_transfers = counts.active_transfers.saturating_add(count);
+            counts
+        });
+        next
+    }
+
+    pub(crate) fn decrement_active_transfers(&self, count: usize) -> (ChannelCounts, ChannelCounts) {
+        self.update(|mut counts| {
+            counts.active_transfers = counts.active_transfers.saturating_sub(count);
+            counts
+        })
+    }
+
+    pub(crate) fn transition_active_to_idle(&self) -> (ChannelCounts, ChannelCounts) {
+        self.update(|mut counts| {
+            counts.active_transfers = counts.active_transfers.saturating_sub(1);
+            counts.idle_transfers = counts.idle_transfers.saturating_add(1);
+            counts
+        })
+    }
+
+    pub(crate) fn transition_idle_to_active(&self) -> (ChannelCounts, ChannelCounts) {
+        self.update(|mut counts| {
+            counts.idle_transfers = counts.idle_transfers.saturating_sub(1);
+            counts.active_transfers = counts.active_transfers.saturating_add(1);
+            counts
+        })
+    }
+
+    pub(crate) fn decrement_idle_transfers(&self, count: usize) -> (ChannelCounts, ChannelCounts) {
+        self.update(|mut counts| {
+            counts.idle_transfers = counts.idle_transfers.saturating_sub(count);
+            counts
+        })
+    }
+
     /// Evaluate whether `needed` transfer channels can be reserved right now
     /// (1 for single-server transfers or each side of a cross-server relay,
-    /// 2 for a same-server `Remote -> Remote` relay).
-    pub(crate) fn transfer_channel_budget(&self, needed: usize) -> TransferChannelBudget {
+    /// 2 for a same-server `Remote -> Remote` relay), given `reusable_idle`
+    /// matching idle channels already held by the same plan on this connection.
+    pub(crate) fn transfer_channel_budget(
+        &self,
+        needed: usize,
+        reusable_idle: usize,
+    ) -> TransferChannelBudget {
         use std::sync::atomic::Ordering;
-        let active_total = self.active_channels.load(Ordering::Acquire);
-        let active_transfers = self.active_transfer_channels.load(Ordering::Acquire);
-        let browsing = active_total.saturating_sub(active_transfers);
+        let counts = self.snapshot();
         let ceiling = self.transfer_channel_ceiling.load(Ordering::Acquire);
-        if browsing.saturating_add(needed) > ceiling {
+        if counts.browsing.saturating_add(needed) > ceiling {
             return TransferChannelBudget::ExceedsCeiling;
         }
+        let effective_reusable = reusable_idle.min(needed).min(counts.idle_transfers);
+        let additional_needed = needed.saturating_sub(effective_reusable);
         let mut cap = self
             .max_transfer_channels
             .load(Ordering::Acquire)
@@ -76,41 +198,19 @@ impl SharedConnection {
         // this connection, allow the first transfer (including a 2-channel
         // same-server relay alongside open browsing tabs) to start so long as
         // it fits under the negotiated ceiling.
-        if active_transfers == 0 {
-            cap = cap.max(browsing.saturating_add(needed)).min(ceiling);
+        if counts.active_transfers == 0 {
+            cap = cap
+                .max(counts.browsing.saturating_add(needed))
+                .min(ceiling);
         }
-        if active_total.saturating_add(needed) <= cap {
+        if counts.total().saturating_add(additional_needed) <= cap {
             TransferChannelBudget::Ready
         } else {
             TransferChannelBudget::Wait
         }
     }
 
-    /// Atomically account for `count` newly started transfer channels and return
-    /// the resulting total `active_channels` (`active_at_start`).
-    pub(crate) fn reserve_transfer_channels(&self, count: usize) -> usize {
-        use std::sync::atomic::Ordering;
-        self.active_transfer_channels
-            .fetch_add(count, Ordering::AcqRel);
-        self.active_channels.fetch_add(count, Ordering::AcqRel) + count
-    }
-
-    /// Release `count` previously reserved transfer channels and stamp `last_used`.
-    pub(crate) fn release_transfer_channels(&self, count: usize) {
-        use std::sync::atomic::Ordering;
-        self.active_transfer_channels
-            .fetch_sub(count, Ordering::AcqRel);
-        self.active_channels.fetch_sub(count, Ordering::AcqRel);
-        if let Ok(mut last_used) = self.last_used.lock() {
-            *last_used = Instant::now();
-        }
-    }
-    /// Halve the per-connection transfer channel cap (down to
-    /// [`MIN_CHANNELS_PER_CONNECTION`]) when a concurrent channel or SFTP
-    /// request fails under multi-channel load, and lock the ceiling so
-    /// slow-start does not ramp back into failure.
-    /// Returns `Some(new_cap)` if the cap was lowered.
-    pub fn reduce_transfer_concurrency(&self, observed_channels: usize) -> Option<usize> {
+    pub(crate) fn reduce_transfer_concurrency(&self, observed_channels: usize) -> Option<usize> {
         if observed_channels <= MIN_CHANNELS_PER_CONNECTION {
             return None;
         }
@@ -142,9 +242,7 @@ impl SharedConnection {
         }
     }
 
-    /// Cap both `max_transfer_channels` and `transfer_channel_ceiling` to at
-    /// most `max_channels` (clamped to [`MIN_CHANNELS_PER_CONNECTION`]).
-    pub fn cap_transfer_concurrency(&self, max_channels: usize) {
+    pub(crate) fn cap_transfer_concurrency(&self, max_channels: usize) {
         let cap = max_channels.max(MIN_CHANNELS_PER_CONNECTION);
         let _ = self
             .transfer_channel_ceiling
@@ -154,9 +252,7 @@ impl SharedConnection {
             .fetch_min(cap, std::sync::atomic::Ordering::AcqRel);
     }
 
-    /// Gradually ramp up per-connection transfer concurrency (`2 -> 4 -> 8 -> 9`)
-    /// on successful completions, bounded by `transfer_channel_ceiling`.
-    pub fn record_transfer_success(&self) {
+    pub(crate) fn record_transfer_success(&self) {
         let ceiling = self
             .transfer_channel_ceiling
             .load(std::sync::atomic::Ordering::Acquire);
@@ -177,17 +273,250 @@ impl SharedConnection {
     }
 }
 
+/// RAII guard for one open browsing SFTP channel on a [`SharedConnection`].
+///
+/// Guarantees the browsing channel count is decremented and `last_used` is
+/// updated even if the owning actor task is aborted or panics.
+pub(crate) struct BrowsingChannelGuard {
+    connection: Arc<SharedConnection>,
+}
+
+impl Drop for BrowsingChannelGuard {
+    fn drop(&mut self) {
+        let (prev, _) = self.connection.channels.decrement_browsing();
+        if prev.browsing == 0 {
+            warn!(
+                host_port = %self.connection.host_port_string,
+                "browsing channel count underflow prevented"
+            );
+        }
+        self.connection.touch_last_used();
+    }
+}
+
+/// RAII lease for one active transfer channel on a [`SharedConnection`].
+///
+/// Returned directly by reservation APIs so callers cannot reserve a channel
+/// without owning its release guard. Call [`Self::into_idle`] to hand the
+/// still-open SSH channel into `TransferManager`'s idle session pool without
+/// dropping the connection's channel count.
+pub(crate) struct TransferChannelLease {
+    connection: Arc<SharedConnection>,
+    active: bool,
+}
+
+impl TransferChannelLease {
+    fn new(connection: Arc<SharedConnection>) -> Self {
+        Self {
+            connection,
+            active: true,
+        }
+    }
+
+    /// Atomically move this channel from `active_transfers` to `idle_transfers`
+    /// while keeping total open channels constant.
+    pub(crate) fn into_idle(mut self) -> IdleChannelLease {
+        self.active = false;
+        let (prev, _) = self.connection.channels.transition_active_to_idle();
+        if prev.active_transfers == 0 {
+            warn!(
+                host_port = %self.connection.host_port_string,
+                "active transfer channel count underflow prevented during idle handoff"
+            );
+        }
+        IdleChannelLease {
+            connection: Arc::clone(&self.connection),
+            active: true,
+        }
+    }
+}
+
+impl Drop for TransferChannelLease {
+    fn drop(&mut self) {
+        if self.active {
+            let (prev, _) = self.connection.channels.decrement_active_transfers(1);
+            if prev.active_transfers == 0 {
+                warn!(
+                    host_port = %self.connection.host_port_string,
+                    "active transfer channel count underflow prevented"
+                );
+            }
+            self.connection.touch_last_used();
+        }
+    }
+}
+
+/// RAII lease for one open transfer channel sitting in `TransferManager`'s
+/// idle session pool.
+///
+/// Keeps the open SSH channel counted in `idle_transfers` (and total open
+/// channels) until it is either reactivated via [`Self::into_active`] or
+/// dropped when evicted / cleaned up.
+pub(crate) struct IdleChannelLease {
+    connection: Arc<SharedConnection>,
+    active: bool,
+}
+
+impl IdleChannelLease {
+    pub(crate) fn connection(&self) -> &Arc<SharedConnection> {
+        &self.connection
+    }
+
+    /// Atomically move this channel from `idle_transfers` back to
+    /// `active_transfers`, returning the total open channels (`active_at_start`)
+    /// and the active lease.
+    pub(crate) fn into_active(mut self) -> (usize, TransferChannelLease) {
+        self.active = false;
+        let (prev, next) = self.connection.channels.transition_idle_to_active();
+        if prev.idle_transfers == 0 {
+            warn!(
+                host_port = %self.connection.host_port_string,
+                "idle transfer channel count underflow prevented during reactivation"
+            );
+        }
+        (
+            next.total(),
+            TransferChannelLease::new(Arc::clone(&self.connection)),
+        )
+    }
+}
+
+impl Drop for IdleChannelLease {
+    fn drop(&mut self) {
+        if self.active {
+            let (prev, _) = self.connection.channels.decrement_idle_transfers(1);
+            if prev.idle_transfers == 0 {
+                warn!(
+                    host_port = %self.connection.host_port_string,
+                    "idle transfer channel count underflow prevented"
+                );
+            }
+            self.connection.touch_last_used();
+        }
+    }
+}
+
+pub struct SharedConnection {
+    pub connection_key: ConnectionKey,
+    pub handle: client::Handle<ClientHandler>,
+    pub remote_root: String,
+    pub host_port_string: String,
+    pub(crate) channels: ChannelAccounting,
+    pub last_used: Mutex<Instant>,
+    pub connection_lost: CancellationToken,
+    /// Classified cause of the physical drop, recorded by the russh
+    /// handler before `connection_lost` fires (see `ClientHandler`).
+    pub disconnect_cause: Arc<std::sync::Mutex<Option<PhysicalDisconnectCause>>>,
+}
+
+impl SharedConnection {
+    fn touch_last_used(&self) {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Instant::now();
+    }
+
+    /// Atomic snapshot of all open channel categories on this connection.
+    pub(crate) fn channel_counts(&self) -> ChannelCounts {
+        self.channels.snapshot()
+    }
+
+    /// Total live SSH channels open on this connection (browsing + active
+    /// transfers + pooled idle transfers).
+    pub fn active_channels(&self) -> usize {
+        self.channels.snapshot().total()
+    }
+
+    /// Currently executing transfer channels on this connection.
+    #[cfg(test)]
+    pub(crate) fn active_transfer_channels(&self) -> usize {
+        self.channels.snapshot().active_transfers
+    }
+
+    /// Open transfer channels currently cached in `TransferManager::idle_sessions`.
+    #[cfg(test)]
+    pub(crate) fn idle_transfer_channels(&self) -> usize {
+        self.channels.snapshot().idle_transfers
+    }
+
+    /// Acquire an RAII guard for one browsing session channel.
+    pub(crate) fn acquire_browsing_channel(self: &Arc<Self>) -> BrowsingChannelGuard {
+        self.channels.increment_browsing();
+        BrowsingChannelGuard {
+            connection: Arc::clone(self),
+        }
+    }
+
+    /// Evaluate whether `needed` transfer channels can be reserved right now,
+    /// taking into account `reusable_idle` matching idle channels already held
+    /// by the same plan on this connection.
+    pub(crate) fn transfer_channel_budget(
+        &self,
+        needed: usize,
+        reusable_idle: usize,
+    ) -> TransferChannelBudget {
+        self.channels.transfer_channel_budget(needed, reusable_idle)
+    }
+
+    /// Atomically account for 1 newly started transfer channel and return
+    /// `(active_at_start, lease)`.
+    pub(crate) fn reserve_transfer_channel(self: &Arc<Self>) -> (usize, TransferChannelLease) {
+        let next = self.channels.increment_active_transfers(1);
+        (next.total(), TransferChannelLease::new(Arc::clone(self)))
+    }
+
+    /// Atomically account for 2 newly started transfer channels (for a
+    /// same-server dual-remote relay) and return `(active_at_start, source_lease, dest_lease)`.
+    pub(crate) fn reserve_transfer_channel_pair(
+        self: &Arc<Self>,
+    ) -> (usize, TransferChannelLease, TransferChannelLease) {
+        let next = self.channels.increment_active_transfers(2);
+        (
+            next.total(),
+            TransferChannelLease::new(Arc::clone(self)),
+            TransferChannelLease::new(Arc::clone(self)),
+        )
+    }
+
+    /// Halve the per-connection transfer channel cap (down to
+    /// [`MIN_CHANNELS_PER_CONNECTION`]) when a concurrent channel or SFTP
+    /// request fails under multi-channel load, and lock the ceiling so
+    /// slow-start does not ramp back into failure.
+    /// Returns `Some(new_cap)` if the cap was lowered.
+    pub fn reduce_transfer_concurrency(&self, observed_channels: usize) -> Option<usize> {
+        self.channels.reduce_transfer_concurrency(observed_channels)
+    }
+
+    /// Cap both `max_transfer_channels` and `transfer_channel_ceiling` to at
+    /// most `max_channels` (clamped to [`MIN_CHANNELS_PER_CONNECTION`]).
+    pub fn cap_transfer_concurrency(&self, max_channels: usize) {
+        self.channels.cap_transfer_concurrency(max_channels);
+    }
+
+    /// Gradually ramp up per-connection transfer concurrency (`2 -> 4 -> 8 -> 9`)
+    /// on successful completions, bounded by `transfer_channel_ceiling`.
+    pub fn record_transfer_success(&self) {
+        self.channels.record_transfer_success();
+    }
+
+    pub(crate) fn max_transfer_channels(&self) -> usize {
+        self.channels
+            .max_transfer_channels
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 impl std::fmt::Debug for SharedConnection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let counts = self.channel_counts();
         formatter
             .debug_struct("SharedConnection")
             .field("host_port", &self.host_port_string)
-            .field(
-                "active_channels",
-                &self
-                    .active_channels
-                    .load(std::sync::atomic::Ordering::Relaxed),
-            )
+            .field("active_channels", &counts.total())
+            .field("browsing_channels", &counts.browsing)
+            .field("active_transfer_channels", &counts.active_transfers)
+            .field("idle_transfer_channels", &counts.idle_transfers)
             .finish_non_exhaustive()
     }
 }
@@ -473,10 +802,7 @@ impl ConnectionManager {
                     handle,
                     remote_root: root,
                     host_port_string: format!("{}:{}", settings.host, settings.port),
-                    active_channels: AtomicUsize::new(0),
-                    active_transfer_channels: AtomicUsize::new(0),
-                    max_transfer_channels: AtomicUsize::new(MIN_CHANNELS_PER_CONNECTION),
-                    transfer_channel_ceiling: AtomicUsize::new(DEFAULT_MAX_CHANNELS_PER_CONNECTION),
+                    channels: ChannelAccounting::new(),
                     last_used: Mutex::new(Instant::now()),
                     connection_lost,
                     disconnect_cause,
@@ -551,7 +877,7 @@ impl ConnectionManager {
                             .map(|last_used| last_used.elapsed() >= idle_timeout)
                             .unwrap_or(false);
                         if idle
-                            && shared.active_channels.load(std::sync::atomic::Ordering::Relaxed) == 0
+                            && shared.active_channels() == 0
                             && Arc::strong_count(&shared) == 2
                         {
                             manager.remove_if_same(&key, &shared);
@@ -1133,62 +1459,262 @@ mod tests {
 
         // Simulate 2 browsing tabs on one SharedConnection with initial slow-start cap = 2,
         // ceiling = 9: a same-server relay needing 2 channels must be Ready (not deadlocked!).
-        connection
-            .active_channels
-            .store(2, std::sync::atomic::Ordering::Release);
-        connection
-            .active_transfer_channels
-            .store(0, std::sync::atomic::Ordering::Release);
-        connection.max_transfer_channels.store(
+        connection.channels.set_counts_for_test(super::ChannelCounts {
+            browsing: 2,
+            active_transfers: 0,
+            idle_transfers: 0,
+        });
+        connection.channels.max_transfer_channels.store(
             MIN_CHANNELS_PER_CONNECTION,
             std::sync::atomic::Ordering::Release,
         );
         assert_eq!(
-            connection.transfer_channel_budget(2),
+            connection.transfer_channel_budget(2, 0),
             TransferChannelBudget::Ready,
             "first same-server relay with 2 browsing tabs must bypass slow-start=2 under ceiling=9"
         );
 
-        // Reserving 2 channels accounts for both active_channels and active_transfer_channels.
-        let active_at_start = connection.reserve_transfer_channels(2);
+        // Reserving 2 channels accounts for both total active_channels and active_transfer_channels.
+        let (active_at_start, lease_a, lease_b) = connection.reserve_transfer_channel_pair();
         assert_eq!(active_at_start, 4);
-        assert_eq!(
-            connection
-                .active_transfer_channels
-                .load(std::sync::atomic::Ordering::Acquire),
-            2
-        );
+        assert_eq!(connection.active_transfer_channels(), 2);
         // While that relay is active and cap=2, a second relay must Wait (temporary contention).
         assert_eq!(
-            connection.transfer_channel_budget(2),
+            connection.transfer_channel_budget(2, 0),
             TransferChannelBudget::Wait
         );
-        connection.release_transfer_channels(2);
-        assert_eq!(
-            connection
-                .active_channels
-                .load(std::sync::atomic::Ordering::Acquire),
-            2
-        );
-        assert_eq!(
-            connection
-                .active_transfer_channels
-                .load(std::sync::atomic::Ordering::Acquire),
-            0
-        );
+        drop(lease_a);
+        drop(lease_b);
+        assert_eq!(connection.active_channels(), 2);
+        assert_eq!(connection.active_transfer_channels(), 0);
 
         // Tight bastion ceiling=2 with 1 browsing channel: needed=2 can never fit -> ExceedsCeiling.
-        connection
-            .active_channels
-            .store(1, std::sync::atomic::Ordering::Release);
+        connection.channels.set_counts_for_test(super::ChannelCounts {
+            browsing: 1,
+            active_transfers: 0,
+            idle_transfers: 0,
+        });
         connection.cap_transfer_concurrency(2);
         assert_eq!(
-            connection.transfer_channel_budget(2),
+            connection.transfer_channel_budget(2, 0),
             TransferChannelBudget::ExceedsCeiling
         );
         assert_eq!(
-            connection.transfer_channel_budget(1),
+            connection.transfer_channel_budget(1, 0),
             TransferChannelBudget::Ready
         );
+    }
+
+    #[test]
+    fn channel_accounting_concurrent_updates_never_produce_torn_exceeds_ceiling() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::{ChannelAccounting, ChannelCounts, TransferChannelBudget};
+
+        let accounting = Arc::new(ChannelAccounting::new());
+        accounting.set_counts_for_test(ChannelCounts {
+            browsing: 1,
+            active_transfers: 0,
+            idle_transfers: 0,
+        });
+        accounting.cap_transfer_concurrency(3);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let accounting = Arc::clone(&accounting);
+            let stop = Arc::clone(&stop);
+            readers.push(std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let counts = accounting.snapshot();
+                    assert_eq!(
+                        counts.browsing, 1,
+                        "browsing count must never drift during concurrent transfer updates"
+                    );
+                    assert_ne!(
+                        accounting.transfer_channel_budget(2, 0),
+                        TransferChannelBudget::ExceedsCeiling,
+                        "concurrent transfer reserve/release must never cause a torn ExceedsCeiling"
+                    );
+                }
+            }));
+        }
+
+        let writer_accounting = Arc::clone(&accounting);
+        let writer = std::thread::spawn(move || {
+            for _ in 0..40_000 {
+                writer_accounting.increment_active_transfers(2);
+                let _ = writer_accounting.transition_active_to_idle();
+                let _ = writer_accounting.transition_idle_to_active();
+                let _ = writer_accounting.decrement_active_transfers(2);
+            }
+        });
+
+        writer.join().expect("writer thread must not panic");
+        stop.store(true, Ordering::Relaxed);
+        for reader in readers {
+            reader.join().expect("reader thread must not panic");
+        }
+        assert_eq!(
+            accounting.snapshot(),
+            ChannelCounts {
+                browsing: 1,
+                active_transfers: 0,
+                idle_transfers: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn channel_accounting_underflow_saturates_at_zero() {
+        use super::{ChannelAccounting, ChannelCounts};
+
+        let accounting = ChannelAccounting::new();
+        let (prev, next) = accounting.decrement_browsing();
+        assert_eq!(prev, ChannelCounts::default());
+        assert_eq!(next, ChannelCounts::default());
+
+        let (_, next) = accounting.decrement_active_transfers(5);
+        assert_eq!(next, ChannelCounts::default());
+
+        let (_, next) = accounting.decrement_idle_transfers(5);
+        assert_eq!(next, ChannelCounts::default());
+
+        assert_eq!(accounting.snapshot().total(), 0);
+    }
+
+    #[test]
+    fn channel_accounting_balances_same_plan_idle_reuse_and_cross_plan_cap() {
+        use super::{ChannelAccounting, ChannelCounts, TransferChannelBudget};
+
+        let accounting = ChannelAccounting::new();
+        // Tight ceiling = 2, 1 browsing + 1 idle transfer channel (total = 2).
+        accounting.cap_transfer_concurrency(2);
+        accounting.set_counts_for_test(ChannelCounts {
+            browsing: 1,
+            active_transfers: 0,
+            idle_transfers: 1,
+        });
+        assert_eq!(
+            accounting.transfer_channel_budget(1, 1),
+            TransferChannelBudget::Ready,
+            "same plan reusing its own idle session must be Ready even at ceiling"
+        );
+        assert_eq!(
+            accounting.transfer_channel_budget(1, 0),
+            TransferChannelBudget::Wait,
+            "another plan must Wait instead of exceeding ceiling while an idle session is open"
+        );
+
+        // Same-server DualRemote with 2 browsing tabs, slow-start cap = 2, ceiling = 9,
+        // and 2 reusable idle sessions from the same plan must not deadlock.
+        let relay = ChannelAccounting::new();
+        relay.set_counts_for_test(ChannelCounts {
+            browsing: 2,
+            active_transfers: 0,
+            idle_transfers: 2,
+        });
+        assert_eq!(
+            relay.transfer_channel_budget(2, 2),
+            TransferChannelBudget::Ready,
+            "same-server relay reusing its 2 idle sessions must bypass slow-start=2"
+        );
+        assert_eq!(
+            relay.transfer_channel_budget(2, 0),
+            TransferChannelBudget::Wait,
+            "another same-server relay must Wait while 2 idle channels are held by the first plan"
+        );
+    }
+
+    #[tokio::test]
+    async fn browsing_guard_and_transfer_lease_release_on_abort_and_unpolled_drop() {
+        use std::sync::{Arc, Mutex};
+
+        let Some(server) = macsftp_test_support::SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let manager = Arc::new(ConnectionManager::new());
+        let known_hosts_path = server.fixture_dir.join("pool-raii-guard-known-hosts");
+        std::fs::write(
+            &known_hosts_path,
+            format!("[127.0.0.1]:{} {}\n", server.port, server.host_public_key),
+        )
+        .expect("write known_hosts");
+        let known_hosts = Arc::new(Mutex::new(KnownHostsStore::load(&known_hosts_path, None)));
+        let trust_config = Arc::new(HostTrustConfig::new(known_hosts_path, None));
+        let trust_registry = Arc::new(TrustRegistry::new());
+        let (event_tx, _event_rx) = flume::bounded(16);
+        let settings = ConnectionSettings {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            username: server.username.clone(),
+            auth: AuthCredential::PrivateKey {
+                key_path: server.client_key_path.display().to_string(),
+                passphrase: None,
+            },
+            route: ResolvedConnectionRoute::Direct,
+        };
+        let scope = RemoteEventScope::new(macsftp_core::TabId(1), SessionId(1), 1);
+        let mut rx = manager.get_or_connect(
+            &settings,
+            &ConnectionPoolIdentity::Ephemeral(SessionId(91)),
+            &scope,
+            known_hosts,
+            trust_config,
+            trust_registry,
+            event_tx,
+        );
+        let connection = rx
+            .recv()
+            .await
+            .expect("broadcast")
+            .expect("connect to test sshd");
+
+        // 1. Aborted task holding BrowsingChannelGuard must decrement browsing count.
+        let guard = connection.acquire_browsing_channel();
+        assert_eq!(connection.active_channels(), 1);
+        let handle = tokio::spawn(async move {
+            let _guard = guard;
+            futures_pending().await;
+        });
+        tokio::task::yield_now().await;
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(
+            connection.active_channels(),
+            0,
+            "aborting a task holding BrowsingChannelGuard must release the channel"
+        );
+
+        // 2. Dropping an unpolled future that owns TransferChannelLease must release it.
+        let (active_at_start, lease) = connection.reserve_transfer_channel();
+        assert_eq!(active_at_start, 1);
+        assert_eq!(connection.active_transfer_channels(), 1);
+        let unpolled = async move {
+            let _lease = lease;
+            futures_pending().await;
+        };
+        drop(unpolled);
+        assert_eq!(
+            connection.active_channels(),
+            0,
+            "dropping an unpolled future holding TransferChannelLease must release the channel"
+        );
+        assert_eq!(connection.active_transfer_channels(), 0);
+
+        // 3. Active -> Idle -> Active -> Drop transitions keep total exact without flicker.
+        let (_, lease) = connection.reserve_transfer_channel();
+        let idle = lease.into_idle();
+        assert_eq!(connection.active_transfer_channels(), 0);
+        assert_eq!(connection.idle_transfer_channels(), 1);
+        assert_eq!(connection.active_channels(), 1);
+        let (reactivated_total, active_again) = idle.into_active();
+        assert_eq!(reactivated_total, 1);
+        assert_eq!(connection.active_transfer_channels(), 1);
+        assert_eq!(connection.idle_transfer_channels(), 0);
+        drop(active_again);
+        assert_eq!(connection.active_channels(), 0);
     }
 }

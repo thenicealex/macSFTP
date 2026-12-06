@@ -13,7 +13,9 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
-use crate::pool::{ConnectionManager, SharedConnection, TransferChannelBudget};
+use crate::pool::{
+    ConnectionManager, IdleChannelLease, SharedConnection, TransferChannelBudget,
+};
 use crate::session_actor::RemoteSessionRequest;
 use crate::transfer_job::{
     ConflictWaiter, PlanTransferFacts, TransferConflictContext, TransferJobOutcome,
@@ -125,6 +127,30 @@ struct RunningTransfer {
     cancel: CancellationToken,
 }
 
+/// An open transfer SFTP session cached for reuse by later jobs of the same
+/// plan, paired with its [`IdleChannelLease`] so the connection's channel
+/// count stays accurate until the session is reactivated or dropped.
+struct PooledTransferSession {
+    // Declared before `lease` so dropping the pooled session closes the
+    // SFTP channel before decrementing `idle_transfers`.
+    slot: Arc<TransferSessionSlot>,
+    lease: IdleChannelLease,
+}
+
+impl PooledTransferSession {
+    fn new(slot: Arc<TransferSessionSlot>, lease: IdleChannelLease) -> Self {
+        Self { slot, lease }
+    }
+
+    fn direction(&self) -> TransferDirection {
+        self.slot.direction()
+    }
+
+    fn connection(&self) -> &Arc<SharedConnection> {
+        self.lease.connection()
+    }
+}
+
 struct CompletedTransfer {
     transfer_id: TransferId,
     retry_route: Option<RetryRoute>,
@@ -134,7 +160,7 @@ struct CompletedTransfer {
     trimmed_channel_cap: Option<usize>,
     /// Set when the job finished cleanly and its session(s) can serve later
     /// jobs of the same plan.
-    reusable_sessions: Vec<Arc<TransferSessionSlot>>,
+    reusable_sessions: Vec<PooledTransferSession>,
 }
 
 struct RetryRoute {
@@ -166,8 +192,8 @@ pub(crate) struct TransferManager {
     plan_children_started: HashSet<TransferPlanId>,
     retry_routes: HashMap<TransferId, RetryRoute>,
     /// Sessions a plan has finished with, available to its queued jobs.
-    /// Dropped as soon as the plan has no work left.
-    idle_sessions: HashMap<TransferPlanId, Vec<Arc<TransferSessionSlot>>>,
+    /// Dropped as soon as the plan has no pending or running work left.
+    idle_sessions: HashMap<TransferPlanId, Vec<PooledTransferSession>>,
     /// Verified directories and confirmed atomic hardlink support shared
     /// across concurrent workers of the same plan to eliminate redundant RTTs.
     plan_facts: HashMap<TransferPlanId, PlanTransferFacts>,
@@ -827,17 +853,19 @@ impl TransferManager {
     }
 
     /// Takes a session the plan has finished with, if one matches the job's
-    /// direction. Sessions are direction-specific: uploads run on the
-    /// high-level SFTP session and downloads on the pipelined raw one.
+    /// direction and physical connection. Sessions are direction-specific:
+    /// uploads run on the high-level SFTP session and downloads on the
+    /// pipelined raw one.
     fn take_idle_session(
         &mut self,
         plan_id: TransferPlanId,
         direction: TransferDirection,
-    ) -> Option<Arc<TransferSessionSlot>> {
+        connection: &Arc<SharedConnection>,
+    ) -> Option<PooledTransferSession> {
         let sessions = self.idle_sessions.get_mut(&plan_id)?;
-        let position = sessions
-            .iter()
-            .position(|session| session.direction() == direction)?;
+        let position = sessions.iter().position(|session| {
+            session.direction() == direction && Arc::ptr_eq(session.connection(), connection)
+        })?;
         let session = sessions.remove(position);
         if sessions.is_empty() {
             self.idle_sessions.remove(&plan_id);
@@ -845,7 +873,20 @@ impl TransferManager {
         Some(session)
     }
 
-    fn return_idle_session(&mut self, plan_id: TransferPlanId, session: Arc<TransferSessionSlot>) {
+    fn has_idle_session(
+        &self,
+        plan_id: TransferPlanId,
+        direction: TransferDirection,
+        connection: &Arc<SharedConnection>,
+    ) -> bool {
+        self.idle_sessions.get(&plan_id).is_some_and(|sessions| {
+            sessions.iter().any(|session| {
+                session.direction() == direction && Arc::ptr_eq(session.connection(), connection)
+            })
+        })
+    }
+
+    fn return_idle_session(&mut self, plan_id: TransferPlanId, session: PooledTransferSession) {
         let sessions = self.idle_sessions.entry(plan_id).or_default();
         let direction = session.direction();
         let same_direction_count = sessions
@@ -902,6 +943,11 @@ impl TransferManager {
                 .values()
                 .any(|route| route.plan_id == plan_id)
         };
+        if !has_pending && !has_running {
+            // Idle transfer sessions hold open server-side SSH channels and are
+            // only worth keeping while the plan still has active or queued jobs.
+            self.idle_sessions.remove(&plan_id);
+        }
         if !has_pending
             && !has_running
             && !has_retry
@@ -912,27 +958,63 @@ impl TransferManager {
         if !has_pending && !has_running && !has_retry {
             self.plan_root_jobs.remove(&plan_id);
             self.plan_children_started.remove(&plan_id);
-            // Idle transfer sessions are only worth their server-side process
-            // while the plan still has jobs to run.
-            self.idle_sessions.remove(&plan_id);
             self.plan_facts.remove(&plan_id);
         }
     }
 
-    /// Whether `queued` may start now. For downloads, the first job of a plan
-    /// (the folder job) removes the destination tree and must run alone before
-    /// any child. Upload folder jobs only create directories, so their plans
-    /// keep normal intra-plan concurrency.
-    fn is_eligible(&self, queued: &QueuedTransfer) -> bool {
+    fn queued_channel_budget(&self, queued: &QueuedTransfer) -> TransferChannelBudget {
+        match &queued.target {
+            TransferTarget::LocalOnly => TransferChannelBudget::Ready,
+            TransferTarget::Remote(connection) => {
+                let reusable = usize::from(self.has_idle_session(
+                    queued.plan_id,
+                    queued.job.direction,
+                    connection,
+                ));
+                connection.transfer_channel_budget(1, reusable)
+            }
+            TransferTarget::DualRemote {
+                source,
+                destination,
+            } => {
+                let src_reusable = usize::from(self.has_idle_session(
+                    queued.plan_id,
+                    TransferDirection::Download,
+                    source,
+                ));
+                let dst_reusable = usize::from(self.has_idle_session(
+                    queued.plan_id,
+                    TransferDirection::Upload,
+                    destination,
+                ));
+                if Arc::ptr_eq(source, destination) {
+                    source.transfer_channel_budget(2, src_reusable + dst_reusable)
+                } else {
+                    match (
+                        source.transfer_channel_budget(1, src_reusable),
+                        destination.transfer_channel_budget(1, dst_reusable),
+                    ) {
+                        (TransferChannelBudget::ExceedsCeiling, _)
+                        | (_, TransferChannelBudget::ExceedsCeiling) => {
+                            TransferChannelBudget::ExceedsCeiling
+                        }
+                        (TransferChannelBudget::Ready, TransferChannelBudget::Ready) => {
+                            TransferChannelBudget::Ready
+                        }
+                        _ => TransferChannelBudget::Wait,
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_eligible_ignoring_channel_budget(&self, queued: &QueuedTransfer) -> bool {
         let running = self
             .running_per_plan
             .get(&queued.plan_id)
             .copied()
             .unwrap_or(0);
         if running >= MAX_CONCURRENT_PER_PLAN {
-            return false;
-        }
-        if target_channel_budget(&queued.target) != TransferChannelBudget::Ready {
             return false;
         }
         if !matches!(
@@ -953,11 +1035,110 @@ impl TransferManager {
         !root_pending && !self.running.contains_key(root_id)
     }
 
+    /// Whether `queued` may start now. For downloads, the first job of a plan
+    /// (the folder job) removes the destination tree and must run alone before
+    /// any child. Upload folder jobs only create directories, so their plans
+    /// keep normal intra-plan concurrency.
+    fn is_eligible(&self, queued: &QueuedTransfer) -> bool {
+        self.is_eligible_ignoring_channel_budget(queued)
+            && self.queued_channel_budget(queued) == TransferChannelBudget::Ready
+    }
+
+    /// Evict one idle transfer session on a connection that is currently
+    /// blocking an otherwise-eligible pending job from starting.
+    ///
+    /// Returns `true` if an idle session was dropped (freeing one channel slot).
+    fn evict_blocking_idle_session(&mut self) -> bool {
+        if self.pending.is_empty() || self.idle_sessions.is_empty() {
+            return false;
+        }
+        let mut blocking_connections: Vec<(Arc<SharedConnection>, TransferPlanId)> = Vec::new();
+        for queued in &self.pending {
+            if !self.is_eligible_ignoring_channel_budget(queued) {
+                continue;
+            }
+            if self.queued_channel_budget(queued) != TransferChannelBudget::Wait {
+                continue;
+            }
+            match &queued.target {
+                TransferTarget::LocalOnly => {}
+                TransferTarget::Remote(connection) => {
+                    if connection.channel_counts().idle_transfers > 0 {
+                        blocking_connections.push((Arc::clone(connection), queued.plan_id));
+                    }
+                }
+                TransferTarget::DualRemote {
+                    source,
+                    destination,
+                } => {
+                    if source.channel_counts().idle_transfers > 0 {
+                        blocking_connections.push((Arc::clone(source), queued.plan_id));
+                    }
+                    if !Arc::ptr_eq(source, destination)
+                        && destination.channel_counts().idle_transfers > 0
+                    {
+                        blocking_connections.push((Arc::clone(destination), queued.plan_id));
+                    }
+                }
+            }
+        }
+        if blocking_connections.is_empty() {
+            return false;
+        }
+
+        // First pass: prefer evicting an idle session owned by a different plan
+        // than the waiting job so a plan's own reusable session is preserved
+        // whenever another plan's idle session can be freed instead.
+        for (connection, waiting_plan) in &blocking_connections {
+            let candidate = self.idle_sessions.iter().find_map(|(&plan_id, sessions)| {
+                if plan_id == *waiting_plan {
+                    return None;
+                }
+                sessions
+                    .iter()
+                    .position(|session| Arc::ptr_eq(session.connection(), connection))
+                    .map(|idx| (plan_id, idx))
+            });
+            if let Some((plan_id, idx)) = candidate {
+                if let Some(sessions) = self.idle_sessions.get_mut(&plan_id) {
+                    drop(sessions.remove(idx));
+                    if sessions.is_empty() {
+                        self.idle_sessions.remove(&plan_id);
+                    }
+                }
+                return true;
+            }
+        }
+
+        // Second pass: evict one excess idle session from any plan on the
+        // blocking connection (e.g., when a plan holds multiple idle sessions
+        // and a new browsing tab reduced available transfer headroom).
+        for (connection, _) in &blocking_connections {
+            let candidate = self.idle_sessions.iter().find_map(|(&plan_id, sessions)| {
+                sessions
+                    .iter()
+                    .position(|session| Arc::ptr_eq(session.connection(), connection))
+                    .map(|idx| (plan_id, idx))
+            });
+            if let Some((plan_id, idx)) = candidate {
+                if let Some(sessions) = self.idle_sessions.get_mut(&plan_id) {
+                    drop(sessions.remove(idx));
+                    if sessions.is_empty() {
+                        self.idle_sessions.remove(&plan_id);
+                    }
+                }
+                return true;
+            }
+        }
+
+        false
+    }
+
     async fn fail_unsatisfiable_pending(&mut self) {
         let mut index = 0;
         while index < self.pending.len() {
             let exceeds = self.pending.get(index).is_some_and(|queued| {
-                target_channel_budget(&queued.target) == TransferChannelBudget::ExceedsCeiling
+                self.queued_channel_budget(queued) == TransferChannelBudget::ExceedsCeiling
             });
             if !exceeds {
                 index += 1;
@@ -1099,6 +1280,9 @@ impl TransferManager {
         self.fail_unsatisfiable_pending().await;
         while self.running.len() < MAX_CONCURRENT_TRANSFERS {
             let Some(position) = self.next_queued_position() else {
+                if self.evict_blocking_idle_session() {
+                    continue;
+                }
                 return;
             };
             let Some(queued) = self.remove_pending(position) else {
@@ -1190,10 +1374,19 @@ impl TransferManager {
                 TransferTarget::Remote(connection) => {
                     let connection_key = connection.host_port_string.clone();
                     let retry_connection = connection.clone();
-                    let idle_session = self.take_idle_session(plan_id, job.direction);
-                    let active_at_start = connection.reserve_transfer_channels(1);
+                    let (idle_session, active_at_start, channel_lease) =
+                        match self.take_idle_session(plan_id, job.direction, &connection) {
+                            Some(pooled) => {
+                                let (active_at_start, lease) = pooled.lease.into_active();
+                                (Some(pooled.slot), active_at_start, lease)
+                            }
+                            None => {
+                                let (active_at_start, lease) =
+                                    connection.reserve_transfer_channel();
+                                (None, active_at_start, lease)
+                            }
+                        };
                     std::mem::drop(tokio::spawn(async move {
-                        let channel_guard = ChannelReservation::single(connection.clone());
                         // Opening a transfer channel costs several round trips (channel
                         // open, subsystem, SFTP init, limits). Awaiting it here would
                         // serialize every start behind the previous one and cap
@@ -1215,7 +1408,7 @@ impl TransferManager {
                                     Arc::new(TransferSessionSlot::with_facts(session, facts))
                                 }
                                 Err(error) => {
-                                    std::mem::drop(channel_guard);
+                                    std::mem::drop(channel_lease);
                                     let completed = finish_failed_transfer(
                                         &event_tx,
                                         &retry_connection,
@@ -1249,9 +1442,10 @@ impl TransferManager {
                             may_clear_destination,
                         )
                         .await;
-                        std::mem::drop(channel_guard);
                         let completed = match outcome {
                             TransferJobOutcome::Failed { error } => {
+                                std::mem::drop(transfer_session);
+                                std::mem::drop(channel_lease);
                                 finish_failed_transfer(
                                     &event_tx,
                                     &retry_connection,
@@ -1266,25 +1460,37 @@ impl TransferManager {
                             }
                             TransferJobOutcome::Completed => {
                                 connection.record_transfer_success();
+                                let pooled = PooledTransferSession::new(
+                                    transfer_session,
+                                    channel_lease.into_idle(),
+                                );
                                 CompletedTransfer {
                                     transfer_id,
                                     retry_route: None,
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
-                                    reusable_sessions: vec![transfer_session],
+                                    reusable_sessions: vec![pooled],
                                 }
                             }
-                            TransferJobOutcome::Skipped { reusable_session } => CompletedTransfer {
-                                transfer_id,
-                                retry_route: None,
-                                auto_requeue: None,
-                                trimmed_channel_cap: None,
-                                reusable_sessions: if reusable_session {
-                                    vec![transfer_session]
+                            TransferJobOutcome::Skipped { reusable_session } => {
+                                let reusable_sessions = if reusable_session {
+                                    vec![PooledTransferSession::new(
+                                        transfer_session,
+                                        channel_lease.into_idle(),
+                                    )]
                                 } else {
+                                    std::mem::drop(transfer_session);
+                                    std::mem::drop(channel_lease);
                                     Vec::new()
-                                },
-                            },
+                                };
+                                CompletedTransfer {
+                                    transfer_id,
+                                    retry_route: None,
+                                    auto_requeue: None,
+                                    trimmed_channel_cap: None,
+                                    reusable_sessions,
+                                }
+                            }
                         };
                         if let Err(error) = complete_tx.send_async(completed).await {
                             warn!(error = %error, "transfer completion bookkeeping dropped");
@@ -1299,30 +1505,75 @@ impl TransferManager {
                     let same_server =
                         same_connection || source.connection_key == destination.connection_key;
                     let dest_host_port = destination.host_port_string.clone();
-                    let idle_source = self.take_idle_session(plan_id, TransferDirection::Download);
-                    let idle_dest = self.take_idle_session(plan_id, TransferDirection::Upload);
-                    let (source_active_at_start, dest_active_at_start, channel_guard) =
-                        if same_connection {
-                            let active = source.reserve_transfer_channels(2);
-                            (
-                                active,
-                                active,
-                                ChannelReservation::dual_same(source.clone()),
-                            )
-                        } else {
-                            let src_active = source.reserve_transfer_channels(1);
-                            let dst_active = destination.reserve_transfer_channels(1);
-                            (
-                                src_active,
-                                dst_active,
-                                ChannelReservation::dual_distinct(
-                                    source.clone(),
-                                    destination.clone(),
-                                ),
-                            )
+                    let idle_source =
+                        self.take_idle_session(plan_id, TransferDirection::Download, &source);
+                    let idle_dest =
+                        self.take_idle_session(plan_id, TransferDirection::Upload, &destination);
+                    let (
+                        idle_source_slot,
+                        idle_dest_slot,
+                        source_active_at_start,
+                        dest_active_at_start,
+                        source_lease,
+                        dest_lease,
+                    ) = if same_connection {
+                        match (idle_source, idle_dest) {
+                            (Some(src), Some(dst)) => {
+                                let (src_active, src_lease) = src.lease.into_active();
+                                let (dst_active, dst_lease) = dst.lease.into_active();
+                                let active = src_active.max(dst_active);
+                                (
+                                    Some(src.slot),
+                                    Some(dst.slot),
+                                    active,
+                                    active,
+                                    src_lease,
+                                    dst_lease,
+                                )
+                            }
+                            (Some(src), None) => {
+                                let (_, src_lease) = src.lease.into_active();
+                                let (active, dst_lease) = source.reserve_transfer_channel();
+                                (Some(src.slot), None, active, active, src_lease, dst_lease)
+                            }
+                            (None, Some(dst)) => {
+                                let (_, dst_lease) = dst.lease.into_active();
+                                let (active, src_lease) = source.reserve_transfer_channel();
+                                (None, Some(dst.slot), active, active, src_lease, dst_lease)
+                            }
+                            (None, None) => {
+                                let (active, src_lease, dst_lease) =
+                                    source.reserve_transfer_channel_pair();
+                                (None, None, active, active, src_lease, dst_lease)
+                            }
+                        }
+                    } else {
+                        let (src_slot, src_active, src_lease) = match idle_source {
+                            Some(src) => {
+                                let (active, lease) = src.lease.into_active();
+                                (Some(src.slot), active, lease)
+                            }
+                            None => {
+                                let (active, lease) = source.reserve_transfer_channel();
+                                (None, active, lease)
+                            }
                         };
+                        let (dst_slot, dst_active, dst_lease) = match idle_dest {
+                            Some(dst) => {
+                                let (active, lease) = dst.lease.into_active();
+                                (Some(dst.slot), active, lease)
+                            }
+                            None => {
+                                let (active, lease) = destination.reserve_transfer_channel();
+                                (None, active, lease)
+                            }
+                        };
+                        (
+                            src_slot, dst_slot, src_active, dst_active, src_lease, dst_lease,
+                        )
+                    };
                     std::mem::drop(tokio::spawn(async move {
-                        let source_session = match idle_source {
+                        let source_session = match idle_source_slot {
                             Some(session) => session,
                             None => match open_transfer_session(
                                 &source.handle,
@@ -1342,7 +1593,9 @@ impl TransferManager {
                                     ))
                                 }
                                 Err(error) => {
-                                    std::mem::drop(channel_guard);
+                                    std::mem::drop(idle_dest_slot);
+                                    std::mem::drop(source_lease);
+                                    std::mem::drop(dest_lease);
                                     let completed = finish_failed_dual_transfer(
                                         &event_tx,
                                         &source,
@@ -1367,7 +1620,7 @@ impl TransferManager {
                                 }
                             },
                         };
-                        let dest_session = match idle_dest {
+                        let dest_session = match idle_dest_slot {
                             Some(session) => session,
                             None => match open_transfer_session(
                                 &destination.handle,
@@ -1384,7 +1637,9 @@ impl TransferManager {
                                     Arc::new(TransferSessionSlot::with_facts(session, facts))
                                 }
                                 Err(error) => {
-                                    std::mem::drop(channel_guard);
+                                    std::mem::drop(source_session);
+                                    std::mem::drop(source_lease);
+                                    std::mem::drop(dest_lease);
                                     let completed = finish_failed_dual_transfer(
                                         &event_tx,
                                         &source,
@@ -1421,9 +1676,12 @@ impl TransferManager {
                             same_server,
                         )
                         .await;
-                        std::mem::drop(channel_guard);
                         let completed = match outcome {
                             TransferJobOutcome::Failed { error } => {
+                                std::mem::drop(source_session);
+                                std::mem::drop(dest_session);
+                                std::mem::drop(source_lease);
+                                std::mem::drop(dest_lease);
                                 finish_failed_dual_transfer(
                                     &event_tx,
                                     &source,
@@ -1448,20 +1706,45 @@ impl TransferManager {
                                     retry_route: None,
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
-                                    reusable_sessions: vec![source_session, dest_session],
+                                    reusable_sessions: vec![
+                                        PooledTransferSession::new(
+                                            source_session,
+                                            source_lease.into_idle(),
+                                        ),
+                                        PooledTransferSession::new(
+                                            dest_session,
+                                            dest_lease.into_idle(),
+                                        ),
+                                    ],
                                 }
                             }
-                            TransferJobOutcome::Skipped { reusable_session } => CompletedTransfer {
-                                transfer_id,
-                                retry_route: None,
-                                auto_requeue: None,
-                                trimmed_channel_cap: None,
-                                reusable_sessions: if reusable_session {
-                                    vec![source_session, dest_session]
+                            TransferJobOutcome::Skipped { reusable_session } => {
+                                let reusable_sessions = if reusable_session {
+                                    vec![
+                                        PooledTransferSession::new(
+                                            source_session,
+                                            source_lease.into_idle(),
+                                        ),
+                                        PooledTransferSession::new(
+                                            dest_session,
+                                            dest_lease.into_idle(),
+                                        ),
+                                    ]
                                 } else {
+                                    std::mem::drop(source_session);
+                                    std::mem::drop(dest_session);
+                                    std::mem::drop(source_lease);
+                                    std::mem::drop(dest_lease);
                                     Vec::new()
-                                },
-                            },
+                                };
+                                CompletedTransfer {
+                                    transfer_id,
+                                    retry_route: None,
+                                    auto_requeue: None,
+                                    trimmed_channel_cap: None,
+                                    reusable_sessions,
+                                }
+                            }
                         };
                         if let Err(error) = complete_tx.send_async(completed).await {
                             warn!(
@@ -1509,7 +1792,7 @@ async fn finish_failed_transfer(
             "reduced per-connection transfer channel concurrency after concurrent failure"
         );
     }
-    let current_cap = connection.max_transfer_channels.load(Ordering::Acquire);
+    let current_cap = connection.max_transfer_channels();
     let can_auto_requeue = !cancelled
         && backoff_retries < MAX_CONCURRENCY_BACKOFF_RETRIES
         && active_at_start > crate::pool::MIN_CHANNELS_PER_CONNECTION
@@ -1560,17 +1843,17 @@ async fn finish_failed_transfer(
 fn target_channel_budget(target: &TransferTarget) -> TransferChannelBudget {
     match target {
         TransferTarget::LocalOnly => TransferChannelBudget::Ready,
-        TransferTarget::Remote(connection) => connection.transfer_channel_budget(1),
+        TransferTarget::Remote(connection) => connection.transfer_channel_budget(1, 0),
         TransferTarget::DualRemote {
             source,
             destination,
         } => {
             if Arc::ptr_eq(source, destination) {
-                source.transfer_channel_budget(2)
+                source.transfer_channel_budget(2, 0)
             } else {
                 match (
-                    source.transfer_channel_budget(1),
-                    destination.transfer_channel_budget(1),
+                    source.transfer_channel_budget(1, 0),
+                    destination.transfer_channel_budget(1, 0),
                 ) {
                     (TransferChannelBudget::ExceedsCeiling, _)
                     | (_, TransferChannelBudget::ExceedsCeiling) => {
@@ -1581,48 +1864,6 @@ fn target_channel_budget(target: &TransferTarget) -> TransferChannelBudget {
                     }
                     _ => TransferChannelBudget::Wait,
                 }
-            }
-        }
-    }
-}
-
-enum ChannelReservation {
-    Single(Arc<SharedConnection>),
-    DualSame(Arc<SharedConnection>),
-    DualDistinct {
-        source: Arc<SharedConnection>,
-        destination: Arc<SharedConnection>,
-    },
-}
-
-impl ChannelReservation {
-    fn single(connection: Arc<SharedConnection>) -> Self {
-        Self::Single(connection)
-    }
-
-    fn dual_same(connection: Arc<SharedConnection>) -> Self {
-        Self::DualSame(connection)
-    }
-
-    fn dual_distinct(source: Arc<SharedConnection>, destination: Arc<SharedConnection>) -> Self {
-        Self::DualDistinct {
-            source,
-            destination,
-        }
-    }
-}
-
-impl Drop for ChannelReservation {
-    fn drop(&mut self) {
-        match self {
-            Self::Single(connection) => connection.release_transfer_channels(1),
-            Self::DualSame(connection) => connection.release_transfer_channels(2),
-            Self::DualDistinct {
-                source,
-                destination,
-            } => {
-                source.release_transfer_channels(1);
-                destination.release_transfer_channels(1);
             }
         }
     }
@@ -1657,8 +1898,8 @@ async fn finish_failed_dual_transfer(
         source: Arc::clone(source),
         destination: Arc::clone(destination),
     };
-    let source_cap = source.max_transfer_channels.load(Ordering::Acquire);
-    let dest_cap = destination.max_transfer_channels.load(Ordering::Acquire);
+    let source_cap = source.max_transfer_channels();
+    let dest_cap = destination.max_transfer_channels();
     let cap_lowered = source_cap < source_active_at_start || dest_cap < dest_active_at_start;
     let can_auto_requeue = !cancelled
         && backoff_retries < MAX_CONCURRENCY_BACKOFF_RETRIES
@@ -2667,31 +2908,38 @@ mod tests {
         let (upload, _) = open_transfer_session(&connection.handle, TransferDirection::Upload)
             .await
             .expect("upload session should open against the test server");
-        let session = Arc::new(TransferSessionSlot::new(upload));
+        let slot = Arc::new(TransferSessionSlot::new(upload));
+        let (_, lease) = connection.reserve_transfer_channel();
+        let session = PooledTransferSession::new(slot.clone(), lease.into_idle());
         let plan_id = TransferPlanId(1);
 
         let other_plan = TransferPlanId(2);
         assert!(
             manager
-                .take_idle_session(other_plan, TransferDirection::Upload)
+                .take_idle_session(other_plan, TransferDirection::Upload, &connection)
                 .is_none(),
             "a plan must not see another plan's sessions"
         );
 
-        manager.return_idle_session(plan_id, session.clone());
+        manager.return_idle_session(plan_id, session);
+        assert_eq!(
+            connection.idle_transfer_channels(),
+            1,
+            "returning an idle session must keep its channel accounted for"
+        );
         assert!(
             manager
-                .take_idle_session(plan_id, TransferDirection::Download)
+                .take_idle_session(plan_id, TransferDirection::Download, &connection)
                 .is_none(),
             "a download job must not take an upload session"
         );
         let taken = manager
-            .take_idle_session(plan_id, TransferDirection::Upload)
+            .take_idle_session(plan_id, TransferDirection::Upload, &connection)
             .expect("the plan's upload session should be reusable");
-        assert!(Arc::ptr_eq(&taken, &session));
+        assert!(Arc::ptr_eq(&taken.slot, &slot));
 
         // A plan that still has queued work keeps its session.
-        manager.return_idle_session(plan_id, taken.clone());
+        manager.return_idle_session(plan_id, taken);
         manager.push_pending(QueuedTransfer {
             target: TransferTarget::Remote(connection.clone()),
             plan_id,
@@ -2709,6 +2957,11 @@ mod tests {
         assert!(
             manager.idle_sessions.is_empty(),
             "an idle plan must release its pooled sessions"
+        );
+        assert_eq!(
+            connection.idle_transfer_channels(),
+            0,
+            "releasing pooled sessions must decrement idle_transfer_channels via RAII"
         );
     }
 
@@ -2735,11 +2988,16 @@ mod tests {
             .await;
 
         connection
+            .channels
             .max_transfer_channels
-            .store(MAX_CHANNELS_PER_CONNECTION, Ordering::Relaxed);
+            .store(MAX_CHANNELS_PER_CONNECTION, Ordering::Release);
         connection
-            .active_channels
-            .store(MAX_CHANNELS_PER_CONNECTION, Ordering::Relaxed);
+            .channels
+            .set_counts_for_test(crate::pool::ChannelCounts {
+                browsing: MAX_CHANNELS_PER_CONNECTION,
+                active_transfers: 0,
+                idle_transfers: 0,
+            });
         let queued = manager.pending.front().expect("job should be queued");
         assert!(
             !manager.is_eligible(queued),
@@ -2747,8 +3005,12 @@ mod tests {
         );
 
         connection
-            .active_channels
-            .store(MAX_CHANNELS_PER_CONNECTION - 1, Ordering::Relaxed);
+            .channels
+            .set_counts_for_test(crate::pool::ChannelCounts {
+                browsing: MAX_CHANNELS_PER_CONNECTION - 1,
+                active_transfers: 0,
+                idle_transfers: 0,
+            });
         let queued = manager.pending.front().expect("job should be queued");
         assert!(
             manager.is_eligible(queued),
@@ -2851,30 +3113,33 @@ mod tests {
         };
         let connection = connect_test_server(&server).await;
         assert_eq!(
-            connection.max_transfer_channels.load(Ordering::Relaxed),
+            connection.max_transfer_channels(),
             crate::pool::MIN_CHANNELS_PER_CONNECTION,
             "new connections start with slow-start cap of 2 (1 browsing + 1 transfer)"
         );
         assert_eq!(
-            connection.transfer_channel_ceiling.load(Ordering::Relaxed),
+            connection
+                .channels
+                .transfer_channel_ceiling
+                .load(Ordering::Acquire),
             MAX_CHANNELS_PER_CONNECTION
         );
 
         // Slow-start ramps 2 -> 4 -> 8 -> 9 on success.
         connection.record_transfer_success();
-        assert_eq!(connection.max_transfer_channels.load(Ordering::Relaxed), 4);
+        assert_eq!(connection.max_transfer_channels(), 4);
         connection.record_transfer_success();
-        assert_eq!(connection.max_transfer_channels.load(Ordering::Relaxed), 8);
+        assert_eq!(connection.max_transfer_channels(), 8);
         connection.record_transfer_success();
         assert_eq!(
-            connection.max_transfer_channels.load(Ordering::Relaxed),
+            connection.max_transfer_channels(),
             MAX_CHANNELS_PER_CONNECTION
         );
 
         // Failure at or below MIN_CHANNELS_PER_CONNECTION must not reduce concurrency.
         assert_eq!(connection.reduce_transfer_concurrency(2), None);
         assert_eq!(
-            connection.max_transfer_channels.load(Ordering::Relaxed),
+            connection.max_transfer_channels(),
             MAX_CHANNELS_PER_CONNECTION
         );
 
@@ -2882,7 +3147,7 @@ mod tests {
         // so subsequent successes do not ramp back past 3.
         assert_eq!(connection.reduce_transfer_concurrency(6), Some(3));
         connection.record_transfer_success();
-        assert_eq!(connection.max_transfer_channels.load(Ordering::Relaxed), 3);
+        assert_eq!(connection.max_transfer_channels(), 3);
         assert_eq!(connection.reduce_transfer_concurrency(4), Some(2));
         assert_eq!(connection.reduce_transfer_concurrency(3), None);
 
@@ -2901,13 +3166,25 @@ mod tests {
             )
             .await;
 
-        connection.active_channels.store(2, Ordering::Relaxed);
+        connection
+            .channels
+            .set_counts_for_test(crate::pool::ChannelCounts {
+                browsing: 2,
+                active_transfers: 0,
+                idle_transfers: 0,
+            });
         assert_eq!(
             manager.next_queued_position(),
             None,
             "reduced max_transfer_channels=2 must block starting a third channel"
         );
-        connection.active_channels.store(1, Ordering::Relaxed);
+        connection
+            .channels
+            .set_counts_for_test(crate::pool::ChannelCounts {
+                browsing: 1,
+                active_transfers: 0,
+                idle_transfers: 0,
+            });
         assert_eq!(
             manager.next_queued_position(),
             Some(0),
@@ -2915,20 +3192,28 @@ mod tests {
         );
 
         // Idle sessions for the plan are cleared when channel cap is reduced.
-        let s1 = Arc::new(TransferSessionSlot::new(
+        let s1_slot = Arc::new(TransferSessionSlot::new(
             open_transfer_session(&connection.handle, TransferDirection::Upload)
                 .await
                 .expect("open s1")
                 .0,
         ));
-        let s2 = Arc::new(TransferSessionSlot::new(
+        let (_, s1_lease) = connection.reserve_transfer_channel();
+        let s2_slot = Arc::new(TransferSessionSlot::new(
             open_transfer_session(&connection.handle, TransferDirection::Upload)
                 .await
                 .expect("open s2")
                 .0,
         ));
-        manager.return_idle_session(plan_id, s1);
-        manager.return_idle_session(plan_id, s2);
+        let (_, s2_lease) = connection.reserve_transfer_channel();
+        manager.return_idle_session(
+            plan_id,
+            PooledTransferSession::new(s1_slot, s1_lease.into_idle()),
+        );
+        manager.return_idle_session(
+            plan_id,
+            PooledTransferSession::new(s2_slot, s2_lease.into_idle()),
+        );
         assert_eq!(
             manager
                 .idle_sessions
@@ -2937,6 +3222,7 @@ mod tests {
                 .unwrap_or(0),
             2
         );
+        assert_eq!(connection.idle_transfer_channels(), 2);
 
         manager.running.insert(
             TransferId(999),
@@ -2961,6 +3247,11 @@ mod tests {
                 .unwrap_or(0),
             0,
             "idle sessions must be cleared when channel cap is reduced"
+        );
+        assert_eq!(
+            connection.idle_transfer_channels(),
+            0,
+            "trimmed idle sessions must release their channel leases"
         );
     }
 
@@ -3725,10 +4016,13 @@ mod tests {
         let connection = connect_test_server(&server).await;
         // Simulate 1 active browsing channel and a tight bastion ceiling of 2:
         // same-server DualRemote needs 2 transfer channels (1 + 2 > 2 -> ExceedsCeiling).
-        connection.active_channels.store(1, Ordering::Release);
         connection
-            .active_transfer_channels
-            .store(0, Ordering::Release);
+            .channels
+            .set_counts_for_test(crate::pool::ChannelCounts {
+                browsing: 1,
+                active_transfers: 0,
+                idle_transfers: 0,
+            });
         connection.cap_transfer_concurrency(2);
 
         let (event_tx, event_rx) = flume::bounded(64);
@@ -3777,6 +4071,7 @@ mod tests {
 
         // Now raise ceiling (or close browsing channel) and verify DualRemote Retry succeeds!
         connection
+            .channels
             .transfer_channel_ceiling
             .store(MAX_CHANNELS_PER_CONNECTION, Ordering::Release);
         manager
@@ -3812,9 +4107,136 @@ mod tests {
             "dual-ceiling-payload"
         );
         assert_eq!(
-            connection.active_transfer_channels.load(Ordering::Acquire),
+            connection.active_transfer_channels(),
             0,
             "all reserved transfer channels must be released"
+        );
+        assert_eq!(
+            connection.idle_transfer_channels(),
+            0,
+            "completed plan must release its idle sessions and channel leases"
+        );
+        assert_eq!(
+            connection.active_channels(),
+            1,
+            "only the simulated browsing channel should remain open"
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_sessions_respect_cross_plan_cap_allow_same_plan_reuse_and_evict_when_blocking() {
+        let Some(server) = SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let connection = connect_test_server(&server).await;
+        // Tight ceiling = 2, 1 browsing channel -> only 1 transfer channel fits.
+        connection
+            .channels
+            .set_counts_for_test(crate::pool::ChannelCounts {
+                browsing: 1,
+                active_transfers: 0,
+                idle_transfers: 0,
+            });
+        connection.cap_transfer_concurrency(2);
+
+        let (event_tx, event_rx) = flume::bounded(32);
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
+
+        let plan_a = TransferPlanId(101);
+        let plan_b = TransferPlanId(102);
+
+        // Plan A caches 1 idle upload session (browsing=1 + idle=1 == ceiling=2).
+        let (upload, _) = open_transfer_session(&connection.handle, TransferDirection::Upload)
+            .await
+            .expect("open upload session");
+        let (_, lease) = connection.reserve_transfer_channel();
+        manager.return_idle_session(
+            plan_a,
+            PooledTransferSession::new(Arc::new(TransferSessionSlot::new(upload)), lease.into_idle()),
+        );
+        assert_eq!(connection.active_channels(), 2);
+        assert_eq!(connection.idle_transfer_channels(), 1);
+
+        // Enqueue 1 upload for Plan A and 1 upload for Plan B.
+        manager.push_pending(QueuedTransfer {
+            target: TransferTarget::Remote(connection.clone()),
+            plan_id: plan_a,
+            job: dummy_job(1001, TransferDirection::Upload),
+            backoff_retries: 0,
+        });
+        manager.push_pending(QueuedTransfer {
+            target: TransferTarget::Remote(connection.clone()),
+            plan_id: plan_b,
+            job: dummy_job(1002, TransferDirection::Upload),
+            backoff_retries: 0,
+        });
+
+        // Plan A reuses its own idle session -> Ready; Plan B must Wait (never ExceedsCeiling!).
+        assert_eq!(
+            manager.queued_channel_budget(&manager.pending[0]),
+            TransferChannelBudget::Ready,
+            "same plan reusing its own idle session must be Ready even at ceiling"
+        );
+        assert_eq!(
+            manager.queued_channel_budget(&manager.pending[1]),
+            TransferChannelBudget::Wait,
+            "cross-plan job must Wait while another plan holds the only transfer slot idle"
+        );
+        manager.fail_unsatisfiable_pending().await;
+        assert_eq!(
+            manager.pending.len(),
+            2,
+            "fail_unsatisfiable_pending must not fail a job waiting on an idle session"
+        );
+        assert!(event_rx.try_recv().is_err());
+
+        // Remove Plan A's pending job so only Plan B is waiting while Plan A still holds its idle
+        // session: evict_blocking_idle_session must drop Plan A's idle session and unblock Plan B.
+        let _ = manager.remove_pending(0);
+        assert_eq!(manager.next_queued_position(), None);
+        assert!(
+            manager.evict_blocking_idle_session(),
+            "blocking idle session from another plan must be evicted"
+        );
+        assert_eq!(connection.idle_transfer_channels(), 0);
+        assert_eq!(connection.active_channels(), 1);
+        assert_eq!(
+            manager.next_queued_position(),
+            Some(0),
+            "Plan B must immediately become Ready after blocking idle session is evicted"
+        );
+
+        // A plan with only a retry_route (no pending/running) must release its idle sessions.
+        let (upload2, _) = open_transfer_session(&connection.handle, TransferDirection::Upload)
+            .await
+            .expect("open second upload session");
+        let (_, lease2) = connection.reserve_transfer_channel();
+        manager.return_idle_session(
+            plan_a,
+            PooledTransferSession::new(
+                Arc::new(TransferSessionSlot::new(upload2)),
+                lease2.into_idle(),
+            ),
+        );
+        manager.retry_routes.insert(
+            TransferId(1003),
+            RetryRoute {
+                target: RetryConnection::Remote {
+                    connection_key: connection.connection_key.clone(),
+                    connection: Arc::downgrade(&connection),
+                },
+                plan_id: plan_a,
+                job: dummy_job(1003, TransferDirection::Upload),
+            },
+        );
+        assert_eq!(connection.idle_transfer_channels(), 1);
+        manager.cleanup_plan_if_idle(plan_a);
+        assert_eq!(
+            connection.idle_transfer_channels(),
+            0,
+            "retry-only plan must not hold open idle SSH channels"
         );
     }
 }
