@@ -177,12 +177,19 @@ pub(crate) struct TransferManager {
     next_transfer_id: Arc<AtomicU64>,
     next_conflict_id: Arc<AtomicU64>,
     planning_plans: HashMap<TransferPlanId, PlanningPlan>,
+    planning_tasks: tokio::task::JoinSet<PlanningFinished>,
+    planning_task_ids: HashMap<tokio::task::Id, TransferPlanId>,
     planning_retries: HashMap<TransferId, StartTransferCommand>,
     pending: VecDeque<QueuedTransfer>,
     pending_per_plan: HashMap<TransferPlanId, usize>,
     pending_roots: HashSet<TransferId>,
     running: HashMap<TransferId, RunningTransfer>,
     running_per_plan: HashMap<TransferPlanId, usize>,
+    /// Supervised running transfer tasks so a panic or unexpected abort always
+    /// reports a `JoinError` with its task ID, reclaiming `running` and
+    /// `running_per_plan` slots and notifying the UI with `TransferFailed`.
+    running_tasks: tokio::task::JoinSet<CompletedTransfer>,
+    running_task_ids: HashMap<tokio::task::Id, TransferId>,
     /// First job a planner emitted for a plan. For folder transfers this is the
     /// directory job that removes and recreates the destination, so it must
     /// finish before any child of that plan starts.
@@ -216,12 +223,16 @@ impl TransferManager {
             next_transfer_id: Arc::new(AtomicU64::new(1)),
             next_conflict_id,
             planning_plans: HashMap::new(),
+            planning_tasks: tokio::task::JoinSet::new(),
+            planning_task_ids: HashMap::new(),
             planning_retries: HashMap::new(),
             pending: VecDeque::new(),
             pending_per_plan: HashMap::new(),
             pending_roots: HashSet::new(),
             running: HashMap::new(),
             running_per_plan: HashMap::new(),
+            running_tasks: tokio::task::JoinSet::new(),
+            running_task_ids: HashMap::new(),
             plan_root_jobs: HashMap::new(),
             plan_children_started: HashSet::new(),
             retry_routes: HashMap::new(),
@@ -233,30 +244,22 @@ impl TransferManager {
     }
 
     pub(crate) async fn run(mut self, request_rx: flume::Receiver<TransferManagerRequest>) {
-        let (complete_tx, complete_rx) = flume::bounded(MAX_CONCURRENT_TRANSFERS * 2);
-        let (planning_tx, planning_rx) = flume::bounded(64);
         loop {
             tokio::select! {
                 request = request_rx.recv_async() => {
                     let Ok(request) = request else {
                         break;
                     };
-                    self.handle_request(request, Some(&planning_tx)).await;
-                    self.start_queued(&complete_tx).await;
+                    self.handle_request(request, true).await;
+                    self.start_queued().await;
                 }
-                finished = planning_rx.recv_async() => {
-                    let Ok(finished) = finished else {
-                        break;
-                    };
-                    self.handle_planning_finished(finished).await;
-                    self.start_queued(&complete_tx).await;
+                Some(finished) = self.planning_tasks.join_next(), if !self.planning_tasks.is_empty() => {
+                    self.handle_planning_join_result(finished).await;
+                    self.start_queued().await;
                 }
-                completed = complete_rx.recv_async() => {
-                    let Ok(completed) = completed else {
-                        break;
-                    };
-                    self.handle_completed(completed);
-                    self.start_queued(&complete_tx).await;
+                Some(completed) = self.running_tasks.join_next(), if !self.running_tasks.is_empty() => {
+                    self.handle_task_join_result(completed).await;
+                    self.start_queued().await;
                 }
             }
         }
@@ -269,14 +272,120 @@ impl TransferManager {
         }
     }
 
-    async fn handle_request(
+    fn spawn_transfer_task<F>(&mut self, transfer_id: TransferId, future: F)
+    where
+        F: std::future::Future<Output = CompletedTransfer> + Send + 'static,
+    {
+        let abort_handle = self.running_tasks.spawn(future);
+        self.running_task_ids.insert(abort_handle.id(), transfer_id);
+    }
+
+    fn spawn_planning_task<F>(&mut self, plan_id: TransferPlanId, future: F)
+    where
+        F: std::future::Future<Output = PlanningFinished> + Send + 'static,
+    {
+        let abort_handle = self.planning_tasks.spawn(future);
+        self.planning_task_ids.insert(abort_handle.id(), plan_id);
+    }
+
+    async fn handle_planning_join_result(
         &mut self,
-        request: TransferManagerRequest,
-        planning_tx: Option<&flume::Sender<PlanningFinished>>,
+        result: Result<PlanningFinished, tokio::task::JoinError>,
     ) {
+        match result {
+            Ok(finished) => {
+                self.planning_task_ids
+                    .retain(|_, &mut pid| pid != finished.plan_id);
+                self.handle_planning_finished(finished).await;
+            }
+            Err(join_error) => {
+                let task_id = join_error.id();
+                let Some(plan_id) = self.planning_task_ids.remove(&task_id) else {
+                    warn!(
+                        task_id = %task_id,
+                        cancelled = join_error.is_cancelled(),
+                        panicked = join_error.is_panic(),
+                        "untracked planning task terminated abnormally"
+                    );
+                    return;
+                };
+                warn!(
+                    plan_id = plan_id.0,
+                    cancelled = join_error.is_cancelled(),
+                    panicked = join_error.is_panic(),
+                    "transfer planning task terminated abnormally; cleaning up plan state"
+                );
+                self.handle_planning_finished(PlanningFinished {
+                    plan_id,
+                    outcome: PlanningOutcome::Failed,
+                })
+                .await;
+            }
+        }
+    }
+
+    async fn handle_task_join_result(
+        &mut self,
+        result: Result<CompletedTransfer, tokio::task::JoinError>,
+    ) {
+        match result {
+            Ok(completed) => {
+                self.running_task_ids
+                    .retain(|_, &mut tid| tid != completed.transfer_id);
+                self.handle_completed(completed);
+            }
+            Err(join_error) => {
+                let task_id = join_error.id();
+                let Some(transfer_id) = self.running_task_ids.remove(&task_id) else {
+                    warn!(
+                        task_id = %task_id,
+                        cancelled = join_error.is_cancelled(),
+                        panicked = join_error.is_panic(),
+                        "untracked transfer task terminated abnormally"
+                    );
+                    return;
+                };
+                warn!(
+                    transfer_id = transfer_id.0,
+                    cancelled = join_error.is_cancelled(),
+                    panicked = join_error.is_panic(),
+                    "transfer task terminated abnormally; reclaiming concurrency slot"
+                );
+                let error = UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Transfer Interrupted Unexpectedly",
+                    "This transfer stopped due to an unexpected internal error. Try again.",
+                )
+                .with_retryable(false);
+                if let Err(send_error) = self
+                    .event_tx
+                    .send_async(AppEvent::TransferFailed(TransferFailure {
+                        transfer_id,
+                        error,
+                    }))
+                    .await
+                {
+                    warn!(
+                        error = %send_error,
+                        transfer_id = transfer_id.0,
+                        "abnormal transfer failure event dropped"
+                    );
+                }
+                self.handle_completed(CompletedTransfer {
+                    transfer_id,
+                    retry_route: None,
+                    auto_requeue: None,
+                    trimmed_channel_cap: None,
+                    reusable_sessions: Vec::new(),
+                });
+            }
+        }
+    }
+
+    async fn handle_request(&mut self, request: TransferManagerRequest, spawn_planning: bool) {
         match request {
             TransferManagerRequest::Start(command) => {
-                self.start_transfer(*command, planning_tx).await;
+                self.start_transfer(*command, spawn_planning).await;
             }
             TransferManagerRequest::Cancel {
                 transfer_id,
@@ -320,7 +429,7 @@ impl TransferManager {
             }
             TransferManagerRequest::Retry { transfer_id } => {
                 if let Some(command) = self.planning_retries.remove(&transfer_id) {
-                    self.start_transfer(command, planning_tx).await;
+                    self.start_transfer(command, spawn_planning).await;
                     return;
                 }
                 if let Some(route) = self.retry_routes.remove(&transfer_id) {
@@ -437,11 +546,7 @@ impl TransferManager {
         }
     }
 
-    async fn start_transfer(
-        &mut self,
-        command: StartTransferCommand,
-        planning_tx: Option<&flume::Sender<PlanningFinished>>,
-    ) {
+    async fn start_transfer(&mut self, command: StartTransferCommand, spawn_planning: bool) {
         let direction = command.direction;
         let is_local_only = direction == TransferDirection::LocalCopy;
         let is_remote_transfer = direction == TransferDirection::RemoteTransfer;
@@ -502,9 +607,9 @@ impl TransferManager {
             },
         );
 
-        let Some(planning_tx) = planning_tx.cloned() else {
+        if !spawn_planning {
             return;
-        };
+        }
         let event_tx = self.event_tx.clone();
         let next_transfer_id = self.next_transfer_id.clone();
         let cancel_after_task = planning_cancel.clone();
@@ -585,7 +690,7 @@ impl TransferManager {
             }
         };
 
-        std::mem::drop(tokio::spawn(async move {
+        self.spawn_planning_task(plan_id, async move {
             let outcome = match planning_task.await {
                 Ok(Some(jobs)) => {
                     if cancel_after_task.is_cancelled() {
@@ -659,17 +764,8 @@ impl TransferManager {
                     }
                 }
             };
-            if let Err(error) = planning_tx
-                .send_async(PlanningFinished { plan_id, outcome })
-                .await
-            {
-                warn!(
-                    error = %error,
-                    plan_id = plan_id.0,
-                    "transfer planning completion could not reach transfer manager"
-                );
-            }
-        }));
+            PlanningFinished { plan_id, outcome }
+        });
     }
 
     async fn handle_planning_finished(&mut self, finished: PlanningFinished) {
@@ -1276,7 +1372,7 @@ impl TransferManager {
         }
     }
 
-    async fn start_queued(&mut self, complete_tx: &flume::Sender<CompletedTransfer>) {
+    async fn start_queued(&mut self) {
         self.fail_unsatisfiable_pending().await;
         while self.running.len() < MAX_CONCURRENT_TRANSFERS {
             let Some(position) = self.next_queued_position() else {
@@ -1309,7 +1405,6 @@ impl TransferManager {
             );
             *self.running_per_plan.entry(queued.plan_id).or_insert(0) += 1;
             let event_tx = self.event_tx.clone();
-            let complete_tx = complete_tx.clone();
             let conflict_context = TransferConflictContext {
                 waiters: self.conflict_waiters.clone(),
                 next_id: self.next_conflict_id.clone(),
@@ -1321,7 +1416,7 @@ impl TransferManager {
             let facts = self.plan_facts.entry(plan_id).or_default().clone();
             match queued.target {
                 TransferTarget::LocalOnly => {
-                    std::mem::drop(tokio::spawn(async move {
+                    self.spawn_transfer_task(transfer_id, async move {
                         let outcome = run_local_copy_job(
                             job,
                             plan_id,
@@ -1332,7 +1427,7 @@ impl TransferManager {
                             may_clear_destination,
                         )
                         .await;
-                        let completed = match outcome {
+                        match outcome {
                             TransferJobOutcome::Failed { error } => {
                                 let retryable = error.retryable;
                                 if let Err(send_error) = event_tx
@@ -1365,11 +1460,8 @@ impl TransferManager {
                                     reusable_sessions: Vec::new(),
                                 }
                             }
-                        };
-                        if let Err(error) = complete_tx.send_async(completed).await {
-                            warn!(error = %error, "local copy completion bookkeeping dropped");
                         }
-                    }));
+                    });
                 }
                 TransferTarget::Remote(connection) => {
                     let connection_key = connection.host_port_string.clone();
@@ -1386,7 +1478,7 @@ impl TransferManager {
                                 (None, active_at_start, lease)
                             }
                         };
-                    std::mem::drop(tokio::spawn(async move {
+                    self.spawn_transfer_task(transfer_id, async move {
                         // Opening a transfer channel costs several round trips (channel
                         // open, subsystem, SFTP init, limits). Awaiting it here would
                         // serialize every start behind the previous one and cap
@@ -1409,7 +1501,7 @@ impl TransferManager {
                                 }
                                 Err(error) => {
                                     std::mem::drop(channel_lease);
-                                    let completed = finish_failed_transfer(
+                                    return finish_failed_transfer(
                                         &event_tx,
                                         &retry_connection,
                                         plan_id,
@@ -1420,14 +1512,6 @@ impl TransferManager {
                                         error,
                                     )
                                     .await;
-                                    if let Err(send_error) = complete_tx.send_async(completed).await
-                                    {
-                                        warn!(
-                                            error = %send_error,
-                                            "transfer completion bookkeeping dropped"
-                                        );
-                                    }
-                                    return;
                                 }
                             },
                         };
@@ -1442,7 +1526,7 @@ impl TransferManager {
                             may_clear_destination,
                         )
                         .await;
-                        let completed = match outcome {
+                        match outcome {
                             TransferJobOutcome::Failed { error } => {
                                 std::mem::drop(transfer_session);
                                 std::mem::drop(channel_lease);
@@ -1491,11 +1575,8 @@ impl TransferManager {
                                     reusable_sessions,
                                 }
                             }
-                        };
-                        if let Err(error) = complete_tx.send_async(completed).await {
-                            warn!(error = %error, "transfer completion bookkeeping dropped");
                         }
-                    }));
+                    });
                 }
                 TransferTarget::DualRemote {
                     source,
@@ -1572,7 +1653,7 @@ impl TransferManager {
                             src_slot, dst_slot, src_active, dst_active, src_lease, dst_lease,
                         )
                     };
-                    std::mem::drop(tokio::spawn(async move {
+                    self.spawn_transfer_task(transfer_id, async move {
                         let source_session = match idle_source_slot {
                             Some(session) => session,
                             None => match open_transfer_session(
@@ -1596,7 +1677,7 @@ impl TransferManager {
                                     std::mem::drop(idle_dest_slot);
                                     std::mem::drop(source_lease);
                                     std::mem::drop(dest_lease);
-                                    let completed = finish_failed_dual_transfer(
+                                    return finish_failed_dual_transfer(
                                         &event_tx,
                                         &source,
                                         &destination,
@@ -1609,14 +1690,6 @@ impl TransferManager {
                                         error,
                                     )
                                     .await;
-                                    if let Err(send_error) = complete_tx.send_async(completed).await
-                                    {
-                                        warn!(
-                                            error = %send_error,
-                                            "dual-remote transfer completion bookkeeping dropped"
-                                        );
-                                    }
-                                    return;
                                 }
                             },
                         };
@@ -1640,7 +1713,7 @@ impl TransferManager {
                                     std::mem::drop(source_session);
                                     std::mem::drop(source_lease);
                                     std::mem::drop(dest_lease);
-                                    let completed = finish_failed_dual_transfer(
+                                    return finish_failed_dual_transfer(
                                         &event_tx,
                                         &source,
                                         &destination,
@@ -1653,14 +1726,6 @@ impl TransferManager {
                                         error,
                                     )
                                     .await;
-                                    if let Err(send_error) = complete_tx.send_async(completed).await
-                                    {
-                                        warn!(
-                                            error = %send_error,
-                                            "dual-remote transfer completion bookkeeping dropped"
-                                        );
-                                    }
-                                    return;
                                 }
                             },
                         };
@@ -1676,7 +1741,7 @@ impl TransferManager {
                             same_server,
                         )
                         .await;
-                        let completed = match outcome {
+                        match outcome {
                             TransferJobOutcome::Failed { error } => {
                                 std::mem::drop(source_session);
                                 std::mem::drop(dest_session);
@@ -1745,14 +1810,8 @@ impl TransferManager {
                                     reusable_sessions,
                                 }
                             }
-                        };
-                        if let Err(error) = complete_tx.send_async(completed).await {
-                            warn!(
-                                error = %error,
-                                "dual-remote transfer completion bookkeeping dropped"
-                            );
                         }
-                    }));
+                    });
                 }
             }
         }
@@ -2093,7 +2152,7 @@ mod tests {
         }
 
         async fn handle_test_request(&mut self, request: TransferManagerRequest) {
-            self.handle_request(request, None).await;
+            self.handle_request(request, false).await;
         }
     }
 
@@ -4026,7 +4085,6 @@ mod tests {
         connection.cap_transfer_concurrency(2);
 
         let (event_tx, event_rx) = flume::bounded(64);
-        let (complete_tx, complete_rx) = flume::bounded(16);
         let cm = Arc::new(ConnectionManager::new());
         let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
 
@@ -4054,7 +4112,7 @@ mod tests {
             )
             .await;
 
-        manager.start_queued(&complete_tx).await;
+        manager.start_queued().await;
         assert!(
             manager.pending.is_empty(),
             "unsatisfiable DualRemote job must be drained immediately instead of wedging"
@@ -4079,16 +4137,18 @@ mod tests {
                 TransferManagerRequest::Retry {
                     transfer_id: TransferId(501),
                 },
-                None,
+                false,
             )
             .await;
-        manager.start_queued(&complete_tx).await;
-        let completed =
-            tokio::time::timeout(std::time::Duration::from_secs(10), complete_rx.recv_async())
-                .await
-                .expect("retried dual-remote job should finish")
-                .expect("completion channel open");
-        manager.handle_completed(completed);
+        manager.start_queued().await;
+        let join_result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            manager.running_tasks.join_next(),
+        )
+        .await
+        .expect("retried dual-remote job should finish")
+        .expect("join set should yield completed task");
+        manager.handle_task_join_result(join_result).await;
 
         let mut completed_seen = false;
         while let Ok(event) = event_rx.try_recv() {
@@ -4238,5 +4298,306 @@ mod tests {
             0,
             "retry-only plan must not hold open idle SSH channels"
         );
+    }
+
+    #[tokio::test]
+    async fn panicking_transfer_jobs_reclaim_slots_emit_failure_and_allow_subsequent_jobs_to_run() {
+        let root = unique_local_copy_dir("panic-slot-reclaim");
+        let src_file = root.join("after-panic-src.txt");
+        let dst_file = root.join("after-panic-dst.txt");
+        std::fs::write(&src_file, b"recovered-after-panics").expect("write src");
+
+        let (event_tx, event_rx) = flume::bounded(128);
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
+
+        let plan_id = TransferPlanId(777);
+        manager
+            .plan_policies
+            .lock()
+            .expect("lock plan_policies")
+            .insert(plan_id, ConflictPolicy::OverwriteAll);
+
+        // Trigger more panics than both MAX_CONCURRENT_PER_PLAN (8) and
+        // MAX_CONCURRENT_TRANSFERS (12). Without JoinSet supervision this would
+        // permanently wedge the scheduler.
+        let total_panics = MAX_CONCURRENT_TRANSFERS + 2;
+        for index in 1..=total_panics {
+            let transfer_id = TransferId(9000 + index as u64);
+            manager.running.insert(
+                transfer_id,
+                RunningTransfer {
+                    plan_id,
+                    cancel: CancellationToken::new(),
+                },
+            );
+            *manager.running_per_plan.entry(plan_id).or_insert(0) += 1;
+            manager.spawn_transfer_task(transfer_id, async move {
+                panic!("simulated transfer worker panic #{index}");
+            });
+            let join_result = manager
+                .running_tasks
+                .join_next()
+                .await
+                .expect("join set should yield panicked task");
+            manager.handle_task_join_result(join_result).await;
+        }
+
+        assert!(
+            manager.running.is_empty(),
+            "all running slots must be reclaimed after panics"
+        );
+        assert!(
+            manager.running_per_plan.is_empty(),
+            "all per-plan running counters must return to zero"
+        );
+        assert!(
+            manager.running_task_ids.is_empty(),
+            "task id map must be empty after draining panics"
+        );
+        assert!(
+            !manager
+                .plan_policies
+                .lock()
+                .expect("lock plan_policies")
+                .contains_key(&plan_id),
+            "idle plan policy must be cleaned up after final panicked task exits"
+        );
+
+        let mut failed_ids = HashSet::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let AppEvent::TransferFailed(failure) = event {
+                assert_eq!(failure.error.title, "Transfer Interrupted Unexpectedly");
+                assert!(!failure.error.retryable);
+                failed_ids.insert(failure.transfer_id);
+            }
+        }
+        assert_eq!(
+            failed_ids.len(),
+            total_panics,
+            "every panicked job must emit TransferFailed"
+        );
+
+        // Verify subsequent normal offline LocalCopy job schedules and completes cleanly.
+        let followup_job = TransferJob {
+            id: TransferId(9999),
+            direction: TransferDirection::LocalCopy,
+            source: TransferEndpoint::Local(LocalPath::new(src_file.display().to_string())),
+            destination: TransferEndpoint::Local(LocalPath::new(dst_file.display().to_string())),
+            state: TransferState::Queued,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+            warnings: Vec::new(),
+            created_at: Timestamp::from_secs_since_epoch(1),
+        };
+        manager.push_pending(QueuedTransfer {
+            target: TransferTarget::LocalOnly,
+            plan_id: TransferPlanId(778),
+            job: followup_job,
+            backoff_retries: 0,
+        });
+        manager.start_queued().await;
+        let join_result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            manager.running_tasks.join_next(),
+        )
+        .await
+        .expect("follow-up transfer should finish")
+        .expect("join set should yield follow-up task");
+        manager.handle_task_join_result(join_result).await;
+
+        assert!(manager.running.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&dst_file).expect("read dst"),
+            "recovered-after-panics"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn panicking_root_job_does_not_deadlock_plan_children_or_leak_plan_state() {
+        let root = unique_local_copy_dir("panic-root-unblock");
+        let child_src = root.join("child-src.txt");
+        let child_dst = root.join("child-dst.txt");
+        std::fs::write(&child_src, b"child-payload").expect("write child src");
+
+        let (event_tx, event_rx) = flume::bounded(64);
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
+
+        let plan_id = TransferPlanId(888);
+        let root_id = TransferId(8801);
+        let child_id = TransferId(8802);
+
+        manager.plan_root_jobs.insert(plan_id, root_id);
+        let child_job = TransferJob {
+            id: child_id,
+            direction: TransferDirection::LocalCopy,
+            source: TransferEndpoint::Local(LocalPath::new(child_src.display().to_string())),
+            destination: TransferEndpoint::Local(LocalPath::new(child_dst.display().to_string())),
+            state: TransferState::Queued,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+            warnings: Vec::new(),
+            created_at: Timestamp::from_secs_since_epoch(1),
+        };
+        manager.push_pending(QueuedTransfer {
+            target: TransferTarget::LocalOnly,
+            plan_id,
+            job: child_job,
+            backoff_retries: 0,
+        });
+
+        // Simulate the root job running and panicking.
+        manager.running.insert(
+            root_id,
+            RunningTransfer {
+                plan_id,
+                cancel: CancellationToken::new(),
+            },
+        );
+        manager.running_per_plan.insert(plan_id, 1);
+        assert_eq!(
+            manager.next_queued_position(),
+            None,
+            "child must wait while plan root is running"
+        );
+        manager.spawn_transfer_task(root_id, async move {
+            panic!("simulated root job panic");
+        });
+
+        let join_result = manager
+            .running_tasks
+            .join_next()
+            .await
+            .expect("join set should yield panicked root");
+        manager.handle_task_join_result(join_result).await;
+
+        assert!(
+            !manager.running.contains_key(&root_id),
+            "panicked root job must be removed from running"
+        );
+        assert_eq!(
+            manager.next_queued_position(),
+            Some(0),
+            "queued child must no longer be deadlocked after root panic"
+        );
+
+        let mut root_failed = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(
+                event,
+                AppEvent::TransferFailed(ref f) if f.transfer_id == root_id
+            ) {
+                root_failed = true;
+            }
+        }
+        assert!(root_failed, "panicked root job must emit TransferFailed");
+
+        // Now start and complete the unblocked child job.
+        manager.start_queued().await;
+        let child_join = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            manager.running_tasks.join_next(),
+        )
+        .await
+        .expect("child job should finish")
+        .expect("join set should yield child");
+        manager.handle_task_join_result(child_join).await;
+
+        assert!(manager.running.is_empty());
+        assert!(manager.running_per_plan.is_empty());
+        assert!(!manager.plan_root_jobs.contains_key(&plan_id));
+        assert_eq!(
+            std::fs::read_to_string(&child_dst).expect("read child dst"),
+            "child-payload"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn panicking_planning_task_cleans_up_planning_plans_entry() {
+        let (event_tx, _event_rx) = flume::bounded(32);
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
+
+        let plan_id = TransferPlanId(889);
+        manager.planning_plans.insert(
+            plan_id,
+            PlanningPlan {
+                root_job_id: TransferId(8890),
+                cancel: CancellationToken::new(),
+                cancelled_children: HashSet::new(),
+                retry_command: dummy_start_command(),
+            },
+        );
+        manager.spawn_planning_task(plan_id, async move {
+            panic!("simulated planning task panic");
+        });
+
+        let join_result = manager
+            .planning_tasks
+            .join_next()
+            .await
+            .expect("join set should yield panicked planning task");
+        manager.handle_planning_join_result(join_result).await;
+
+        assert!(
+            !manager.planning_plans.contains_key(&plan_id),
+            "panicked planning task must clean up planning_plans"
+        );
+        assert!(manager.planning_task_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn panicking_transfer_task_with_channel_lease_releases_connection_channels() {
+        let Some(server) = SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let connection = connect_test_server(&server).await;
+        let (event_tx, event_rx) = flume::bounded(32);
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
+
+        let plan_id = TransferPlanId(890);
+        let transfer_id = TransferId(8901);
+        manager.running.insert(
+            transfer_id,
+            RunningTransfer {
+                plan_id,
+                cancel: CancellationToken::new(),
+            },
+        );
+        manager.running_per_plan.insert(plan_id, 1);
+
+        let (_, lease) = connection.reserve_transfer_channel();
+        assert_eq!(connection.active_channels(), 1);
+        assert_eq!(connection.active_transfer_channels(), 1);
+
+        manager.spawn_transfer_task(transfer_id, async move {
+            let _lease = lease;
+            panic!("simulated worker panic while holding channel lease");
+        });
+
+        let join_result = manager
+            .running_tasks
+            .join_next()
+            .await
+            .expect("join set should yield panicked task");
+        manager.handle_task_join_result(join_result).await;
+
+        assert!(manager.running.is_empty());
+        assert!(manager.running_per_plan.is_empty());
+        assert_eq!(
+            connection.active_channels(),
+            0,
+            "channel lease must be released via RAII when transfer task panics"
+        );
+        assert_eq!(connection.active_transfer_channels(), 0);
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(AppEvent::TransferFailed(failure)) if failure.transfer_id == transfer_id
+        ));
     }
 }
