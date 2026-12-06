@@ -4,10 +4,22 @@ use std::sync::Mutex;
 use macsftp_core::{KeyboardInteractiveRequestId, KeyboardInteractiveResponse, TabId};
 use tokio::sync::oneshot;
 
+/// Resolution delivered to a waiting keyboard-interactive authentication round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyboardInteractiveResolution {
+    Response(KeyboardInteractiveResponse),
+    /// Explicit user cancellation, prompt timeout, or runtime shutdown.
+    Cancelled,
+    /// The tab that owned this prompt closed, disconnected, or started a newer
+    /// session epoch. Surviving pooled followers may re-initiate the handshake
+    /// as the new leader.
+    OwnerCancelled,
+}
+
 pub struct KeyboardInteractiveRegistryEntry {
     pub tab_id: TabId,
     pub session_epoch: u64,
-    pub responder: oneshot::Sender<Option<KeyboardInteractiveResponse>>,
+    pub responder: oneshot::Sender<KeyboardInteractiveResolution>,
 }
 
 #[derive(Default)]
@@ -29,10 +41,20 @@ impl KeyboardInteractiveRegistry {
     }
 
     pub fn resolve(&self, response: KeyboardInteractiveResponse) -> bool {
-        let entry = self.lock().remove(&response.request_id);
+        let request_id = response.request_id;
+        let entry = self.lock().remove(&request_id);
         match entry {
             Some(entry) => {
-                let _send_result = entry.responder.send(Some(response));
+                if entry
+                    .responder
+                    .send(KeyboardInteractiveResolution::Response(response))
+                    .is_err()
+                {
+                    tracing::debug!(
+                        request_id = request_id.0,
+                        "keyboard-interactive response receiver dropped"
+                    );
+                }
                 true
             }
             None => false,
@@ -43,7 +65,16 @@ impl KeyboardInteractiveRegistry {
         let entry = self.lock().remove(&request_id);
         match entry {
             Some(entry) => {
-                let _send_result = entry.responder.send(None);
+                if entry
+                    .responder
+                    .send(KeyboardInteractiveResolution::Cancelled)
+                    .is_err()
+                {
+                    tracing::debug!(
+                        request_id = request_id.0,
+                        "keyboard-interactive cancel receiver dropped"
+                    );
+                }
                 true
             }
             None => false,
@@ -51,22 +82,32 @@ impl KeyboardInteractiveRegistry {
     }
 
     pub fn reject_stale(&self, tab_id: TabId, current_epoch: u64) -> usize {
-        self.reject_where(|entry| entry.tab_id == tab_id && entry.session_epoch != current_epoch)
+        self.reject_where(
+            |entry| entry.tab_id == tab_id && entry.session_epoch != current_epoch,
+            KeyboardInteractiveResolution::OwnerCancelled,
+        )
     }
 
     pub fn reject_all_for_tab(&self, tab_id: TabId) -> usize {
-        self.reject_where(|entry| entry.tab_id == tab_id)
+        self.reject_where(
+            |entry| entry.tab_id == tab_id,
+            KeyboardInteractiveResolution::OwnerCancelled,
+        )
     }
 
     pub fn reject_all(&self) {
-        self.reject_where(|_| true);
+        self.reject_where(|_| true, KeyboardInteractiveResolution::Cancelled);
     }
 
     pub fn pending_count(&self) -> usize {
         self.lock().len()
     }
 
-    fn reject_where(&self, predicate: impl Fn(&KeyboardInteractiveRegistryEntry) -> bool) -> usize {
+    fn reject_where(
+        &self,
+        predicate: impl Fn(&KeyboardInteractiveRegistryEntry) -> bool,
+        resolution: KeyboardInteractiveResolution,
+    ) -> usize {
         let mut requests = self.lock();
         let ids = requests
             .iter()
@@ -74,8 +115,13 @@ impl KeyboardInteractiveRegistry {
             .collect::<Vec<_>>();
         let count = ids.len();
         for id in ids {
-            if let Some(entry) = requests.remove(&id) {
-                let _send_result = entry.responder.send(None);
+            if let Some(entry) = requests.remove(&id)
+                && entry.responder.send(resolution.clone()).is_err()
+            {
+                tracing::debug!(
+                    request_id = id.0,
+                    "keyboard-interactive reject receiver dropped"
+                );
             }
         }
         count
@@ -124,16 +170,21 @@ mod tests {
             request_id,
             responses: vec!["answer".into()],
         }));
-        let response = receiver
+        let resolution = receiver
             .await
-            .expect("registered keyboard-interactive receiver remains live")
-            .expect("resolve sends a response");
-        assert_eq!(response.responses, vec!["answer"]);
+            .expect("registered keyboard-interactive receiver remains live");
+        assert_eq!(
+            resolution,
+            KeyboardInteractiveResolution::Response(KeyboardInteractiveResponse {
+                request_id,
+                responses: vec!["answer".into()],
+            })
+        );
         assert!(!registry.cancel(request_id));
     }
 
     #[tokio::test]
-    async fn reconnect_expires_only_stale_rounds() {
+    async fn reconnect_expires_only_stale_rounds_as_owner_cancelled() {
         let registry = KeyboardInteractiveRegistry::new();
         let mut receivers = Vec::new();
         for (id, tab_id, epoch) in [(1, 1, 1), (2, 1, 2), (3, 2, 1)] {
@@ -150,13 +201,24 @@ mod tests {
         }
 
         assert_eq!(registry.reject_stale(TabId(1), 2), 1);
-        assert!(
-            receivers
-                .remove(0)
-                .await
-                .expect("stale receiver wakes")
-                .is_none()
+        assert_eq!(
+            receivers.remove(0).await.expect("stale receiver wakes"),
+            KeyboardInteractiveResolution::OwnerCancelled
         );
         assert_eq!(registry.pending_count(), 2);
+
+        // Explicit cancel must distinguish from OwnerCancelled.
+        assert!(registry.cancel(KeyboardInteractiveRequestId(2)));
+        assert_eq!(
+            receivers.remove(0).await.expect("cancelled receiver wakes"),
+            KeyboardInteractiveResolution::Cancelled
+        );
+
+        // Tab close yields OwnerCancelled.
+        assert_eq!(registry.reject_all_for_tab(TabId(2)), 1);
+        assert_eq!(
+            receivers.remove(0).await.expect("closed-tab receiver wakes"),
+            KeyboardInteractiveResolution::OwnerCancelled
+        );
     }
 }

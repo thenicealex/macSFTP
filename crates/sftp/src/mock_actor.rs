@@ -116,7 +116,7 @@ impl MockRemoteSessionActor {
         tokio::select! {
             decision = decision_rx => {
                 match decision {
-                    Ok(TrustDecision::TrustAndSave) => {
+                    Ok(crate::TrustResolution::Decision(TrustDecision::TrustAndSave)) => {
                         if let Err(error) = self
                             .event_tx
                             .send_async(AppEvent::TabConnected(RemoteScoped::new(
@@ -131,7 +131,10 @@ impl MockRemoteSessionActor {
                             tracing::warn!(error = %error, "mock actor event channel closed");
                         }
                     }
-                    Ok(TrustDecision::Reject) | Ok(TrustDecision::RequestExpired) => {
+                    Ok(crate::TrustResolution::Decision(
+                        TrustDecision::Reject | TrustDecision::RequestExpired,
+                    ))
+                    | Ok(crate::TrustResolution::OwnerCancelled) => {
                         if let Err(error) = self
                             .event_tx
                             .send_async(AppEvent::TabDisconnected(RemoteScoped::new(

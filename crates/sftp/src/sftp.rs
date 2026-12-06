@@ -13,7 +13,9 @@ mod transfer_manager;
 mod transfer_planner;
 mod trust;
 
-pub use keyboard_interactive::{KeyboardInteractiveRegistry, KeyboardInteractiveRegistryEntry};
+pub use keyboard_interactive::{
+    KeyboardInteractiveRegistry, KeyboardInteractiveRegistryEntry, KeyboardInteractiveResolution,
+};
 pub use known_hosts::{
     HostKeyCheckResult, KnownHostsStore, fingerprint_sha256, host_pattern, key_algorithm,
 };
@@ -22,4 +24,4 @@ pub use runtime::{
     test_event_channel,
 };
 pub use session_actor::{HostTrustConfig, RemoteSessionActor, RemoteSessionRequest};
-pub use trust::{TrustRegistry, TrustRegistryEntry};
+pub use trust::{TrustRegistry, TrustRegistryEntry, TrustResolution};

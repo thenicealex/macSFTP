@@ -4,6 +4,17 @@ use std::sync::Mutex;
 use macsftp_core::{TabId, TrustDecision, TrustRequestId};
 use tokio::sync::oneshot;
 
+/// Resolution delivered to a waiting host-key trust prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustResolution {
+    /// Explicit user decision (`TrustAndSave`, `Reject`) or prompt timeout (`RequestExpired`).
+    Decision(TrustDecision),
+    /// The tab that owned this prompt closed, disconnected, or started a newer
+    /// session epoch. Surviving pooled followers may re-initiate the handshake
+    /// as the new leader with a fresh prompt bound to their own scope.
+    OwnerCancelled,
+}
+
 /// A pending trust request entry in the [`TrustRegistry`].
 ///
 /// The `responder` is the oneshot sender that the mock actor (or real
@@ -14,7 +25,7 @@ use tokio::sync::oneshot;
 pub struct TrustRegistryEntry {
     pub tab_id: TabId,
     pub session_epoch: u64,
-    pub responder: oneshot::Sender<TrustDecision>,
+    pub responder: oneshot::Sender<TrustResolution>,
 }
 
 /// Registry of pending host key trust requests.
@@ -66,7 +77,9 @@ impl TrustRegistry {
                 // send() fails if the receiver was already dropped
                 // (actor cancelled). That's fine — the decision is
                 // just lost, which is the correct behavior.
-                let _ = entry.responder.send(decision);
+                if entry.responder.send(TrustResolution::Decision(decision)).is_err() {
+                    tracing::debug!(request_id = request_id.0, "trust decision receiver dropped");
+                }
                 true
             }
             None => false,
@@ -89,8 +102,10 @@ impl TrustRegistry {
 
         let count = stale_ids.len();
         for id in stale_ids {
-            if let Some(entry) = requests.remove(&id) {
-                let _ = entry.responder.send(TrustDecision::RequestExpired);
+            if let Some(entry) = requests.remove(&id)
+                && entry.responder.send(TrustResolution::OwnerCancelled).is_err()
+            {
+                tracing::debug!(request_id = id.0, "stale trust receiver already dropped");
             }
         }
         count
@@ -109,8 +124,10 @@ impl TrustRegistry {
 
         let count = tab_ids.len();
         for id in tab_ids {
-            if let Some(entry) = requests.remove(&id) {
-                let _ = entry.responder.send(TrustDecision::RequestExpired);
+            if let Some(entry) = requests.remove(&id)
+                && entry.responder.send(TrustResolution::OwnerCancelled).is_err()
+            {
+                tracing::debug!(request_id = id.0, "tab trust receiver already dropped");
             }
         }
         count
@@ -120,8 +137,14 @@ impl TrustRegistry {
     /// shutdown so no actor hangs waiting for a user decision.
     pub fn reject_all(&self) {
         let mut requests = self.lock();
-        for (_, entry) in requests.drain() {
-            let _ = entry.responder.send(TrustDecision::RequestExpired);
+        for (id, entry) in requests.drain() {
+            if entry
+                .responder
+                .send(TrustResolution::Decision(TrustDecision::RequestExpired))
+                .is_err()
+            {
+                tracing::debug!(request_id = id.0, "shutdown trust receiver already dropped");
+            }
         }
     }
 
@@ -151,7 +174,10 @@ impl std::fmt::Debug for TrustRegistry {
 mod tests {
     use super::*;
 
-    fn entry(tab_id: u64, epoch: u64) -> (TrustRegistryEntry, oneshot::Receiver<TrustDecision>) {
+    fn entry(
+        tab_id: u64,
+        epoch: u64,
+    ) -> (TrustRegistryEntry, oneshot::Receiver<TrustResolution>) {
         let (tx, rx) = oneshot::channel();
         (
             TrustRegistryEntry {
@@ -176,7 +202,7 @@ mod tests {
         assert_eq!(registry.pending_count(), 0);
 
         let decision = rx.blocking_recv().expect("decision should be received");
-        assert_eq!(decision, TrustDecision::TrustAndSave);
+        assert_eq!(decision, TrustResolution::Decision(TrustDecision::TrustAndSave));
     }
 
     #[test]
@@ -206,9 +232,9 @@ mod tests {
         let rejected = registry.reject_stale(TabId(1), 2);
         assert_eq!(rejected, 1, "only the old epoch request should be rejected");
 
-        // Old request receives RequestExpired.
+        // Old request receives OwnerCancelled.
         let old_decision = old_rx.blocking_recv().expect("old request should receive");
-        assert_eq!(old_decision, TrustDecision::RequestExpired);
+        assert_eq!(old_decision, TrustResolution::OwnerCancelled);
 
         // Current request is still pending.
         assert_eq!(registry.pending_count(), 1);
@@ -219,7 +245,10 @@ mod tests {
         let current_decision = current_rx
             .blocking_recv()
             .expect("current request should receive");
-        assert_eq!(current_decision, TrustDecision::TrustAndSave);
+        assert_eq!(
+            current_decision,
+            TrustResolution::Decision(TrustDecision::TrustAndSave)
+        );
     }
 
     #[test]
@@ -238,10 +267,16 @@ mod tests {
         assert_eq!(rejected, 2, "both requests for tab 1 should be rejected");
         assert_eq!(registry.pending_count(), 1, "tab 2 request should remain");
 
-        rx1.blocking_recv()
-            .expect("rx1 should receive RequestExpired");
-        rx2.blocking_recv()
-            .expect("rx2 should receive RequestExpired");
+        assert_eq!(
+            rx1.blocking_recv()
+                .expect("rx1 should receive OwnerCancelled"),
+            TrustResolution::OwnerCancelled
+        );
+        assert_eq!(
+            rx2.blocking_recv()
+                .expect("rx2 should receive OwnerCancelled"),
+            TrustResolution::OwnerCancelled
+        );
     }
 
     #[test]
@@ -255,8 +290,14 @@ mod tests {
         registry.reject_all();
         assert_eq!(registry.pending_count(), 0);
 
-        rx1.blocking_recv().expect("rx1 should receive");
-        rx2.blocking_recv().expect("rx2 should receive");
+        assert_eq!(
+            rx1.blocking_recv().expect("rx1 should receive"),
+            TrustResolution::Decision(TrustDecision::RequestExpired)
+        );
+        assert_eq!(
+            rx2.blocking_recv().expect("rx2 should receive"),
+            TrustResolution::Decision(TrustDecision::RequestExpired)
+        );
     }
 
     #[test]

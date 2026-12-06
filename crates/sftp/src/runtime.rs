@@ -662,11 +662,50 @@ async fn command_dispatch_loop(
                         let cancel_clone = cancel.clone();
                         let host_clone = cmd.settings.host.clone();
                         let port = cmd.settings.port;
+                        let connection_manager_clone = connection_manager.clone();
+                        let settings_clone = cmd.settings.clone();
+                        let pool_identity_clone = cmd.pool_identity.clone();
+                        let store_clone = store.clone();
+                        let trust_config_clone = trust_config.clone();
+                        let trust_registry_clone = trust_registry.clone();
 
                         let join = tokio::spawn(async move {
-                            let connection_result = tokio::select! {
-                                _ = cancel_clone.cancelled() => return,
-                                result = receiver.recv() => result,
+                            const MAX_LEADER_HANDOFF_RETRIES: usize = 8;
+                            let mut handoff_retries: usize = 0;
+                            let connection_result = loop {
+                                let result = tokio::select! {
+                                    _ = cancel_clone.cancelled() => return,
+                                    result = receiver.recv() => result,
+                                };
+                                match result {
+                                    Ok(Err(
+                                        crate::physical_connection::ConnectFailure::LeaderCancelled,
+                                    )) if !cancel_clone.is_cancelled()
+                                        && handoff_retries < MAX_LEADER_HANDOFF_RETRIES =>
+                                    {
+                                        handoff_retries += 1;
+                                        info!(
+                                            target: "macsftp_sftp::connection",
+                                            host = host_clone.as_str(),
+                                            port,
+                                            tab_id = scope.tab_id.0,
+                                            session_id = scope.session_id.0,
+                                            session_epoch = scope.session_epoch,
+                                            handoff_retry = handoff_retries,
+                                            "pooled handshake leader closed; retrying as new leader candidate"
+                                        );
+                                        receiver = connection_manager_clone.get_or_connect(
+                                            &settings_clone,
+                                            &pool_identity_clone,
+                                            &scope,
+                                            store_clone.clone(),
+                                            trust_config_clone.clone(),
+                                            trust_registry_clone.clone(),
+                                            event_tx_clone.clone(),
+                                        );
+                                    }
+                                    other => break other,
+                                }
                             };
                             match connection_result {
                                 Ok(Ok(shared_connection)) => {
@@ -2883,11 +2922,18 @@ mod tests {
                 },
             ))
             .expect("response command enters bounded runtime queue");
-        let response = receiver
+        let resolution = receiver
             .blocking_recv()
-            .expect("runtime wakes registered response receiver")
-            .expect("response is not cancellation");
-        assert_eq!(response.responses, vec!["secret-answer"]);
+            .expect("runtime wakes registered response receiver");
+        assert_eq!(
+            resolution,
+            crate::KeyboardInteractiveResolution::Response(
+                macsftp_core::KeyboardInteractiveResponse {
+                    request_id,
+                    responses: vec!["secret-answer".into()],
+                }
+            )
+        );
         assert_eq!(controller.keyboard_interactive_registry.pending_count(), 0);
         controller.shutdown();
     }
@@ -2913,5 +2959,316 @@ mod tests {
             event_rx.try_recv().is_err(),
             "local FsCommand must be ignored by the SFTP runtime without emitting events"
         );
+    }
+
+    #[test]
+    fn runtime_distinguishes_explicit_cancel_from_tab_close_for_trust_and_kbd_interactive() {
+        let controller = RuntimeController::start_mock(RuntimeBridgeConfig::default());
+
+        // 1. Explicit RejectHostKey -> Decision(Reject), CloseTab -> OwnerCancelled.
+        let (tx_explicit, rx_explicit) = tokio::sync::oneshot::channel();
+        let (tx_close, rx_close) = tokio::sync::oneshot::channel();
+        controller.trust_registry.register(
+            TrustRequestId(501),
+            crate::TrustRegistryEntry {
+                tab_id: TabId(10),
+                session_epoch: 1,
+                responder: tx_explicit,
+            },
+        );
+        controller.trust_registry.register(
+            TrustRequestId(502),
+            crate::TrustRegistryEntry {
+                tab_id: TabId(11),
+                session_epoch: 1,
+                responder: tx_close,
+            },
+        );
+        controller
+            .client()
+            .try_send(AppCommand::RejectHostKey {
+                request_id: TrustRequestId(501),
+            })
+            .expect("send explicit reject");
+        controller
+            .client()
+            .try_send(AppCommand::CloseTab { tab_id: TabId(11) })
+            .expect("send close tab");
+        assert_eq!(
+            rx_explicit.blocking_recv().expect("explicit reject wakes"),
+            crate::TrustResolution::Decision(TrustDecision::Reject)
+        );
+        assert_eq!(
+            rx_close.blocking_recv().expect("close tab wakes"),
+            crate::TrustResolution::OwnerCancelled
+        );
+
+        // 2. Explicit CancelKeyboardInteractive -> Cancelled, CloseTab -> OwnerCancelled.
+        let (ki_tx_cancel, ki_rx_cancel) = tokio::sync::oneshot::channel();
+        let (ki_tx_close, ki_rx_close) = tokio::sync::oneshot::channel();
+        controller.keyboard_interactive_registry.register(
+            macsftp_core::KeyboardInteractiveRequestId(601),
+            crate::KeyboardInteractiveRegistryEntry {
+                tab_id: TabId(12),
+                session_epoch: 1,
+                responder: ki_tx_cancel,
+            },
+        );
+        controller.keyboard_interactive_registry.register(
+            macsftp_core::KeyboardInteractiveRequestId(602),
+            crate::KeyboardInteractiveRegistryEntry {
+                tab_id: TabId(13),
+                session_epoch: 1,
+                responder: ki_tx_close,
+            },
+        );
+        controller
+            .client()
+            .try_send(AppCommand::CancelKeyboardInteractive {
+                request_id: macsftp_core::KeyboardInteractiveRequestId(601),
+            })
+            .expect("send explicit ki cancel");
+        controller
+            .client()
+            .try_send(AppCommand::CloseTab { tab_id: TabId(13) })
+            .expect("send close tab for ki");
+        assert_eq!(
+            ki_rx_cancel.blocking_recv().expect("ki cancel wakes"),
+            crate::KeyboardInteractiveResolution::Cancelled
+        );
+        assert_eq!(
+            ki_rx_close.blocking_recv().expect("ki close tab wakes"),
+            crate::KeyboardInteractiveResolution::OwnerCancelled
+        );
+
+        // 3. Exhausted LeaderCancelled fallback event is a retryable connection error, not UserRequested.
+        let scope = RemoteEventScope::new(TabId(14), SessionId(14), 1);
+        match connection_failure_event(
+            &scope,
+            &crate::physical_connection::ConnectFailure::LeaderCancelled,
+        ) {
+            AppEvent::TabDisconnected(disconnected) => {
+                assert_eq!(disconnected.scope, scope);
+                match disconnected.payload.reason {
+                    macsftp_core::DisconnectReason::Error(error) => {
+                        assert!(error.retryable);
+                        assert_eq!(error.title, "Connection Interrupted");
+                    }
+                    other => panic!("expected retryable error, got {other:?}"),
+                }
+            }
+            other => panic!("expected TabDisconnected, got {other:?}"),
+        }
+
+        controller.shutdown();
+    }
+
+    #[test]
+    fn leader_close_hands_off_trust_prompt_to_surviving_follower_tab() {
+        let Some(server) = macsftp_test_support::SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let known_hosts_path = server
+            .fixture_dir
+            .join("runtime-leader-handoff-known-hosts");
+        let trust_config = HostTrustConfig::new(known_hosts_path, None);
+        let mut controller =
+            RuntimeController::start(RuntimeBridgeConfig::default(), trust_config);
+        let client = controller.client();
+        let mut events = controller
+            .take_event_receiver()
+            .expect("event receiver must be available");
+
+        let settings = ConnectionSettings {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            username: server.username.clone(),
+            auth: AuthCredential::PrivateKey {
+                key_path: server.client_key_path.display().to_string(),
+                passphrase: None,
+            },
+            route: macsftp_core::ResolvedConnectionRoute::Direct,
+        };
+        let shared_pool_identity =
+            macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(77));
+
+        // Tab A (leader) and Tab B (follower) concurrently connect with the same pool key.
+        client
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id: TabId(1),
+                session_id: SessionId(1),
+                session_epoch: 1,
+                profile_id: ProfileId(77),
+                pool_identity: shared_pool_identity.clone(),
+                settings: settings.clone(),
+            }))
+            .expect("connect tab A");
+        client
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id: TabId(2),
+                session_id: SessionId(2),
+                session_epoch: 1,
+                profile_id: ProfileId(77),
+                pool_identity: shared_pool_identity,
+                settings,
+            }))
+            .expect("connect tab B");
+
+        controller.runtime().block_on(async {
+            // 1. Leader Tab A receives the initial HostKeyUnknown prompt.
+            let prompt_a = loop {
+                match recv_timeout(&mut events, "leader HostKeyUnknown").await {
+                    AppEvent::TabConnecting { .. } => continue,
+                    AppEvent::HostKeyUnknown(prompt) => break prompt,
+                    other => panic!("expected HostKeyUnknown for Tab A, got {other:?}"),
+                }
+            };
+            assert_eq!(prompt_a.tab_id, TabId(1));
+            assert_eq!(prompt_a.session_epoch, 1);
+
+            // 2. Close Tab A: follower Tab B must automatically take over as new leader
+            //    and emit a fresh HostKeyUnknown bound to Tab B's own scope.
+            client
+                .try_send(AppCommand::CloseTab { tab_id: TabId(1) })
+                .expect("close leader tab A");
+
+            let prompt_b = loop {
+                match recv_timeout(&mut events, "follower handoff HostKeyUnknown").await {
+                    AppEvent::TabConnecting { .. } => continue,
+                    AppEvent::HostKeyUnknown(prompt) => break prompt,
+                    other => panic!("expected handoff HostKeyUnknown for Tab B, got {other:?}"),
+                }
+            };
+            assert_eq!(prompt_b.tab_id, TabId(2));
+            assert_eq!(prompt_b.session_id, SessionId(2));
+            assert_eq!(prompt_b.session_epoch, 1);
+            assert_ne!(
+                prompt_b.request_id, prompt_a.request_id,
+                "handoff must allocate a fresh TrustRequestId"
+            );
+
+            // 3. Stale AcceptHostKey for Tab A's old request_id must be a no-op.
+            client
+                .try_send(AppCommand::AcceptHostKey(HostKeyDecisionCommand {
+                    request_id: prompt_a.request_id,
+                }))
+                .expect("send stale accept");
+            assert_no_tab_connected(&mut events, "stale leader request_id").await;
+
+            // 4. Accepting Tab B's fresh request_id connects Tab B cleanly.
+            client
+                .try_send(AppCommand::AcceptHostKey(HostKeyDecisionCommand {
+                    request_id: prompt_b.request_id,
+                }))
+                .expect("accept tab B host key");
+
+            let connected = match recv_timeout(&mut events, "Tab B connected").await {
+                AppEvent::TabConnected(connected) => connected,
+                other => panic!("expected TabConnected for Tab B, got {other:?}"),
+            };
+            assert_eq!(
+                connected.scope,
+                RemoteEventScope::new(TabId(2), SessionId(2), 1)
+            );
+        });
+
+        controller.shutdown();
+    }
+
+    #[test]
+    fn explicit_trust_reject_disconnects_follower_without_reprompting() {
+        let Some(server) = macsftp_test_support::SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let known_hosts_path = server
+            .fixture_dir
+            .join("runtime-explicit-reject-known-hosts");
+        let trust_config = HostTrustConfig::new(known_hosts_path, None);
+        let mut controller =
+            RuntimeController::start(RuntimeBridgeConfig::default(), trust_config);
+        let client = controller.client();
+        let mut events = controller
+            .take_event_receiver()
+            .expect("event receiver must be available");
+
+        let settings = ConnectionSettings {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            username: server.username.clone(),
+            auth: AuthCredential::PrivateKey {
+                key_path: server.client_key_path.display().to_string(),
+                passphrase: None,
+            },
+            route: macsftp_core::ResolvedConnectionRoute::Direct,
+        };
+        let shared_pool_identity =
+            macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(78));
+
+        client
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id: TabId(1),
+                session_id: SessionId(1),
+                session_epoch: 1,
+                profile_id: ProfileId(78),
+                pool_identity: shared_pool_identity.clone(),
+                settings: settings.clone(),
+            }))
+            .expect("connect tab A");
+        client
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id: TabId(2),
+                session_id: SessionId(2),
+                session_epoch: 1,
+                profile_id: ProfileId(78),
+                pool_identity: shared_pool_identity,
+                settings,
+            }))
+            .expect("connect tab B");
+
+        controller.runtime().block_on(async {
+            let prompt_a = loop {
+                match recv_timeout(&mut events, "leader HostKeyUnknown").await {
+                    AppEvent::TabConnecting { .. } => continue,
+                    AppEvent::HostKeyUnknown(prompt) => break prompt,
+                    other => panic!("expected HostKeyUnknown, got {other:?}"),
+                }
+            };
+            assert_eq!(prompt_a.tab_id, TabId(1));
+
+            // User explicitly rejects the host key: follower Tab B must NOT reconnect or re-prompt.
+            client
+                .try_send(AppCommand::RejectHostKey {
+                    request_id: prompt_a.request_id,
+                })
+                .expect("explicit reject");
+
+            let mut disconnected_tabs = Vec::new();
+            while disconnected_tabs.len() < 2 {
+                match recv_timeout(&mut events, "TabDisconnected").await {
+                    AppEvent::TabConnecting { .. } => continue,
+                    AppEvent::TabDisconnected(disconnected) => {
+                        assert_eq!(
+                            disconnected.payload.reason,
+                            macsftp_core::DisconnectReason::UserRequested
+                        );
+                        disconnected_tabs.push(disconnected.scope.tab_id);
+                    }
+                    other => panic!("expected TabDisconnected(UserRequested), got {other:?}"),
+                }
+            }
+            disconnected_tabs.sort_by_key(|tab| tab.0);
+            assert_eq!(disconnected_tabs, vec![TabId(1), TabId(2)]);
+
+            // Ensure no second HostKeyUnknown prompt is emitted.
+            let extra = tokio::time::timeout(Duration::from_millis(150), events.recv()).await;
+            assert!(
+                extra.is_err(),
+                "explicit RejectHostKey must not trigger a second prompt: {extra:?}"
+            );
+        });
+
+        controller.shutdown();
     }
 }

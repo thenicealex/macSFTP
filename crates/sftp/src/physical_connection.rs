@@ -30,10 +30,12 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
-use crate::keyboard_interactive::{KeyboardInteractiveRegistry, KeyboardInteractiveRegistryEntry};
+use crate::keyboard_interactive::{
+    KeyboardInteractiveRegistry, KeyboardInteractiveRegistryEntry, KeyboardInteractiveResolution,
+};
 use crate::known_hosts::{HostKeyCheckResult, KnownHostsStore, fingerprint_sha256, key_algorithm};
 use crate::session_actor::HostTrustConfig;
-use crate::trust::{TrustRegistry, TrustRegistryEntry};
+use crate::trust::{TrustRegistry, TrustRegistryEntry, TrustResolution};
 
 pub fn lock_store(store: &Mutex<KnownHostsStore>) -> MutexGuard<'_, KnownHostsStore> {
     store
@@ -54,6 +56,7 @@ pub enum HostKeyRejection {
     Mismatch(HostKeyMismatchDetails),
     UserRejected,
     PromptTimeout,
+    LeaderCancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +64,7 @@ pub enum ConnectFailure {
     HostKeyMismatch(HostKeyMismatchDetails),
     TrustRejected,
     TrustTimeout,
+    LeaderCancelled,
     AuthFailed(AuthFailure),
     Connection(UserFacingError),
 }
@@ -91,6 +95,19 @@ impl ConnectFailure {
                         "Trust prompt timed out",
                         "You did not respond to the host key prompt in time.",
                     )),
+                },
+            )),
+            Self::LeaderCancelled => AppEvent::TabDisconnected(RemoteScoped::new(
+                scope.clone(),
+                TabDisconnected {
+                    reason: DisconnectReason::Error(
+                        UserFacingError::new(
+                            ErrorCode::ChannelClosed,
+                            "Connection Interrupted",
+                            "The tab handling the sign-in prompt closed before finishing. Try connecting again.",
+                        )
+                        .with_retryable(true),
+                    ),
                 },
             )),
             Self::AuthFailed(failure) => {
@@ -358,7 +375,7 @@ impl client::Handler for ClientHandler {
                 let decision =
                     tokio::time::timeout(self.trust_config.trust_prompt_timeout, decision_rx).await;
                 match decision {
-                    Ok(Ok(TrustDecision::TrustAndSave)) => {
+                    Ok(Ok(TrustResolution::Decision(TrustDecision::TrustAndSave))) => {
                         let persist_result = lock_store(&self.known_hosts).add_trusted(
                             &self.host,
                             self.port,
@@ -380,7 +397,11 @@ impl client::Handler for ClientHandler {
                         }
                         Ok::<bool, russh::Error>(true)
                     }
-                    Ok(Ok(_)) | Ok(Err(_)) => {
+                    Ok(Ok(TrustResolution::OwnerCancelled)) => {
+                        self.record_rejection(HostKeyRejection::LeaderCancelled);
+                        Ok::<bool, russh::Error>(false)
+                    }
+                    Ok(Ok(TrustResolution::Decision(_))) | Ok(Err(_)) => {
                         self.record_rejection(HostKeyRejection::UserRejected);
                         Ok::<bool, russh::Error>(false)
                     }
@@ -974,8 +995,11 @@ async fn authenticate_keyboard_interactive(
                 }
                 let response = tokio::time::timeout(Duration::from_secs(120), response_rx).await;
                 let mut response = match response {
-                    Ok(Ok(Some(response))) => response,
-                    Ok(Ok(None)) | Ok(Err(_)) => {
+                    Ok(Ok(KeyboardInteractiveResolution::Response(response))) => response,
+                    Ok(Ok(KeyboardInteractiveResolution::OwnerCancelled)) => {
+                        return Err(ConnectFailure::LeaderCancelled);
+                    }
+                    Ok(Ok(KeyboardInteractiveResolution::Cancelled)) | Ok(Err(_)) => {
                         let reason = UserFacingError::new(
                             ErrorCode::Cancelled,
                             "Sign-In Cancelled",
@@ -1574,6 +1598,7 @@ where
                 }
                 Some(HostKeyRejection::UserRejected) => ConnectFailure::TrustRejected,
                 Some(HostKeyRejection::PromptTimeout) => ConnectFailure::TrustTimeout,
+                Some(HostKeyRejection::LeaderCancelled) => ConnectFailure::LeaderCancelled,
                 None => ConnectFailure::Connection(connection_error(
                     &settings.host,
                     settings.port,
@@ -1874,6 +1899,18 @@ pub fn log_connect_failure(
                 session_epoch = scope.session_epoch,
                 failure = "host_key_prompt_timeout",
                 "connection failed"
+            );
+        }
+        ConnectFailure::LeaderCancelled => {
+            info!(
+                target: "macsftp_sftp::connection",
+                host,
+                port,
+                tab_id = scope.tab_id.0,
+                session_id = scope.session_id.0,
+                session_epoch = scope.session_epoch,
+                failure = "leader_cancelled",
+                "pooled handshake leader cancelled"
             );
         }
         ConnectFailure::AuthFailed(_) => {
