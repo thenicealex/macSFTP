@@ -322,6 +322,10 @@ struct RemoteSessionHandle {
 
 impl RemoteSessionHandle {
     fn shutdown_in_background(self, timeout: Duration) {
+        // Cancel synchronously before spawning the join/abort task so the
+        // session's token is already cancelled before any subsequent
+        // `reject_all_for_tab` or `reject_stale` wakes its connection task.
+        self.cancel.cancel();
         std::mem::drop(tokio::spawn(shutdown_session_tasks(vec![self], timeout)));
     }
 }
