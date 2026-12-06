@@ -9,11 +9,23 @@ pub fn section_header_static(label: &str, count: usize, theme: &Theme) -> impl I
         .flex()
         .flex_none()
         .items_center()
+        .justify_between()
+        .gap(px(8.0))
         .h(px(24.0))
-        .px_2()
-        .text_role(theme, theme.typography.label)
-        .text_color(theme.colors.text_muted)
-        .child(format!("{label} ({count})"))
+        .px(px(12.0))
+        .child(
+            div()
+                .text_role(theme, theme.typography.label)
+                .text_color(theme.colors.text_muted)
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_role(theme, theme.typography.mono)
+                .text_color(theme.colors.text_muted)
+                .child(count.to_string()),
+        )
 }
 
 /// Returns the color and label to display for a tab's connection state.
@@ -69,13 +81,15 @@ impl Render for DragPreview {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         div()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(theme.colors.element_selected)
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(theme.sizes.input_radius)
+            .border_1()
+            .border_color(theme.colors.border_focused)
+            .bg(theme.colors.elevated_surface)
             .text_color(theme.colors.text)
             .shadow(theme.shadow_popover())
-            .text_role(&theme, theme.typography.secondary)
+            .text_role(&theme, theme.typography.body_medium)
             .child(self.label.clone())
     }
 }

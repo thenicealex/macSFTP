@@ -62,8 +62,8 @@ sizes:
   icon-button: "26x22px"
   text-field-height: "19.5px"
   tab-active-height: "28px"
-  modal-width: "460px"
-  palette-width: "520px"
+  modal-width: "480px"
+  palette-width: "560px"
 ---
 
 # Design System: macSFTP

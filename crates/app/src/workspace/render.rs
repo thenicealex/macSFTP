@@ -358,8 +358,8 @@ impl crate::workspace::Workspace {
         let theme = cx.theme().clone();
         let selected = self.tab_switcher.index.min(recent_tabs.len() - 1);
         let switcher_heading = match focused_slot {
-            PaneSlot::Left => "Switch Left Tabs · Enter to select · Esc to cancel",
-            PaneSlot::Right => "Switch Right Tabs · Enter to select · Esc to cancel",
+            PaneSlot::Left => "Switch Left Tabs",
+            PaneSlot::Right => "Switch Right Tabs",
         };
 
         let rows = recent_tabs
@@ -383,9 +383,9 @@ impl crate::workspace::Workspace {
                         .id(("tab-switcher-row", tab_id.0))
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .px_2p5()
-                        .py_1p5()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(8.0))
                         .border_l_2()
                         .border_color(if is_selected {
                             theme.colors.accent
@@ -438,6 +438,7 @@ impl crate::workspace::Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
+                .p(px(16.0))
                 .bg(theme.scrim())
                 .opacity(fade.opacity())
                 .child(
@@ -446,10 +447,11 @@ impl crate::workspace::Workspace {
                         .track_focus(&self.modal_focus)
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .w(px(360.0))
-                        .max_h(px(360.0))
-                        .p_3()
+                        .gap(px(12.0))
+                        .w_full()
+                        .max_w(px(400.0))
+                        .max_h(px(380.0))
+                        .p(px(16.0))
                         .bg(theme.colors.elevated_surface)
                         .border_1()
                         .border_color(theme.colors.border)
@@ -457,7 +459,7 @@ impl crate::workspace::Workspace {
                         .shadow(theme.shadow_popover())
                         .child(
                             div()
-                                .pb_2()
+                                .pb(px(12.0))
                                 .border_b_1()
                                 .border_color(theme.colors.border)
                                 .text_role(&theme, theme.typography.secondary)
@@ -1165,7 +1167,7 @@ impl crate::workspace::Workspace {
                                                 |(index, (id, primary, endpoint, full))| {
                                                     let divider = (index + 1 < row_count).then(|| {
                                                         div()
-                                                            .mx_2p5()
+                                                            .mx(px(12.0))
                                                             .h(px(1.0))
                                                             .bg(theme.colors.border)
                                                             .opacity(0.45)
@@ -1177,9 +1179,9 @@ impl crate::workspace::Workspace {
                                                         )))
                                                         .flex()
                                                         .items_center()
-                                                        .gap_2()
-                                                        .h(px(30.0))
-                                                        .px_2p5()
+                                                        .gap(px(8.0))
+                                                        .h(px(32.0))
+                                                        .px(px(12.0))
                                                         .cursor_pointer()
                                                         .tooltip(text_tooltip(full))
                                                         .hover(|style| {
@@ -1475,7 +1477,7 @@ impl crate::workspace::Workspace {
                     Some(error.title.clone().into()),
                     Some(error.message.clone().into()),
                     vec![
-                        connect_button(format!("reconnect-remote-{slot_tag}"), "Reconnect (⌘⇧R)")
+                        connect_button(format!("reconnect-remote-{slot_tag}"), "Reconnect")
                             .into_any_element(),
                         edit_connection_button(format!("edit-connection-disconnected-{slot_tag}"))
                             .into_any_element(),
@@ -1487,7 +1489,7 @@ impl crate::workspace::Workspace {
                     Some("Disconnected".into()),
                     None,
                     vec![
-                        connect_button(format!("reconnect-remote-{slot_tag}"), "Reconnect (⌘⇧R)")
+                        connect_button(format!("reconnect-remote-{slot_tag}"), "Reconnect")
                             .into_any_element(),
                         edit_connection_button(format!("edit-connection-disconnected-{slot_tag}"))
                             .into_any_element(),
@@ -2032,16 +2034,18 @@ impl crate::workspace::Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
+                .p(px(16.0))
                 .bg(theme.scrim())
                 .opacity(fade.opacity())
                 .child(
                     div()
-                        .w(px(340.0))
-                        .p_5()
+                        .w_full()
+                        .max_w(px(380.0))
+                        .p(px(24.0))
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_3()
+                        .gap(px(16.0))
                         .rounded(theme.sizes.modal_radius)
                         .bg(theme.colors.elevated_surface)
                         .border_1()
@@ -2050,25 +2054,27 @@ impl crate::workspace::Workspace {
                         .child(mark)
                         .child(
                             div()
-                                .text_role(&theme, theme.typography.brand)
-                                .child("macSFTP"),
-                        )
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.secondary)
-                                .text_color(theme.colors.text_muted)
-                                .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
-                        )
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.secondary)
-                                .text_color(theme.colors.text_muted)
-                                .child("Browse and transfer server files from your Mac."),
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_role(&theme, theme.typography.brand)
+                                        .child("macSFTP"),
+                                )
+                                .child(
+                                    div()
+                                        .text_role(&theme, theme.typography.secondary)
+                                        .text_color(theme.colors.text_muted)
+                                        .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                                ),
                         )
                         .child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .gap(px(8.0))
+                                .pt(px(8.0))
                                 .child(
                                     text_button("about-copy-version", "Copy Version Info")
                                         .on_click(cx.listener(|workspace, _event, _window, cx| {

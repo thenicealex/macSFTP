@@ -14,7 +14,7 @@ use macsftp_core::{
 };
 use macsftp_ui::{
     ActiveTheme, IconName, InputKeyResult, InputState, TextFieldModel, TextRoleExt, Theme,
-    copy_name, format_size, format_timestamp, icon_button, plain_text_field, text_button,
+    copy_name, format_size, format_timestamp, icon, icon_button, plain_text_field, text_button,
     text_field,
 };
 
@@ -27,7 +27,7 @@ use crate::workspace::view_state::KeyboardInteractiveUi;
 use crate::workspace::*;
 use macsftp_core::HistoryOp;
 
-fn modal_scrim(id: &'static str, theme: &Theme, opacity: f32) -> Stateful<Div> {
+pub(crate) fn modal_scrim(id: &'static str, theme: &Theme, opacity: f32) -> Stateful<Div> {
     div()
         .id(id)
         .absolute()
@@ -36,17 +36,19 @@ fn modal_scrim(id: &'static str, theme: &Theme, opacity: f32) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
+        .p(px(16.0))
         .bg(theme.scrim())
         .opacity(opacity)
 }
 
-fn modal_card(theme: &Theme, width: f32) -> Div {
+pub(crate) fn modal_card(theme: &Theme, width: f32) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .w(px(width))
-        .p_4()
+        .gap(px(16.0))
+        .w_full()
+        .max_w(px(width))
+        .p(px(24.0))
         .bg(theme.colors.elevated_surface)
         .border_1()
         .border_color(theme.colors.border)
@@ -54,22 +56,43 @@ fn modal_card(theme: &Theme, width: f32) -> Div {
         .shadow(theme.shadow_modal())
 }
 
-fn modal_title(theme: &Theme, title: impl Into<SharedString>) -> Div {
+pub(crate) fn modal_header(
+    theme: &Theme,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(modal_title(theme, title))
+        .child(modal_secondary_text(theme, subtitle))
+}
+
+pub(crate) fn modal_title(theme: &Theme, title: impl Into<SharedString>) -> Div {
     div()
         .text_role(theme, theme.typography.title)
         .text_color(theme.colors.text)
         .child(title.into())
 }
 
-fn modal_secondary_text(theme: &Theme, text: impl Into<SharedString>) -> Div {
+pub(crate) fn modal_secondary_text(theme: &Theme, text: impl Into<SharedString>) -> Div {
     div()
         .text_role(theme, theme.typography.secondary)
         .text_color(theme.colors.text_muted)
         .child(text.into())
 }
 
-fn modal_action_row() -> Div {
-    div().flex().flex_wrap().justify_end().gap_2()
+pub(crate) fn modal_action_row(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .justify_end()
+        .items_center()
+        .gap(px(8.0))
+        .pt(px(16.0))
+        .border_t_1()
+        .border_color(theme.colors.border)
 }
 
 /// Every modal, sheet, surface, or popover that can sit above the file panes
@@ -899,19 +922,11 @@ impl crate::workspace::Workspace {
         Some(
             modal_scrim("go-to-path-scrim", &theme, fade.opacity())
                 .child(
-                    modal_card(&theme, 460.0)
+                    modal_card(&theme, 480.0)
                         .key_context("GoToPath")
                         .track_focus(&self.modal_focus)
                         .on_key_down(cx.listener(Self::handle_go_to_path_key))
                         .child(modal_title(&theme, format!("Go to Folder ({side_label})")))
-                        .child(modal_secondary_text(
-                            &theme,
-                            if self.go_to_path.input.value().is_empty() {
-                                "Enter a full folder path. Press Enter to open or Esc to cancel."
-                            } else {
-                                "Edit the path, then press Enter to open or Esc to cancel."
-                            },
-                        ))
                         .child(self.render_text_input(
                             TextInputTarget::GoToPath,
                             "go-to-path-input",
@@ -926,7 +941,7 @@ impl crate::workspace::Workspace {
                             )
                         })
                         .child(
-                            modal_action_row()
+                            modal_action_row(&theme)
                                 .child(text_button("go-to-path-cancel", "Cancel").on_click(
                                     cx.listener(|workspace, _event, window, cx| {
                                         workspace.close_go_to_path(window, cx);
@@ -1056,7 +1071,13 @@ impl crate::workspace::Workspace {
             row
         };
 
-        let mut card = modal_card(&theme, 476.0)
+        let max_connect_height = (window.viewport_size().height - px(32.0)).max(px(240.0));
+        let mut card = modal_card(&theme, 480.0)
+            .id("connect-form-card")
+            .p(px(16.0))
+            .gap(px(12.0))
+            .max_h(max_connect_height)
+            .overflow_y_scroll()
             .key_context(crate::app_actions::CONNECT_FORM_CONTEXT)
             .on_action(cx.listener(
                 |workspace, _: &crate::app_actions::FocusNextField, window, cx| {
@@ -1084,12 +1105,13 @@ impl crate::workspace::Workspace {
         let profiles = cx.resources().profiles.profiles().to_vec();
         let trigger_label = form.profile_trigger_label(&profiles);
         let profile_picker_open = form.profile_picker_open;
+        let selected_profile_id = form.source_profile_id;
 
         card = card.child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(8.0))
                 .child(
                     div()
                         .w(px(96.0))
@@ -1103,16 +1125,22 @@ impl crate::workspace::Workspace {
                         .id("profile-picker-trigger")
                         .flex_1()
                         .min_w_0()
+                        .h(px(28.0))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .bg(theme.input_background(false))
                         .border_1()
-                        .border_color(theme.colors.border)
+                        .border_color(if profile_picker_open {
+                            theme.colors.border_focused
+                        } else {
+                            theme.colors.border
+                        })
                         .rounded(theme.sizes.input_radius)
                         .cursor_pointer()
+                        .hover(|style| style.bg(theme.colors.element_hover))
                         .on_click(cx.listener(|workspace, _event, _window, cx| {
                             if let Some(form) = &mut workspace.connect_form_ui.form {
                                 form.profile_picker_open = !form.profile_picker_open;
@@ -1128,13 +1156,14 @@ impl crate::workspace::Workspace {
                                 .text_color(theme.colors.text)
                                 .child(trigger_label),
                         )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_role(&theme, theme.typography.label)
-                                .text_color(theme.colors.text_muted)
-                                .child(if profile_picker_open { "▴" } else { "▾" }),
-                        ),
+                        .child(icon(
+                            IconName::ChevronDown,
+                            if profile_picker_open {
+                                theme.colors.accent
+                            } else {
+                                theme.colors.text_muted
+                            },
+                        )),
                 )
                 .child(
                     text_button("connect-manage-profiles", "Manage Connections…").on_click(
@@ -1155,89 +1184,147 @@ impl crate::workspace::Workspace {
         if profile_picker_open {
             let filtered = self.filtered_connect_profiles(cx);
 
-            let mut picker_content = div().flex().flex_col().gap_0().child(
-                div()
-                    .id("profile-picker-filter")
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(theme.colors.border)
-                    .child(plain_text_field(
-                        "profile-picker-filter-input",
-                        form.inputs
-                            .get(&ConnectField::ProfileFilter)
-                            .expect("open picker must prepare its filter input"),
-                        cx,
-                    )),
-            );
+            let mut list_items = div().flex().flex_col().gap(px(4.0)).p(px(4.0));
             if profiles.is_empty() {
-                picker_content = picker_content.child(
+                list_items = list_items.child(
                     div()
-                        .px_2()
-                        .py_1()
+                        .px(px(8.0))
+                        .py(px(6.0))
                         .text_role(&theme, theme.typography.secondary)
                         .text_color(theme.colors.text_muted)
                         .child("No saved connections. Add one in Settings."),
                 );
             } else if filtered.is_empty() {
-                picker_content = picker_content.child(
+                list_items = list_items.child(
                     div()
-                        .px_2()
-                        .py_1()
+                        .px(px(8.0))
+                        .py(px(6.0))
                         .text_role(&theme, theme.typography.secondary)
                         .text_color(theme.colors.text_muted)
                         .child("No matching items"),
                 );
             } else {
-                picker_content = picker_content.children(filtered.into_iter().map(|profile| {
+                list_items = list_items.children(filtered.into_iter().map(|profile| {
                     let profile_id = profile.id;
+                    let is_selected = selected_profile_id == Some(profile_id);
                     let label = profile_list_label(profile);
                     div()
                         .id(("profile-picker-row", profile.id.0))
-                        .px_2()
-                        .py_1()
+                        .px(px(12.0))
+                        .py(px(6.0))
                         .min_w_0()
                         .truncate()
+                        .border_l_2()
+                        .border_color(if is_selected {
+                            theme.colors.accent
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .rounded(theme.sizes.button_radius)
+                        .bg(if is_selected {
+                            theme.colors.element_selected
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
                         .cursor_pointer()
-                        .text_role(&theme, theme.typography.body)
+                        .text_role(
+                            &theme,
+                            if is_selected {
+                                theme.typography.body_medium
+                            } else {
+                                theme.typography.body
+                            },
+                        )
                         .text_color(theme.colors.text)
-                        .hover(|style| style.bg(theme.colors.element_hover))
+                        .when(!is_selected, |row| {
+                            row.hover(|style| style.bg(theme.colors.element_hover))
+                        })
                         .on_click(cx.listener(move |workspace, _event, _window, cx| {
                             workspace.select_connect_profile(profile_id, cx);
                         }))
                         .child(label)
                 }));
             }
-            picker_content = picker_content.child(
-                div()
-                    .id("profile-picker-manual-entry")
-                    .px_2()
-                    .py_1()
-                    .min_w_0()
-                    .rounded(theme.sizes.button_radius)
-                    .cursor_pointer()
-                    .text_role(&theme, theme.typography.body)
-                    .text_color(theme.colors.text_muted)
-                    .hover(|style| style.bg(theme.colors.element_hover))
-                    .on_click(cx.listener(|workspace, _event, _window, cx| {
-                        if let Some(form) = &mut workspace.connect_form_ui.form {
-                            form.switch_to_manual_entry();
-                            cx.notify();
-                        }
-                    }))
-                    .child("Enter Details"),
-            );
+
+            let is_manual = selected_profile_id.is_none();
+            let picker_content = div()
+                .flex()
+                .flex_col()
+                .gap_0()
+                .child(
+                    div()
+                        .id("profile-picker-filter")
+                        .p(px(6.0))
+                        .border_b_1()
+                        .border_color(theme.colors.border)
+                        .child(plain_text_field(
+                            "profile-picker-filter-input",
+                            form.inputs
+                                .get(&ConnectField::ProfileFilter)
+                                .expect("open picker must prepare its filter input"),
+                            cx,
+                        )),
+                )
+                .child(list_items)
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(theme.colors.border)
+                        .p(px(4.0))
+                        .child(
+                            div()
+                                .id("profile-picker-manual-entry")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .min_w_0()
+                                .border_l_2()
+                                .border_color(if is_manual {
+                                    theme.colors.accent
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .rounded(theme.sizes.button_radius)
+                                .bg(if is_manual {
+                                    theme.colors.element_selected
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .cursor_pointer()
+                                .text_role(
+                                    &theme,
+                                    if is_manual {
+                                        theme.typography.body_medium
+                                    } else {
+                                        theme.typography.body
+                                    },
+                                )
+                                .text_color(if is_manual {
+                                    theme.colors.text
+                                } else {
+                                    theme.colors.text_muted
+                                })
+                                .when(!is_manual, |row| {
+                                    row.hover(|style| style.bg(theme.colors.element_hover))
+                                })
+                                .on_click(cx.listener(|workspace, _event, _window, cx| {
+                                    if let Some(form) = &mut workspace.connect_form_ui.form {
+                                        form.switch_to_manual_entry();
+                                        cx.notify();
+                                    }
+                                }))
+                                .child("Enter Details"),
+                        ),
+                );
             let picker_panel = div()
                 .id("profile-picker-panel")
-                // Start under the field column: 96px label width + gap_2.
-                .ml(px(96.0 + 6.5))
+                // Start under the field column: 96px label width + 8px gap.
+                .ml(px(96.0 + 8.0))
                 .max_h(px(200.0))
                 .relative()
                 .border_1()
                 .border_color(theme.colors.border)
                 .rounded(theme.sizes.input_radius)
-                .bg(theme.colors.surface)
+                .bg(theme.colors.elevated_surface)
                 .child(
                     div()
                         .id("profile-picker-scroll")
@@ -1608,31 +1695,19 @@ impl crate::workspace::Workspace {
                     Some(form.show_passphrase),
                     cx,
                 )),
-            AuthMethodKind::KeyboardInteractive => card.child(
-                div()
-                    .text_role(&theme, theme.typography.secondary)
-                    .text_color(theme.colors.text_muted)
-                    .child("After connecting, answer the server’s sign-in prompts."),
-            ),
-            AuthMethodKind::SshAgent => card
-                .child(field_row(
-                    "Agent Location",
-                    ConnectField::AgentSocket,
-                    &form.agent_socket,
-                    ConnectField::AgentSocket.placeholder(),
-                    None,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .text_role(&theme, theme.typography.secondary)
-                        .text_color(theme.colors.text_muted)
-                        .child("Uses keys from your SSH agent, including RSA keys."),
-                ),
+            AuthMethodKind::KeyboardInteractive => card,
+            AuthMethodKind::SshAgent => card.child(field_row(
+                "Agent Location",
+                ConnectField::AgentSocket,
+                &form.agent_socket,
+                ConnectField::AgentSocket.placeholder(),
+                None,
+                cx,
+            )),
         };
 
         card = card.child(
-            modal_action_row()
+            modal_action_row(&theme)
                 .child(
                     text_button("connect-cancel", "Cancel").on_click(cx.listener(
                         |workspace, _event, window, cx| {
@@ -1727,21 +1802,26 @@ impl crate::workspace::Workspace {
             .key_context("KeyboardInteractive")
             .track_focus(&self.modal_focus)
             .on_key_down(cx.listener(Self::handle_keyboard_interactive_key))
-            .max_w_full()
-            .child(modal_title(
-                &theme,
-                if prompt.name.is_empty() {
-                    "Complete Sign-In".to_string()
-                } else {
-                    prompt.name.clone()
-                },
-            ))
-            .when_some(target_label, |card, context| {
-                card.child(modal_secondary_text(&theme, context))
-            });
-        if !prompt.instruction.is_empty() {
-            card = card.child(modal_secondary_text(&theme, prompt.instruction.clone()));
-        }
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(modal_title(
+                        &theme,
+                        if prompt.name.is_empty() {
+                            "Complete Sign-In".to_string()
+                        } else {
+                            prompt.name.clone()
+                        },
+                    ))
+                    .when_some(target_label, |header, context| {
+                        header.child(modal_secondary_text(&theme, context))
+                    })
+                    .when(!prompt.instruction.is_empty(), |header| {
+                        header.child(modal_secondary_text(&theme, prompt.instruction.clone()))
+                    }),
+            );
         for (index, field) in prompt.prompts.iter().enumerate() {
             let input = inputs.inputs.get(index)?;
             card = card.child(
@@ -1749,7 +1829,7 @@ impl crate::workspace::Workspace {
                     .id(("keyboard-interactive-field", index))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(6.0))
                     .on_click(cx.listener(move |workspace, _event, window, cx| {
                         if let Some(inputs) = workspace
                             .modal_inputs
@@ -1780,10 +1860,7 @@ impl crate::workspace::Workspace {
             );
         }
         card = card.child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
+            modal_action_row(&theme)
                 .child(
                     text_button("keyboard-interactive-cancel", "Cancel").on_click(cx.listener(
                         move |workspace, _event, window, cx| {
@@ -1802,7 +1879,6 @@ impl crate::workspace::Workspace {
         Some(
             modal_scrim("keyboard-interactive-scrim", &theme, fade.opacity())
                 .debug_selector(|| "keyboard-interactive-scrim".into())
-                .p_4()
                 .child(card)
                 .into_any_element(),
         )
@@ -1853,23 +1929,29 @@ impl crate::workspace::Workspace {
         Some(
             modal_scrim("host-key-scrim", &theme, fade.opacity())
                 .child(
-                    modal_card(&theme, 460.0)
+                    modal_card(&theme, 480.0)
                         .key_context("HostKeyModal")
                         .track_focus(&self.modal_focus)
-                        .child(modal_title(&theme, "Verify Server"))
-                        .when_some(target_label, |card, context| {
-                            card.child(modal_secondary_text(&theme, context))
-                        })
-                        .child(modal_secondary_text(
-                            &theme,
-                            "This server’s identity isn’t verified. Check its fingerprint with your administrator before trusting it.",
-                        ))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_2()
-                                .p_3()
+                                .gap(px(6.0))
+                                .child(modal_title(&theme, "Verify Server"))
+                                .when_some(target_label, |header, context| {
+                                    header.child(modal_secondary_text(&theme, context))
+                                })
+                                .child(modal_secondary_text(
+                                    &theme,
+                                    "Verify this server’s fingerprint before trusting it.",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .p(px(16.0))
                                 .rounded(theme.sizes.button_radius)
                                 .bg(theme.colors.surface)
                                 .child(info_row(
@@ -1877,11 +1959,7 @@ impl crate::workspace::Workspace {
                                     format!("{}:{}", prompt.host, prompt.port).into(),
                                     false,
                                 ))
-                                .child(info_row(
-                                    "Key Type",
-                                    prompt.algorithm.clone().into(),
-                                    false,
-                                ))
+                                .child(info_row("Key Type", prompt.algorithm.clone().into(), false))
                                 .child(info_row(
                                     "Server Fingerprint",
                                     prompt.fingerprint_sha256.clone().into(),
@@ -1894,7 +1972,7 @@ impl crate::workspace::Workspace {
                                 )),
                         )
                         .child(
-                            modal_action_row()
+                            modal_action_row(&theme)
                                 .child(text_button("host-key-cancel", "Cancel").on_click(
                                     cx.listener(move |workspace, _event, window, cx| {
                                         workspace.reject_host_key(request_id, window, cx);
@@ -2009,29 +2087,21 @@ impl crate::workspace::Workspace {
         Some(
             modal_scrim("transfer-conflict-scrim", &theme, fade.opacity())
                 .child(
-                    modal_card(&theme, 460.0)
+                    modal_card(&theme, 480.0)
                         .key_context("TransferConflictModal")
                         .track_focus(&self.modal_focus)
                         .on_key_down(cx.listener(Self::handle_transfer_conflict_key))
+                        .child(modal_header(
+                            &theme,
+                            "File Already Exists",
+                            format!("“{file_name}” already exists in the destination folder."),
+                        ))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .child(modal_title(&theme, "File Already Exists"))
-                                .child(modal_secondary_text(
-                                    &theme,
-                                    format!(
-                                        "“{file_name}” already exists in the destination folder."
-                                    ),
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1p5()
-                                .p_3()
+                                .gap(px(8.0))
+                                .p(px(16.0))
                                 .rounded(theme.sizes.button_radius)
                                 .bg(theme.colors.surface)
                                 .child(detail_row(
@@ -2151,7 +2221,7 @@ impl crate::workspace::Workspace {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .pt_2()
+                                .pt(px(16.0))
                                 .border_t_1()
                                 .border_color(theme.colors.border)
                                 .child(decision_button(
@@ -2165,7 +2235,7 @@ impl crate::workspace::Workspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap(px(8.0))
                                         .child(decision_button(
                                             "conflict-skip",
                                             "Skip",
@@ -2218,7 +2288,7 @@ impl crate::workspace::Workspace {
         };
         let theme = cx.theme().clone();
 
-        let card = modal_card(&theme, 420.0)
+        let card = modal_card(&theme, 440.0)
             .key_context("ProfileDeleteConfirmModal")
             .track_focus(&self.modal_focus)
             .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
@@ -2230,10 +2300,9 @@ impl crate::workspace::Workspace {
                     workspace.confirm_delete_profile(window, cx);
                 }
             }))
-            .child(modal_title(&theme, "Delete Saved Connection?"))
-            .child(modal_secondary_text(&theme, body))
+            .child(modal_header(&theme, "Delete Saved Connection?", body))
             .child(
-                modal_action_row()
+                modal_action_row(&theme)
                     .child(
                         text_button("profile-delete-cancel", "Cancel")
                             .primary(true)

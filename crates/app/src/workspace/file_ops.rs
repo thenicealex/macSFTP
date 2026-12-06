@@ -576,7 +576,7 @@ impl crate::workspace::Workspace {
             );
         }
 
-        let mut card = div()
+        let mut card = crate::workspace::modals::modal_card(&theme, 460.0)
             .key_context("DeleteConfirmModal")
             .track_focus(&self.modal_focus)
             .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
@@ -589,17 +589,6 @@ impl crate::workspace::Workspace {
                     workspace.confirm_delete(window, cx);
                 }
             }))
-            .flex()
-            .flex_col()
-            .gap_4()
-            .w_full()
-            .max_w(px(440.0))
-            .p_4()
-            .bg(theme.colors.elevated_surface)
-            .border_1()
-            .border_color(theme.colors.border)
-            .rounded(theme.sizes.modal_radius)
-            .shadow(theme.shadow_modal())
             .child(
                 div()
                     .flex()
@@ -634,50 +623,78 @@ impl crate::workspace::Workspace {
             div()
                 .flex()
                 .items_start()
-                .gap_2()
-                .child(
-                    div()
-                        .mt(px(1.0))
-                        .text_role(&theme, theme.typography.heading)
-                        .text_color(theme.colors.error)
-                        .child("!"),
-                )
+                .gap(px(8.0))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(theme.sizes.input_radius)
+                .border_l_2()
+                .border_color(theme.colors.error)
+                .bg(gpui_kit::Hsla {
+                    a: 0.10,
+                    ..theme.colors.error
+                })
                 .child(
                     div()
                         .min_w_0()
                         .text_role(&theme, theme.typography.secondary)
-                        .text_color(theme.colors.text_muted)
+                        .text_color(theme.colors.text)
                         .child(presentation.risk_message),
                 ),
         );
 
         if show_dont_ask {
             let checked = state.dont_ask_again;
+            let toggle_track = if checked {
+                theme.colors.accent
+            } else {
+                theme.colors.text_disabled
+            };
             card = card.child(
                 div()
-                    .id("delete-dont-ask")
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|workspace, _event, _window, cx| {
-                        if let Some(state) = &mut workspace.modal_inputs.delete_confirm {
-                            state.dont_ask_again = !state.dont_ask_again;
-                            cx.notify();
-                        }
-                    }))
+                    .gap(px(8.0))
                     .child(
-                        div()
-                            .size(px(14.0))
-                            .border_1()
-                            .border_color(theme.colors.border)
-                            .rounded_sm()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_role(&theme, theme.typography.label)
-                            .text_color(theme.colors.accent)
-                            .child(if checked { "✓" } else { "" }),
+                        gpui_kit::base::Toggle::new("delete-dont-ask")
+                            .pressed(checked)
+                            .accessibility_label("Don’t ask before deleting")
+                            .w(px(34.0))
+                            .h(px(20.0))
+                            .flex_none()
+                            .p(px(2.0))
+                            .rounded_full()
+                            .bg(toggle_track)
+                            .when(checked, |toggle| toggle.justify_end())
+                            .when(!checked, |toggle| toggle.justify_start())
+                            .hover(|style| style.opacity(0.9))
+                            .focus_visible(|style| {
+                                style.border_1().border_color(theme.colors.border_focused)
+                            })
+                            .on_change({
+                                let weak = cx.weak_entity();
+                                move |pressed, _event, _window, cx| {
+                                    if let Err(err) = weak.update(cx, |workspace, cx| {
+                                        if let Some(state) =
+                                            &mut workspace.modal_inputs.delete_confirm
+                                        {
+                                            state.dont_ask_again = pressed;
+                                            cx.notify();
+                                        }
+                                    }) {
+                                        tracing::debug!(
+                                            ?err,
+                                            "delete confirm modal closed before toggle updated"
+                                        );
+                                    }
+                                }
+                            })
+                            .child(
+                                div()
+                                    .size(px(16.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(theme.colors.switch_knob),
+                            ),
                     )
                     .child(
                         div()
@@ -689,11 +706,7 @@ impl crate::workspace::Workspace {
         }
 
         card = card.child(
-            div()
-                .flex()
-                .flex_wrap()
-                .justify_end()
-                .gap_2()
+            crate::workspace::modals::modal_action_row(&theme)
                 .child(text_button("delete-cancel", "Cancel").on_click(cx.listener(
                     |workspace, _event, window, cx| {
                         workspace.cancel_delete_confirm(window, cx);

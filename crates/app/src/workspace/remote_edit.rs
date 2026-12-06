@@ -550,37 +550,16 @@ impl Workspace {
             None => "This is a large file. Download a copy to edit?".to_string(),
         };
 
-        let card = div()
+        let card = crate::workspace::modals::modal_card(&theme, 440.0)
             .key_context("EditConflictModal")
             .track_focus(&self.modal_focus)
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(px(420.0))
-            .p_4()
-            .bg(theme.colors.elevated_surface)
-            .border_1()
-            .border_color(theme.colors.border)
-            .rounded(theme.sizes.modal_radius)
-            .shadow(theme.shadow_modal())
+            .child(crate::workspace::modals::modal_header(
+                &theme,
+                "Edit Large File?",
+                body,
+            ))
             .child(
-                div()
-                    .text_role(&theme, theme.typography.title)
-                    .text_color(theme.colors.text)
-                    .child("Edit Large File?"),
-            )
-            .child(
-                div()
-                    .text_role(&theme, theme.typography.secondary)
-                    .text_color(theme.colors.text_muted)
-                    .child(body),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .justify_end()
-                    .gap_2()
+                crate::workspace::modals::modal_action_row(&theme)
                     .child(
                         text_button("large-edit-cancel", "Cancel").on_click(cx.listener(
                             |workspace, _event, window, cx| {
@@ -600,16 +579,7 @@ impl Workspace {
             );
 
         Some(
-            div()
-                .id("large-edit-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.scrim())
-                .opacity(fade.opacity())
+            crate::workspace::modals::modal_scrim("large-edit-scrim", &theme, fade.opacity())
                 .child(card)
                 .into_any_element(),
         )
@@ -647,48 +617,36 @@ impl Workspace {
             .edit_sessions
             .session(id)
             .and_then(|session| self.modal_target_context(session.tab_id));
-        let card = div()
+        let card = crate::workspace::modals::modal_card(&theme, 480.0)
             .key_context("EditConflictModal")
             .track_focus(&self.modal_focus)
-            .flex()
-            .flex_col()
-            .gap_3()
-            .w(px(460.0))
-            .p_4()
-            .bg(theme.colors.elevated_surface)
-            .border_1()
-            .border_color(theme.colors.border)
-            .rounded(theme.sizes.modal_radius)
-            .shadow(theme.shadow_modal())
             .child(
                 div()
-                    .text_role(&theme, theme.typography.title)
-                    .text_color(theme.colors.text)
-                    .child("Server File Changed"),
-            )
-            .when_some(target_label, |card, context| {
-                card.child(
-                    div()
-                        .text_role(&theme, theme.typography.label)
-                        .text_color(theme.colors.text_muted)
-                        .child(context),
-                )
-            })
-            .child(
-                div()
-                    .text_role(&theme, theme.typography.secondary)
-                    .text_color(theme.colors.text_muted)
-                    .child(
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(crate::workspace::modals::modal_title(
+                        &theme,
+                        "Server File Changed",
+                    ))
+                    .when_some(target_label, |header, context| {
+                        header.child(
+                            div()
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_muted)
+                                .child(context),
+                        )
+                    })
+                    .child(crate::workspace::modals::modal_secondary_text(
+                        &theme,
                         "The server file changed after you opened it. Replacing it will discard those changes.",
-                    ),
+                    )),
             )
             .when(!diff_tool_available, |card| {
-                card.child(
-                    div()
-                        .text_role(&theme, theme.typography.secondary)
-                        .text_color(theme.colors.text_muted)
-                        .child("No supported diff tool found (/usr/bin/opendiff or code)."),
-                )
+                card.child(crate::workspace::modals::modal_secondary_text(
+                    &theme,
+                    "No supported diff tool found (/usr/bin/opendiff or code).",
+                ))
             })
             .when_some(compare_error, |card, error| {
                 card.child(
@@ -704,7 +662,10 @@ impl Workspace {
                     .flex_wrap()
                     .justify_between()
                     .items_center()
-                    .gap_2()
+                    .gap(px(8.0))
+                    .pt(px(16.0))
+                    .border_t_1()
+                    .border_color(theme.colors.border)
                     .child({
                         let is_disabled = !diff_tool_available || is_loading;
                         let mut compare_button = text_button(

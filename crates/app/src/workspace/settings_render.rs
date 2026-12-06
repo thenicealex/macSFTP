@@ -35,8 +35,8 @@ impl crate::workspace::Workspace {
             Button::new(id)
                 .w_full()
                 .justify_start()
-                .h(px(30.0))
-                .px_2p5()
+                .h(px(34.0))
+                .px(px(12.0))
                 .rounded(px(6.0))
                 // The transparent border reserves the one pixel the focus ring
                 // needs, so focusing never shifts the label.
@@ -155,13 +155,13 @@ impl crate::workspace::Workspace {
                     .min_h_0()
                     .child(
                         div()
-                            .w(px(176.0))
+                            .w(px(196.0))
                             .flex_none()
-                            .px_2p5()
-                            .py_3()
+                            .px(px(12.0))
+                            .py(px(16.0))
                             .flex()
                             .flex_col()
-                            .gap_0p5()
+                            .gap(px(4.0))
                             .bg(theme.colors.surface)
                             .border_r_1()
                             .border_color(theme.colors.border)
@@ -289,184 +289,153 @@ impl crate::workspace::Workspace {
         let on_preserve_permissions =
             settings_toggle_handler(weak, Workspace::set_metadata_preserve_permissions);
 
-        let form = div()
-            .flex_none()
-            .w_full()
-            .px_6()
-            .py_5()
-            .track_focus(&self.workspace_focus)
-            .child(
-                div()
-                    .max_w(px(560.0))
-                    .mx_auto()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .px_1()
-                            .text_role(&theme, theme.typography.title)
-                            .text_color(theme.colors.text)
-                            .child("General"),
-                    )
-                    .child(settings_section_card(
-                        "Appearance",
-                        "",
-                        vec![
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_4()
-                                .px_4()
-                                .py_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_role(&theme, theme.typography.body_medium)
-                                                .text_color(theme.colors.text)
-                                                .child("Theme"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_role(&theme, theme.typography.secondary)
-                                                .text_color(theme.colors.text_muted)
-                                                .child("Follow system, or pick Light or Dark."),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .flex_none()
-                                        .gap_3()
-                                        .child(appearance_tile(
-                                            "appearance-system",
-                                            "Auto",
-                                            AppearancePreference::System,
-                                            cx,
-                                        ))
-                                        .child(appearance_tile(
-                                            "appearance-light",
-                                            "Light",
-                                            AppearancePreference::Light,
-                                            cx,
-                                        ))
-                                        .child(appearance_tile(
-                                            "appearance-dark",
-                                            "Dark",
-                                            AppearancePreference::Dark,
-                                            cx,
-                                        )),
-                                )
-                                .into_any_element(),
-                        ],
-                        &theme,
-                    ))
-                    .child(settings_section_card(
-                        "Behavior",
-                        "",
-                        vec![
-                            settings_switch_row(
-                                "settings-confirm-delete",
-                                "Confirm before delete",
-                                None,
-                                confirm_delete,
-                                on_confirm_delete,
-                                &theme,
-                            ),
-                            settings_inset_divider(&theme),
-                            settings_switch_row(
-                                "settings-show-local-hidden-files",
-                                "Show hidden local files",
-                                Some("Default for new local tabs. Dotfiles and macOS hidden items."),
-                                show_local_hidden_files,
-                                on_show_local_hidden,
-                                &theme,
-                            ),
-                            settings_inset_divider(&theme),
-                            settings_switch_row(
-                                "settings-show-remote-hidden-files",
-                                "Show hidden server files",
-                                Some("Default for new server tabs."),
-                                show_remote_hidden_files,
-                                on_show_remote_hidden,
-                                &theme,
-                            ),
-                        ],
-                        &theme,
-                    ))
-                    .child(
+        let form = settings_page_shell(
+            &self.workspace_focus,
+            div()
+                .max_w(px(620.0))
+                .mx_auto()
+                .flex()
+                .flex_col()
+                .gap(px(24.0))
+                .child(
+                    div()
+                        .px_1()
+                        .text_role(&theme, theme.typography.title)
+                        .text_color(theme.colors.text)
+                        .child("General"),
+                )
+                .child(settings_section_card(
+                    "Appearance",
+                    "",
+                    vec![
                         div()
                             .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(settings_section_card(
-                                "Transfers",
-                                "",
-                                vec![
-                                    settings_switch_row(
-                                        "settings-preserve-mtime",
-                                        "Preserve modification time",
-                                        None,
-                                        preserve_mtime,
-                                        on_preserve_mtime,
-                                        &theme,
-                                    ),
-                                    settings_inset_divider(&theme),
-                                    settings_switch_row(
-                                        "settings-preserve-permissions",
-                                        "Preserve permissions",
-                                        None,
-                                        preserve_permissions,
-                                        on_preserve_permissions,
-                                        &theme,
-                                    ),
-                                ],
-                                &theme,
-                            ))
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.0))
+                            .px(px(16.0))
+                            .py(px(12.0))
                             .child(
                                 div()
-                                    .px_1()
-                                    .text_role(&theme, theme.typography.secondary)
-                                    .text_color(theme.colors.text_muted)
-                                    .child("Applies to new transfers. Remote-edit uploads always keep their timestamp."),
-                            ),
-                    )
-                    .child(settings_section_card(
-                        "Diagnostics",
-                        "",
-                        vec![
-                            settings_action_row(
-                                "Diagnostic logs",
-                                None,
-                                text_button("open-log-folder", "Show Logs")
-                                    .on_click(cx.listener(|workspace, _event, _window, cx| {
-                                        workspace.open_log_folder(cx);
-                                    }))
-                                    .into_any_element(),
-                                &theme,
-                            ),
-                            settings_inset_divider(&theme),
-                            settings_action_row(
-                                "Version details",
-                                None,
-                                text_button("copy-version", "Copy Version Info")
-                                    .on_click(cx.listener(|workspace, _event, _window, cx| {
-                                        workspace.copy_version_info(cx);
-                                    }))
-                                    .into_any_element(),
-                                &theme,
-                            ),
-                        ],
-                        &theme,
-                    )),
-            );
+                                    .text_role(&theme, theme.typography.body_medium)
+                                    .text_color(theme.colors.text)
+                                    .child("Theme"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_none()
+                                    .gap_3()
+                                    .child(appearance_tile(
+                                        "appearance-system",
+                                        "Auto",
+                                        AppearancePreference::System,
+                                        cx,
+                                    ))
+                                    .child(appearance_tile(
+                                        "appearance-light",
+                                        "Light",
+                                        AppearancePreference::Light,
+                                        cx,
+                                    ))
+                                    .child(appearance_tile(
+                                        "appearance-dark",
+                                        "Dark",
+                                        AppearancePreference::Dark,
+                                        cx,
+                                    )),
+                            )
+                            .into_any_element(),
+                    ],
+                    &theme,
+                ))
+                .child(settings_section_card(
+                    "Behavior",
+                    "",
+                    vec![
+                        settings_switch_row(
+                            "settings-confirm-delete",
+                            "Confirm before delete",
+                            None,
+                            confirm_delete,
+                            on_confirm_delete,
+                            &theme,
+                        ),
+                        settings_inset_divider(&theme),
+                        settings_switch_row(
+                            "settings-show-local-hidden-files",
+                            "Show hidden local files",
+                            None,
+                            show_local_hidden_files,
+                            on_show_local_hidden,
+                            &theme,
+                        ),
+                        settings_inset_divider(&theme),
+                        settings_switch_row(
+                            "settings-show-remote-hidden-files",
+                            "Show hidden server files",
+                            None,
+                            show_remote_hidden_files,
+                            on_show_remote_hidden,
+                            &theme,
+                        ),
+                    ],
+                    &theme,
+                ))
+                .child(settings_section_card(
+                    "Transfers",
+                    "",
+                    vec![
+                        settings_switch_row(
+                            "settings-preserve-mtime",
+                            "Preserve modification time",
+                            None,
+                            preserve_mtime,
+                            on_preserve_mtime,
+                            &theme,
+                        ),
+                        settings_inset_divider(&theme),
+                        settings_switch_row(
+                            "settings-preserve-permissions",
+                            "Preserve permissions",
+                            None,
+                            preserve_permissions,
+                            on_preserve_permissions,
+                            &theme,
+                        ),
+                    ],
+                    &theme,
+                ))
+                .child(settings_section_card(
+                    "Diagnostics",
+                    "",
+                    vec![
+                        settings_action_row(
+                            "Diagnostic logs",
+                            None,
+                            text_button("open-log-folder", "Show Logs")
+                                .on_click(cx.listener(|workspace, _event, _window, cx| {
+                                    workspace.open_log_folder(cx);
+                                }))
+                                .into_any_element(),
+                            &theme,
+                        ),
+                        settings_inset_divider(&theme),
+                        settings_action_row(
+                            "Version details",
+                            None,
+                            text_button("copy-version", "Copy Version Info")
+                                .on_click(cx.listener(|workspace, _event, _window, cx| {
+                                    workspace.copy_version_info(cx);
+                                }))
+                                .into_any_element(),
+                            &theme,
+                        ),
+                    ],
+                    &theme,
+                )),
+        );
 
         macsftp_ui::scroll_area(
             "settings-general-scroll",
@@ -486,79 +455,63 @@ impl crate::workspace::Workspace {
     ) -> gpui_kit::AnyElement {
         let theme = cx.theme().clone();
 
-        let file_editor_card = div()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .child(settings_section_card(
-                "Default Editor",
-                "",
-                vec![
-                    div()
-                        .px_4()
-                        .py_3()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_role(&theme, theme.typography.body_medium)
-                                .text_color(theme.colors.text)
-                                .child("Application or command"),
-                        )
-                        .child(
-                            div()
-                                .id("settings-external-editor")
-                                .on_click(cx.listener(|workspace, _event, window, cx| {
-                                    workspace.focus_external_editor(window, cx);
-                                }))
-                                .child(ordinary_text_field(
-                                    "settings-external-editor-input",
-                                    &self.settings.external_editor_input,
-                                )),
-                        )
-                        .into_any_element(),
-                ],
-                &theme,
-            ))
-            .child(
+        let file_editor_card = settings_section_card(
+            "Default Editor",
+            "",
+            vec![
                 div()
-                    .px_1()
-                    .text_role(&theme, theme.typography.secondary)
-                    .text_color(theme.colors.text_muted)
-                    .child("Leave blank to use your Mac’s default text editor."),
-            );
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_role(&theme, theme.typography.body_medium)
+                            .text_color(theme.colors.text)
+                            .child("Application or command"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-external-editor")
+                            .on_click(cx.listener(|workspace, _event, window, cx| {
+                                workspace.focus_external_editor(window, cx);
+                            }))
+                            .child(ordinary_text_field(
+                                "settings-external-editor-input",
+                                &self.settings.external_editor_input,
+                            )),
+                    )
+                    .into_any_element(),
+            ],
+            &theme,
+        );
 
         let editor_rules_card = settings_section_card(
             "File Associations",
-            "Open matching filenames in a dedicated application.",
+            "",
             vec![self.render_editor_rules(cx)],
             &theme,
         );
 
-        let form = div()
-            .flex_none()
-            .w_full()
-            .px_6()
-            .py_5()
-            .track_focus(&self.workspace_focus)
-            .child(
-                div()
-                    .max_w(px(560.0))
-                    .mx_auto()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .px_1()
-                            .text_role(&theme, theme.typography.title)
-                            .text_color(theme.colors.text)
-                            .child("Editor"),
-                    )
-                    .child(file_editor_card)
-                    .child(editor_rules_card),
-            );
+        let form = settings_page_shell(
+            &self.workspace_focus,
+            div()
+                .max_w(px(620.0))
+                .mx_auto()
+                .flex()
+                .flex_col()
+                .gap(px(24.0))
+                .child(
+                    div()
+                        .px_1()
+                        .text_role(&theme, theme.typography.title)
+                        .text_color(theme.colors.text)
+                        .child("Editor"),
+                )
+                .child(file_editor_card)
+                .child(editor_rules_card),
+        );
 
         macsftp_ui::scroll_area(
             "settings-editor-scroll",
@@ -676,8 +629,7 @@ impl crate::workspace::Workspace {
         if rules.is_empty() {
             content = content.child(
                 div()
-                    .px_4()
-                    .py_4()
+                    .p(px(16.0))
                     .text_role(&theme, theme.typography.secondary)
                     .text_color(theme.colors.text_muted)
                     .child("No file associations configured."),
@@ -692,9 +644,9 @@ impl crate::workspace::Workspace {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_3()
-                        .px_4()
-                        .py_2()
+                        .gap(px(12.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
                         .child(
                             div()
                                 .flex()
@@ -750,11 +702,11 @@ impl crate::workspace::Workspace {
         let add_form = div()
             .border_t_1()
             .border_color(theme.colors.border)
-            .px_4()
-            .py_2p5()
+            .px(px(16.0))
+            .py(px(12.0))
             .bg(settings_canvas_bg(&theme))
             .flex()
-            .gap_2()
+            .gap(px(8.0))
             .items_center()
             .child(div().w(px(140.0)).flex_none().child(ordinary_text_field(
                 "new-rule-pattern",
@@ -1005,8 +957,8 @@ impl crate::workspace::Workspace {
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .p_3()
+                    .gap(px(8.0))
+                    .p(px(12.0))
                     .bg(list_bg)
                     .border_r_1()
                     .border_color(theme.colors.border)
@@ -1049,15 +1001,23 @@ impl crate::workspace::Workspace {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .px_1()
-                            .text_role(&theme, theme.typography.label)
-                            .text_color(theme.colors.text_muted)
-                            .child("CONNECTIONS")
-                            .child(if filter_active {
-                                format!("{filtered_count} of {total_count}")
-                            } else {
-                                total_count.to_string()
-                            }),
+                            .px(px(4.0))
+                            .child(
+                                div()
+                                    .text_role(&theme, theme.typography.label)
+                                    .text_color(theme.colors.text_muted)
+                                    .child("Connections"),
+                            )
+                            .child(
+                                div()
+                                    .text_role(&theme, theme.typography.mono)
+                                    .text_color(theme.colors.text_muted)
+                                    .child(if filter_active {
+                                        format!("{filtered_count} of {total_count}")
+                                    } else {
+                                        total_count.to_string()
+                                    }),
+                            ),
                     )
                     .child(
                         text_button("settings-import-ssh-config", "Import SSH Config…").on_click(
@@ -1085,7 +1045,7 @@ impl crate::workspace::Workspace {
                     .bg(settings_canvas_bg(&theme))
                     .child(macsftp_ui::scroll_area(
                         "settings-profile-editor-scroll",
-                        div().flex_none().w_full().p_5().child(detail),
+                        div().flex_none().w_full().p(px(24.0)).child(detail),
                         &self.settings.editor_scroll,
                         &self.settings.editor_scrollbar,
                         window,
@@ -1122,10 +1082,10 @@ impl crate::workspace::Workspace {
         let labeled_row = |label: &'static str, content: gpui_kit::AnyElement| {
             div()
                 .flex()
-                .when(compact, |row| row.flex_col().items_start().gap_1p5())
-                .when(!compact, |row| row.items_center().gap_3())
-                .px_4()
-                .py_2p5()
+                .when(compact, |row| row.flex_col().items_start().gap(px(6.0)))
+                .when(!compact, |row| row.items_center().gap(px(12.0)))
+                .px(px(16.0))
+                .py(px(12.0))
                 .child(
                     div()
                         .when(!compact, |el| el.w(px(124.0)).flex_none())
@@ -1561,7 +1521,6 @@ impl crate::workspace::Workspace {
             &theme,
         ));
 
-        // Section 3: Connection Route
         let route_kind = editor.route_kind;
         let mut route_elements = vec![
             labeled_row(
@@ -1670,7 +1629,6 @@ impl crate::workspace::Workspace {
             &theme,
         ));
 
-        // Section 4: Preferences
         let preferences_card = settings_section_card(
             "Preferences",
             "",
@@ -1789,12 +1747,12 @@ fn settings_section_card(
     div()
         .flex()
         .flex_col()
-        .gap_1p5()
+        .gap(px(8.0))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap(px(4.0))
                 .px_1()
                 .child(
                     div()
@@ -1987,24 +1945,33 @@ fn appearance_preview_thumbnail(
 
 /// A settings row pairing a label and optional description on the left with an
 /// action control on the right.
-fn settings_action_row(
+fn settings_page_shell(focus: &gpui_kit::FocusHandle, content: gpui_kit::Div) -> gpui_kit::Div {
+    div()
+        .flex_none()
+        .w_full()
+        .p(px(24.0))
+        .track_focus(focus)
+        .child(content)
+}
+
+fn settings_row_shell(
     title: &'static str,
     description: Option<&'static str>,
-    action: gpui_kit::AnyElement,
+    trailing: impl IntoElement,
     theme: &Theme,
 ) -> gpui_kit::AnyElement {
     div()
         .flex()
         .items_center()
         .justify_between()
-        .gap_4()
-        .px_4()
-        .py_2p5()
+        .gap(px(16.0))
+        .px(px(16.0))
+        .py(px(12.0))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_0p5()
+                .gap(px(4.0))
                 .min_w_0()
                 .child(
                     div()
@@ -2021,8 +1988,17 @@ fn settings_action_row(
                     )
                 }),
         )
-        .child(action)
+        .child(trailing)
         .into_any_element()
+}
+
+fn settings_action_row(
+    title: &'static str,
+    description: Option<&'static str>,
+    action: gpui_kit::AnyElement,
+    theme: &Theme,
+) -> gpui_kit::AnyElement {
+    settings_row_shell(title, description, action, theme)
 }
 
 /// A settings row with a label, optional explanation, and a controlled
@@ -2064,36 +2040,7 @@ fn settings_switch_row(
                 .bg(colors.switch_knob),
         );
 
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_4()
-        .px_4()
-        .py_2p5()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_role(theme, theme.typography.body_medium)
-                        .text_color(colors.text)
-                        .child(title),
-                )
-                .when_some(description, |col, desc| {
-                    col.child(
-                        div()
-                            .text_role(theme, theme.typography.secondary)
-                            .text_color(colors.text_muted)
-                            .child(desc),
-                    )
-                }),
-        )
-        .child(toggle)
-        .into_any_element()
+    settings_row_shell(title, description, toggle, theme)
 }
 
 impl crate::workspace::Workspace {
@@ -2161,22 +2108,30 @@ impl crate::workspace::Workspace {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
+                    .gap(px(8.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_l_2()
+                    .border_color(if selected {
+                        theme.colors.accent
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
                     .rounded(theme.sizes.button_radius)
                     .bg(if selected {
                         theme.colors.element_selected
                     } else {
-                        theme.colors.background
+                        gpui_kit::transparent_black()
                     })
-                    .hover(|style| style.bg(theme.colors.element_hover))
+                    .when(!selected, |row| {
+                        row.hover(|style| style.bg(theme.colors.element_hover))
+                    })
                     .child(
                         div()
                             .id(("settings-ssh-import-toggle", index))
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(8.0))
                             .min_w_0()
                             .flex_1()
                             .cursor_pointer()
@@ -2185,14 +2140,31 @@ impl crate::workspace::Workspace {
                             }))
                             .child(
                                 div()
+                                    .size(px(16.0))
                                     .flex_none()
-                                    .text_role(&theme, theme.typography.mono)
-                                    .text_color(if selected {
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if selected {
                                         theme.colors.accent
                                     } else {
-                                        theme.colors.text_muted
+                                        theme.colors.border
                                     })
-                                    .child(if selected { "[✓]" } else { "[ ]" }),
+                                    .bg(if selected {
+                                        theme.colors.accent
+                                    } else {
+                                        theme.input_background(false)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(selected, |indicator| {
+                                        indicator.child(
+                                            div()
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(theme.colors.switch_knob),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()

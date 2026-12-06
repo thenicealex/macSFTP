@@ -401,26 +401,42 @@ impl crate::workspace::Workspace {
                         .flex()
                         .flex_none()
                         .items_center()
-                        .gap_1()
+                        .justify_between()
+                        .gap(px(8.0))
                         .h(px(24.0))
-                        .px_2()
-                        .text_role(&theme, theme.typography.label)
-                        .text_color(theme.colors.text_muted)
+                        .px(px(12.0))
+                        .rounded(theme.sizes.button_radius)
+                        .cursor_pointer()
                         .hover(|style| style.bg(theme.colors.element_hover))
                         .on_click(cx.listener(move |workspace, _event, _window, cx| {
                             let next = !workspace.transfer_drawer.is_expanded(section);
                             workspace.transfer_drawer.set_expanded(section, next);
                             cx.notify();
                         }))
-                        .child(icon(
-                            if expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            },
-                            theme.colors.text_muted,
-                        ))
-                        .child(format!("{label} ({})", section_data.total)),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_muted)
+                                .child(icon(
+                                    if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    },
+                                    theme.colors.text_muted,
+                                ))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_role(&theme, theme.typography.mono)
+                                .text_color(theme.colors.text_muted)
+                                .child(section_data.total.to_string()),
+                        ),
                 );
                 if !expanded {
                     continue;
@@ -483,7 +499,18 @@ impl crate::workspace::Workspace {
     ) -> macsftp_ui::TransferRow {
         let theme = cx.theme().clone();
         let job_id = job.id;
-        let title = transfer_title(job);
+        let full_title = transfer_title(job);
+        let source_path = match &job.source {
+            macsftp_core::TransferEndpoint::Local(path) => path.as_str(),
+            macsftp_core::TransferEndpoint::Remote(path) => path.as_str(),
+        };
+        let display_title = source_path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+            .unwrap_or(source_path)
+            .to_string();
 
         let (state_label, state_color): (SharedString, Hsla) = match &job.state {
             TransferState::Queued => ("Waiting".into(), theme.colors.text_muted),
@@ -566,10 +593,11 @@ impl crate::workspace::Workspace {
         let mut row = transfer_row(
             ("transfer", job_id.0),
             job.direction,
-            title,
+            display_title,
             state_label,
             state_color,
         )
+        .title_tooltip(full_title)
         .detail(detail);
 
         row = match &job.state {

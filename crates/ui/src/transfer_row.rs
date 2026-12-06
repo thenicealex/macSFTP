@@ -18,6 +18,7 @@ pub struct TransferRow {
     id: ElementId,
     direction: TransferDirection,
     title: SharedString,
+    title_tooltip: Option<SharedString>,
     state_label: SharedString,
     state_color: Hsla,
     /// `None` hides the bar fill entirely (e.g. queued).
@@ -40,6 +41,7 @@ pub fn transfer_row(
         id: id.into(),
         direction,
         title: title.into(),
+        title_tooltip: None,
         state_label: state_label.into(),
         state_color,
         progress: None,
@@ -52,6 +54,11 @@ pub fn transfer_row(
 }
 
 impl TransferRow {
+    pub fn title_tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.title_tooltip = Some(tooltip.into());
+        self
+    }
+
     pub fn progress(mut self, fraction: f32, color: Hsla) -> Self {
         self.progress = Some(fraction.clamp(0.0, 1.0));
         self.progress_color = Some(color);
@@ -134,6 +141,8 @@ impl RenderOnce for TransferRow {
             theme.colors.text_muted
         };
 
+        let title_tooltip = self.title_tooltip.unwrap_or_else(|| self.title.clone());
+
         div()
             .id(self.id)
             .flex()
@@ -160,7 +169,7 @@ impl RenderOnce for TransferRow {
                             .truncate()
                             .text_role(theme, theme.typography.body_medium)
                             .text_color(theme.colors.text)
-                            .tooltip(text_tooltip(self.title.clone()))
+                            .tooltip(text_tooltip(title_tooltip))
                             .child(self.title),
                     )
                     .child(
