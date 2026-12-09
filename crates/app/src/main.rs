@@ -11,8 +11,8 @@ mod session_coordinator;
 mod workspace;
 
 use gpui_kit::{
-    App, AppContext, Bounds, Global, TitlebarOptions, WindowBounds, WindowHandle, WindowOptions,
-    point, px, size,
+    App, AppContext, Bounds, Global, Task, TaskExt as _, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowOptions, point, px, size,
 };
 use macsftp_core::RuntimeBridgeConfig;
 use macsftp_platform::{AppPaths, prune_log_files, write_crash_marker};
@@ -160,9 +160,8 @@ fn main() {
         // by an older build or interrupted close callback before a fresh tab
         // can encounter them through `find_active`.
         crate::workspace::cleanup_orphaned_edit_sessions(cx);
-        if let Err(error) = open_workspace_window(cx, None) {
-            error!(error = ?error, "failed to reopen window");
-        }
+        let is_first_window = cx.windows().is_empty();
+        open_workspace_window(cx, None, is_first_window).detach_and_log_err(cx);
     });
     app.run(|cx: &mut App| {
         macsftp_ui::init(cx);
@@ -252,17 +251,22 @@ fn main() {
         // Registered at the App level so it fires regardless of which
         // window — if any — is focused.
         cx.on_action(|_: &NewWindow, cx: &mut App| {
-            if let Err(error) = open_workspace_window(cx, None) {
-                error!(error = ?error, "failed to open new window");
-            }
+            let is_first_window = cx.windows().is_empty();
+            open_workspace_window(cx, None, is_first_window).detach_and_log_err(cx);
         });
 
         cx.set_menus(menu_bar());
 
-        if let Err(error) = restore_workspace_windows(cx) {
-            error!(error = ?error, "failed to open macSFTP window");
-            cx.quit();
-        }
+        // A dropped `open_window` task cancels the window, so keep the restore
+        // task alive: quitting on failure must wait until the task resolves.
+        let restore = restore_workspace_windows(cx);
+        cx.spawn(async move |cx| {
+            if let Err(error) = restore.await {
+                error!(error = ?error, "failed to open macSFTP window");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
     });
 }
 
@@ -274,10 +278,16 @@ fn main() {
 /// [`RuntimeController`] and shares `AppResources`/`SharedTransfers` with
 /// every other window. Runtime events are consumed once by
 /// [`AppEventCoordinator`].
+///
+/// gpui-kit 0.13 opens windows asynchronously, so the returned task resolves
+/// once the window exists; callers must await or detach it (dropping it
+/// cancels the window). `is_first_window` is computed by the caller because
+/// pending open tasks have not yet inserted their windows into `App`.
 fn open_workspace_window(
     cx: &mut App,
     restore_session: Option<SessionWindowSnapshot>,
-) -> gpui_kit::Result<WindowHandle<gpui_kit::base::Root>> {
+    is_first_window: bool,
+) -> Task<gpui_kit::Result<WindowHandle<gpui_kit::base::Root>>> {
     let runtime_client = {
         let handle = cx.global::<RuntimeHandle>();
         let controller = handle
@@ -287,7 +297,6 @@ fn open_workspace_window(
         controller.client()
     };
 
-    let is_first_window = cx.windows().is_empty();
     let window_session_id = restore_session
         .as_ref()
         .map(|snapshot| snapshot.id)
@@ -324,7 +333,9 @@ fn open_workspace_window(
             }),
             ..Default::default()
         },
-        |window, cx| {
+        // The builder is `'static`: it owns the client, window id and restore
+        // snapshot instead of borrowing anything from this function.
+        move |window, cx| {
             let workspace = cx.new(|cx| {
                 Workspace::new(
                     runtime_client,
@@ -336,36 +347,59 @@ fn open_workspace_window(
             });
             cx.new(|cx| gpui_kit::base::Root::new(workspace, window, cx))
         },
-    )?;
-    cx.global_mut::<SessionCoordinator>()
-        .register_window(window_session_id);
-    present_orphaned_transfer_conflicts(cx);
-    cx.activate(true);
-    Ok(window)
+    );
+    cx.spawn(async move |cx| {
+        let window = window.await?;
+        cx.update(|cx| {
+            cx.global_mut::<SessionCoordinator>()
+                .register_window(window_session_id);
+            present_orphaned_transfer_conflicts(cx);
+            cx.activate(true);
+        });
+        Ok(window)
+    })
 }
 
-fn restore_workspace_windows(cx: &mut App) -> gpui_kit::Result<()> {
+fn restore_workspace_windows(cx: &mut App) -> Task<gpui_kit::Result<()>> {
     let session = cx.global_mut::<SessionCoordinator>().take_restore_session();
-    if session.windows.is_empty() {
-        open_workspace_window(cx, None)?;
-        return Ok(());
+    let is_first_window = cx.windows().is_empty();
+    // A fresh launch has no saved windows: open one without an active-window
+    // restore. Otherwise restore each snapshot and remember which one was
+    // active so it can be raised once all windows exist.
+    let (snapshots, active_window_index) = if session.windows.is_empty() {
+        (vec![None], None)
+    } else {
+        let index = session
+            .active_window_index
+            .min(session.windows.len().saturating_sub(1));
+        (session.windows.into_iter().map(Some).collect(), Some(index))
+    };
+
+    let mut tasks = Vec::with_capacity(snapshots.len());
+    for (index, snapshot) in snapshots.into_iter().enumerate() {
+        tasks.push(open_workspace_window(
+            cx,
+            snapshot,
+            is_first_window && index == 0,
+        ));
     }
 
-    let active_window_index = session
-        .active_window_index
-        .min(session.windows.len().saturating_sub(1));
-    let mut active_window = None;
-    for (index, snapshot) in session.windows.into_iter().enumerate() {
-        let window = open_workspace_window(cx, Some(snapshot))?;
-        if index == active_window_index {
-            active_window = Some(window);
+    cx.spawn(async move |cx| {
+        let mut active_window = None;
+        for (index, task) in tasks.into_iter().enumerate() {
+            let window = task.await?;
+            if Some(index) == active_window_index {
+                active_window = Some(window);
+            }
         }
-    }
-    if let Some(window) = active_window {
-        window.update(cx, |_workspace, window, _cx| window.activate_window())?;
-    }
-    cx.activate(true);
-    Ok(())
+        cx.update(|cx| {
+            if let Some(window) = active_window {
+                window.update(cx, |_workspace, window, _cx| window.activate_window())?;
+            }
+            cx.activate(true);
+            Ok(())
+        })
+    })
 }
 
 #[cfg(test)]

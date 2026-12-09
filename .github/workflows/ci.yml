@@ -36,14 +36,14 @@ jobs:
         # Keep this version aligned with rust-toolchain.toml.
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.0
           components: rustfmt, clippy
 
       - name: Remove unused preinstalled Rust toolchains
         run: |
           for tc in $(rustup toolchain list | awk '{print $1}'); do
             case "$tc" in
-              1.98.0*) ;;
+              1.100.0*) ;;
               *) rustup toolchain uninstall "$tc" ;;
             esac
           done
@@ -98,7 +98,7 @@ jobs:
       - name: Audit dependencies
         uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
-          rust-version: 1.98.0
+          rust-version: 1.100.0
           arguments: --all-features --locked
 
   password-auth:
@@ -117,13 +117,13 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.0
 
       - name: Remove unused preinstalled Rust toolchains
         run: |
           for tc in $(rustup toolchain list | awk '{print $1}'); do
             case "$tc" in
-              1.98.0*) ;;
+              1.100.0*) ;;
               *) rustup toolchain uninstall "$tc" ;;
             esac
           done
@@ -152,7 +152,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
         with:
-          toolchain: 1.98.0
+          toolchain: 1.100.0
 
       - name: Install ripgrep
         run: sudo apt-get install -y ripgrep

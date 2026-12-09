@@ -100,7 +100,7 @@ impl ChannelAccounting {
         F: FnMut(ChannelCounts) -> ChannelCounts,
     {
         let mut updated = ChannelCounts::default();
-        let prev_bits = match self.counts.fetch_update(
+        let prev_bits = match self.counts.try_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
             |bits| {
@@ -216,7 +216,7 @@ impl ChannelAccounting {
             return None;
         }
         let mut next_cap = MIN_CHANNELS_PER_CONNECTION;
-        let updated = self.max_transfer_channels.fetch_update(
+        let updated = self.max_transfer_channels.try_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
             |current| {
@@ -257,7 +257,7 @@ impl ChannelAccounting {
         let ceiling = self
             .transfer_channel_ceiling
             .load(std::sync::atomic::Ordering::Acquire);
-        let _ = self.max_transfer_channels.fetch_update(
+        let _ = self.max_transfer_channels.try_update(
             std::sync::atomic::Ordering::AcqRel,
             std::sync::atomic::Ordering::Acquire,
             |current| {

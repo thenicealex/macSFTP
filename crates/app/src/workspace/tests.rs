@@ -9991,30 +9991,53 @@ fn regenerate_workspace_ux_evidence() {
 
     let channels = BridgeChannels::new(&RuntimeBridgeConfig::default());
     let client = RuntimeClient::new(channels.command_tx.clone());
-    let mut workspace_slot: Option<Entity<Workspace>> = None;
-    let (window, _) = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
-                        origin: Default::default(),
-                        size: size(px(720.0), px(480.0)),
-                    })),
-                    focus: false,
-                    show: false,
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    let workspace =
-                        cx.new(|cx| Workspace::new(client, window_session_id, None, window, cx));
-                    workspace_slot = Some(workspace.clone());
-                    cx.new(|cx| gpui_kit::base::Root::new(workspace, window, cx))
-                },
-            )
+    // gpui-kit 0.13 requires a `'static` open_window builder and resolves the
+    // window through a Task. Shared slots replace the borrowed locals: the
+    // builder records the workspace entity, and a detached continuation keeps
+    // the task alive and records its result for the headless dispatcher to run.
+    let workspace_slot: Rc<RefCell<Option<Entity<Workspace>>>> = Rc::new(RefCell::new(None));
+    let opened: Rc<RefCell<Option<Result<gpui_kit::AnyWindowHandle, String>>>> =
+        Rc::new(RefCell::new(None));
+    cx.update(|cx| {
+        let workspace_slot = workspace_slot.clone();
+        let opened = opened.clone();
+        let task = gpui_kit::open_window(
+            gpui_kit::WindowOptions {
+                window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds {
+                    origin: Default::default(),
+                    size: size(px(720.0), px(480.0)),
+                })),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| {
+                let workspace =
+                    cx.new(|cx| Workspace::new(client, window_session_id, None, window, cx));
+                *workspace_slot.borrow_mut() = Some(workspace.clone());
+                cx.new(|cx| gpui_kit::base::Root::new(workspace, window, cx))
+            },
+        );
+        cx.spawn(async move |_| {
+            let result = task
+                .await
+                .map(|(window, _)| window)
+                .map_err(|error| error.to_string());
+            *opened.borrow_mut() = Some(result);
         })
+        .detach();
+    });
+    cx.run_until_parked();
+    let window = opened
+        .borrow_mut()
+        .take()
+        .expect("headless window task must finish")
         .expect("headless window must open");
-    let workspace = workspace_slot.expect("root builder must capture the workspace entity");
+    let workspace = workspace_slot
+        .borrow_mut()
+        .take()
+        .expect("root builder must capture the workspace entity");
 
     let capture = |cx: &mut HeadlessAppContext, name: &str| {
         cx.update_window(window, |_, window, cx| {
