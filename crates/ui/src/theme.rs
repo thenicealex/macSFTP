@@ -249,41 +249,40 @@ impl Theme {
     /// Project tokens are the single source for Base behavior and presentation.
     pub fn install(self, cx: &mut App) {
         init(cx);
-        let colors = gpui_kit::base::ColorTokens {
-            background: self.colors.background,
-            foreground: self.colors.text,
-            surface: self.colors.elevated_surface,
-            surface_foreground: self.colors.text,
-            primary: self.colors.accent,
-            primary_foreground: self.colors.text_on_accent,
-            secondary: self.colors.surface,
-            secondary_foreground: self.colors.text,
-            muted: self.colors.surface,
-            muted_foreground: self.colors.input_placeholder,
-            accent: self.colors.element_hover,
-            accent_foreground: self.colors.text,
-            destructive: self.colors.error,
-            destructive_foreground: self.colors.text_on_accent,
-            border: self.colors.border,
-            input: self.colors.background,
-            ring: self.colors.border_focused,
-            selection: self.colors.input_selection,
-        };
-        let mut tokens = gpui_kit::base::SemanticThemeTokens {
-            colors,
-            ..Default::default()
-        };
+        // Base's token structs are `#[non_exhaustive]`: construct via
+        // `Default` and assign every field so new upstream fields keep their
+        // defaults instead of breaking this mapping.
+        let mut colors = gpui_kit::base::ColorTokens::default();
+        colors.background = self.colors.background;
+        colors.foreground = self.colors.text;
+        colors.surface = self.colors.elevated_surface;
+        colors.surface_foreground = self.colors.text;
+        colors.primary = self.colors.accent;
+        colors.primary_foreground = self.colors.text_on_accent;
+        colors.secondary = self.colors.surface;
+        colors.secondary_foreground = self.colors.text;
+        colors.muted = self.colors.surface;
+        colors.muted_foreground = self.colors.input_placeholder;
+        colors.accent = self.colors.element_hover;
+        colors.accent_foreground = self.colors.text;
+        colors.destructive = self.colors.error;
+        colors.destructive_foreground = self.colors.text_on_accent;
+        colors.border = self.colors.border;
+        colors.input = self.colors.background;
+        colors.ring = self.colors.border_focused;
+        colors.selection = self.colors.input_selection;
+        let mut tokens = gpui_kit::base::SemanticThemeTokens::default();
+        tokens.colors = colors;
         tokens.typography.md.size = px(UI_FONT_SIZE);
         tokens.typography.sans = self.fonts.ui_family.clone();
         tokens.typography.mono = self.fonts.mono_family.clone();
-        cx.set_global(gpui_kit::base::Theme {
-            appearance: match self.appearance {
-                Appearance::Dark => gpui_kit::base::ThemeAppearance::Dark,
-                Appearance::Light => gpui_kit::base::ThemeAppearance::Light,
-            },
-            tokens,
-            ..Default::default()
-        });
+        let mut theme = gpui_kit::base::Theme::default();
+        theme.appearance = match self.appearance {
+            Appearance::Dark => gpui_kit::base::ThemeAppearance::Dark,
+            Appearance::Light => gpui_kit::base::ThemeAppearance::Light,
+        };
+        theme.tokens = tokens;
+        cx.set_global(theme);
         cx.set_global(self);
         cx.refresh_windows();
     }

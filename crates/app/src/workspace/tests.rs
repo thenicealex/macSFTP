@@ -2,8 +2,8 @@
 #![allow(clippy::unwrap_used)]
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, IntoElement, Pixels, Render, ScrollDelta,
-    ScrollWheelEvent, TestAppContext, VisualTestContext, Window, div, point, px, size,
+    App, AppContext as _, Context, Entity, IntoElement, Pixels, Render, ScrollDelta, ScrollEvent,
+    TestAppContext, VisualTestContext, Window, div, point, px, size,
 };
 use macsftp_core::{
     AppCommand, AuthCredential, AuthMethod, AuthMethodKind, ConflictDecision, ConflictPolicy,
@@ -1311,7 +1311,7 @@ fn compact_workspace_scrolls_recent_connections(cx: &mut TestAppContext) {
         "overflowing recent connections start at the viewport top: {card:?} in {viewport:?}"
     );
     let position = viewport.center();
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position,
         delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
         ..Default::default()
@@ -2222,7 +2222,7 @@ fn profile_editor_scrolls_at_minimum_window_size(cx: &mut TestAppContext) {
     let thumb_before = cx
         .debug_bounds("settings-profile-editor-scroll-scrollbar-thumb")
         .expect("minimum-height profile editor must expose its custom scrollbar");
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: point(px(600.0), px(400.0)),
         delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
         ..Default::default()
@@ -8711,7 +8711,8 @@ fn explicit_filter_reduces_visible_local_entries(cx: &mut TestAppContext) {
 /// Type one printable key through the real key path (`key_char` is set the
 /// way the platform sets it for letters).
 fn type_letter(cx: &mut VisualTestContext, key: &str) {
-    let mut keystroke = gpui_kit::Keystroke::parse(key).expect("printable key parses");
+    let mut keystroke = gpui_kit::Keystroke::parse_with_os(key, gpui_kit::OperatingSystem::Mac)
+        .expect("printable key parses");
     keystroke.key_char = Some(key.to_string());
     cx.simulate_event(gpui_kit::KeyDownEvent {
         keystroke: keystroke.clone(),
@@ -10118,7 +10119,7 @@ fn regenerate_workspace_ux_evidence() {
         window.blur(cx);
         for _ in 0..4 {
             window.dispatch_event(
-                gpui_kit::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                gpui_kit::PlatformInput::Scroll(ScrollEvent {
                     position: point(px(540.0), px(180.0)),
                     delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
                     ..Default::default()
@@ -13788,7 +13789,7 @@ fn dual_empty_tabs_scroll_independently_and_launch_local_files_in_place(cx: &mut
     assert!(left_viewport.right() <= right_viewport.left());
 
     // Scroll only Left; Right's empty_scroll stays at 0.
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: left_viewport.center(),
         delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
         ..Default::default()

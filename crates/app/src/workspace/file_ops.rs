@@ -3,8 +3,7 @@
 use std::path::Path;
 
 use gpui_kit::{
-    Context, IntoElement, KeyDownEvent, ParentElement, SharedString, Styled, Window, div,
-    prelude::*, px,
+    Context, IntoElement, KeyDownEvent, ParentElement, SharedString, Styled, Window, div, px,
 };
 use macsftp_core::{
     AppCommand, ConnectionState, EntryPath, FileKind, FsCommand, FsEntryRef, FsOp, FsPath, FsScope,

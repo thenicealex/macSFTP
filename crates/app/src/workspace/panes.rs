@@ -1466,7 +1466,7 @@ impl crate::workspace::Workspace {
             let modifiers = event.modifiers();
             if modifiers.shift {
                 self.extend_selection_to(slot, index, cx);
-            } else if modifiers.platform || modifiers.secondary() {
+            } else if modifiers.platform || modifiers.secondary(cx) {
                 self.toggle_selection_at(slot, index, cx);
             } else {
                 self.select_index(slot, index, cx);

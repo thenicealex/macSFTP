@@ -630,7 +630,7 @@ mod tests {
                 .collect()
         }
 
-        let parse = |chord: &str| {
+        let parse = |chord: &'static str| {
             Keystroke::parse(chord).unwrap_or_else(|_| panic!("{chord} must be a valid chord"))
         };
 

@@ -549,7 +549,10 @@ mod tests {
     use super::{InputKeyResult, InputState, SecretInputState};
 
     fn key(name: &str) -> Keystroke {
-        Keystroke::parse(name).expect("test keystroke must parse")
+        // `parse` now requires a `'static` source; this helper builds names
+        // from runtime characters, so use the dynamic-input entry point.
+        Keystroke::parse_with_os(name, gpui_kit::OperatingSystem::Mac)
+            .expect("test keystroke must parse")
     }
 
     fn typed(character: char) -> Keystroke {

@@ -3,7 +3,7 @@ use std::path::Path;
 use gpui_kit::base::Button;
 use gpui_kit::{
     Context, Div, IntoElement, KeyDownEvent, ParentElement, SharedString, Stateful, Styled, Window,
-    div, prelude::*, px,
+    div, px,
 };
 use macsftp_core::{
     AppCommand, AuthMethodKind, ConflictDecision, ConflictDecisionCommand, ConflictRequestId,

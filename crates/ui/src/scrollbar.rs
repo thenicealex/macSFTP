@@ -323,8 +323,8 @@ mod tests {
     use std::ops::Range;
 
     use gpui_kit::{
-        Modifiers, ParentElement, Render, ScrollDelta, ScrollWheelEvent, Styled, TestAppContext,
-        Window, div, point, size, uniform_list,
+        Modifiers, ParentElement, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext, Window,
+        div, point, size, uniform_list,
     };
 
     use crate::theme::Theme;
@@ -592,7 +592,7 @@ mod tests {
         let thumb_before = cx
             .debug_bounds("test-scroll-area-scrollbar-thumb")
             .expect("overflowing content must render a scrollbar thumb");
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(px(100.0), px(100.0)),
             delta: ScrollDelta::Pixels(point(px(0.0), px(-80.0))),
             ..Default::default()
