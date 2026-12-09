@@ -6,7 +6,10 @@ build/
 .workbuddy/
 .DS_Store
 .worktrees/
-.superpowers/
+.agents/
+.impeccable/
+.alma/
 
 # Website lives in its own repository; the accidental gitlink was removed.
 website/
+.alma-snapshots
