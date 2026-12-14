@@ -41,3 +41,13 @@ unwrap_used = "deny"
 [patch.crates-io]
 block = { path = "crates/vendor-block" }
 russh = { path = "crates/vendor-russh" }
+
+[profile.release]
+# One codegen unit + thin LTO let rustc inline across the whole crate graph.
+# Thin LTO keeps the link step far cheaper than fat LTO on this 500-crate
+# workspace (measured in the perf report). `panic = "abort"` is deliberately
+# NOT set: main.rs installs a panic hook that writes a crash marker and the
+# unwinding path flushes logs/cleanup on exit.
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
