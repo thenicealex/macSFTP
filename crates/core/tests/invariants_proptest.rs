@@ -1618,3 +1618,234 @@ proptest! {
         }
     }
 }
+
+// ============================================================================
+// 9. visible_jobs() optimisation equivalence (hidden-id set vs. per-plan
+//    IdMatcher + hidden_roots Vec + O(jobs x plans) matcher scan)
+// ============================================================================
+
+/// Literal transcription of the pre-optimisation `visible_jobs()` filter,
+/// kept as the oracle for the property test. It intentionally uses the slow
+/// `Vec::contains` on hidden roots and one `IdMatcher` per plan.
+fn naive_visible_job_ids(store: &TransferStore) -> Vec<TransferId> {
+    let mut hidden_roots = Vec::with_capacity(store.plans.len());
+    let mut hidden_matchers = Vec::with_capacity(store.plans.len());
+
+    for (plan_idx, plan) in store.plans.iter().enumerate() {
+        let show_root = if plan.child_jobs.is_empty()
+            || matches!(plan.state, TransferPlanState::Planning)
+            || matches!(plan.state, TransferPlanState::Cancelled)
+        {
+            true
+        } else if matches!(plan.state, TransferPlanState::Failed { .. }) {
+            let children_are_terminal = if let Some(range) = store.child_jobs_slice_range(plan_idx)
+            {
+                store.jobs[range].iter().all(|job| {
+                    matches!(
+                        job.state,
+                        TransferState::Completed
+                            | TransferState::Skipped
+                            | TransferState::Failed { .. }
+                    )
+                })
+            } else {
+                plan.child_jobs.iter().all(|child_id| {
+                    store.find_job(*child_id).is_some_and(|job| {
+                        matches!(
+                            job.state,
+                            TransferState::Completed
+                                | TransferState::Skipped
+                                | TransferState::Failed { .. }
+                        )
+                    })
+                })
+            };
+            !children_are_terminal
+        } else {
+            false
+        };
+
+        if show_root {
+            hidden_matchers.push(IdMatcher::new(&plan.child_jobs));
+        } else {
+            hidden_roots.push(plan.root_job_id);
+        }
+    }
+
+    store
+        .jobs
+        .iter()
+        .filter(|job| {
+            !hidden_roots.contains(&job.id)
+                && !hidden_matchers
+                    .iter()
+                    .any(|matcher| matcher.contains(job.id))
+        })
+        .map(|job| job.id)
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+enum VisibleStep {
+    StartPlan { plan_id: u64 },
+    Progress { plan_id: u64, ids: Vec<u64> },
+    CompletePlan { plan_id: u64 },
+    CancelPlan { plan_id: u64 },
+    FailPlan { plan_id: u64 },
+    RunJob { id: u64 },
+    CompleteJob { id: u64 },
+    FailJob { id: u64 },
+    SkipJob { id: u64 },
+    UnsortChildren { plan_id: u64 },
+    ClearTerminal,
+}
+
+fn arb_visible_step() -> impl Strategy<Value = VisibleStep> {
+    prop_oneof![
+        3 => (1u64..=4).prop_map(|plan_id| VisibleStep::StartPlan { plan_id }),
+        8 => (1u64..=4, prop::collection::vec(2u64..=30, 1..=5))
+            .prop_map(|(plan_id, ids)| VisibleStep::Progress { plan_id, ids }),
+        2 => (1u64..=4).prop_map(|plan_id| VisibleStep::CompletePlan { plan_id }),
+        2 => (1u64..=4).prop_map(|plan_id| VisibleStep::CancelPlan { plan_id }),
+        2 => (1u64..=4).prop_map(|plan_id| VisibleStep::FailPlan { plan_id }),
+        3 => (2u64..=30).prop_map(|id| VisibleStep::RunJob { id }),
+        5 => (2u64..=30).prop_map(|id| VisibleStep::CompleteJob { id }),
+        3 => (2u64..=30).prop_map(|id| VisibleStep::FailJob { id }),
+        2 => (2u64..=30).prop_map(|id| VisibleStep::SkipJob { id }),
+        2 => (1u64..=4).prop_map(|plan_id| VisibleStep::UnsortChildren { plan_id }),
+        1 => Just(VisibleStep::ClearTerminal),
+    ]
+}
+
+fn apply_visible_step(store: &mut TransferStore, step: &VisibleStep, now: Timestamp) {
+    match step {
+        VisibleStep::StartPlan { plan_id } => {
+            store.apply_event(
+                &TransferEvent::PlanStarted(Box::new(sample_plan(*plan_id, *plan_id))),
+                now,
+            );
+        }
+        VisibleStep::Progress { plan_id, ids } => {
+            let child_jobs = ids
+                .iter()
+                .map(|&id| sample_job(id, TransferState::Queued))
+                .collect();
+            store.apply_event(
+                &TransferEvent::PlanProgress(TransferPlanProgress {
+                    plan_id: TransferPlanId(*plan_id),
+                    child_jobs,
+                    planned_count: ids.len(),
+                    total_bytes: Some((ids.len() as u64) * 10),
+                }),
+                now,
+            );
+        }
+        VisibleStep::CompletePlan { plan_id } => {
+            store.apply_event(
+                &TransferEvent::PlanCompleted {
+                    plan_id: TransferPlanId(*plan_id),
+                },
+                now,
+            );
+        }
+        VisibleStep::CancelPlan { plan_id } => {
+            store.apply_event(
+                &TransferEvent::PlanCancelled {
+                    plan_id: TransferPlanId(*plan_id),
+                },
+                now,
+            );
+        }
+        VisibleStep::FailPlan { plan_id } => {
+            store.apply_event(
+                &TransferEvent::PlanFailed {
+                    plan_id: TransferPlanId(*plan_id),
+                    error: sample_error(true),
+                },
+                now,
+            );
+        }
+        VisibleStep::RunJob { id } => {
+            let job = sample_job(
+                *id,
+                TransferState::Running {
+                    bytes_done: 0,
+                    bytes_total: Some(10),
+                    started_at: now,
+                },
+            );
+            store.apply_event(&TransferEvent::Running(TransferSnapshot { job }), now);
+        }
+        VisibleStep::CompleteJob { id } => {
+            store.apply_event(
+                &TransferEvent::Completed {
+                    transfer_id: TransferId(*id),
+                },
+                now,
+            );
+        }
+        VisibleStep::FailJob { id } => {
+            store.apply_event(
+                &TransferEvent::Failed(TransferFailure {
+                    transfer_id: TransferId(*id),
+                    error: sample_error(true),
+                }),
+                now,
+            );
+        }
+        VisibleStep::SkipJob { id } => {
+            store.apply_event(
+                &TransferEvent::Skipped {
+                    transfer_id: TransferId(*id),
+                },
+                now,
+            );
+        }
+        // `plans` / `child_jobs` are public: an out-of-order child list is a
+        // reachable state and forces `IdMatcher::Set` (HashSet rebuild) in the
+        // oracle, so the equivalence has to hold there too.
+        VisibleStep::UnsortChildren { plan_id } => {
+            if let Some(plan) = store
+                .plans
+                .iter_mut()
+                .find(|plan| plan.id == TransferPlanId(*plan_id))
+            {
+                plan.child_jobs.reverse();
+            }
+        }
+        VisibleStep::ClearTerminal => {
+            store.clear_terminal();
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 256,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+    #[test]
+    fn inv_visible_jobs_matches_naive_recompute_after_arbitrary_event_sequences(
+        steps in prop::collection::vec(arb_visible_step(), 1..40),
+    ) {
+        let now = Timestamp::from_secs_since_epoch(1000);
+        let mut store = TransferStore::default();
+        for (index, step) in steps.iter().enumerate() {
+            apply_visible_step(&mut store, step, now);
+            let optimized: Vec<TransferId> = store
+                .visible_jobs()
+                .into_iter()
+                .map(|job| job.id)
+                .collect();
+            let naive = naive_visible_job_ids(&store);
+            prop_assert_eq!(
+                optimized,
+                naive,
+                "visible_jobs diverged after step {}: {:?}",
+                index,
+                step
+            );
+        }
+    }
+}

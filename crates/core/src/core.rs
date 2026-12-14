@@ -2029,8 +2029,15 @@ impl TransferStore {
     ///   (or `Failed` before children reach terminal states), and switch to
     ///   child jobs once execution begins.
     pub fn visible_jobs(&self) -> Vec<&TransferJob> {
+        // One membership structure for the whole projection. The previous
+        // implementation built one `IdMatcher` per plan, probed every matcher
+        // for every job (O(jobs x plans)), and rebuilt a HashSet per plan on
+        // every call when child ids were unsorted. Union-ing the hidden ids
+        // once keeps the exact same predicate —
+        // `hidden_roots.contains(id) || any(matcher.contains(id))` — while
+        // making each job cost one lookup.
         let mut hidden_roots = Vec::with_capacity(self.plans.len());
-        let mut hidden_matchers = Vec::with_capacity(self.plans.len());
+        let mut hide_children_of = Vec::with_capacity(self.plans.len());
 
         for (plan_idx, plan) in self.plans.iter().enumerate() {
             let show_root = if plan.child_jobs.is_empty()
@@ -2067,20 +2074,54 @@ impl TransferStore {
             };
 
             if show_root {
-                hidden_matchers.push(IdMatcher::new(&plan.child_jobs));
+                hide_children_of.push(plan_idx);
             } else {
                 hidden_roots.push(plan.root_job_id);
             }
         }
 
+        let hidden_len = hidden_roots.len()
+            + hide_children_of
+                .iter()
+                .map(|&plan_idx| self.plans[plan_idx].child_jobs.len())
+                .sum::<usize>();
+        if hidden_len == 0 {
+            return self.jobs.iter().collect();
+        }
+
+        // Materialise the union of hidden roots + hidden children exactly once.
+        let mut hidden_ids = Vec::with_capacity(hidden_len);
+        hidden_ids.extend(hidden_roots.iter().copied());
+        for plan_idx in hide_children_of {
+            hidden_ids.extend(self.plans[plan_idx].child_jobs.iter().copied());
+        }
+
+        // A handful of hidden ids (e.g. one completed plan hiding only its
+        // root) is cheaper to scan linearly than to hash every job.
+        const LINEAR_HIDDEN_LIMIT: usize = 8;
+        if hidden_len <= LINEAR_HIDDEN_LIMIT {
+            return self
+                .jobs
+                .iter()
+                .filter(|job| !hidden_ids.contains(&job.id))
+                .collect();
+        }
+
+        // Otherwise build ONE membership structure: an O(1) range check when
+        // the union happens to be contiguous, or a single
+        // `HashSet<TransferId>` (`IdMatcher::Set`) for gapped / interleaved /
+        // unsorted ids. No per-plan matcher, no O(jobs x plans) probes.
+        let hidden = match IdMatcher::new(&hidden_ids) {
+            range @ IdMatcher::Contiguous(..) => range,
+            set @ IdMatcher::Set(_) => set,
+            // Sorted-but-gapped unions would need O(log n) binary searches;
+            // one HashSet keeps every probe O(1).
+            _ => IdMatcher::Set(hidden_ids.iter().copied().collect()),
+        };
+
         self.jobs
             .iter()
-            .filter(|job| {
-                !hidden_roots.contains(&job.id)
-                    && !hidden_matchers
-                        .iter()
-                        .any(|matcher| matcher.contains(job.id))
-            })
+            .filter(|job| !hidden.contains(job.id))
             .collect()
     }
 

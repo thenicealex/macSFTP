@@ -209,6 +209,69 @@ fn build_interleaved_two_plan_store(
     (store, p1_ids, p2_ids)
 }
 
+/// Build `plan_count` plans that are still in `Planning` with their children
+/// published. `visible_jobs()` then hides every child (one `IdMatcher` per
+/// plan) and shows only the roots, which is the O(jobs x plans) worst case the
+/// transfer drawer hits while a large directory tree is being enumerated.
+///
+/// `interleaved = true` gives each plan a sorted but gapped id sequence, so
+/// `IdMatcher::new` falls back to `Sorted` (binary search per matcher); the
+/// contiguous layout gets the `Contiguous` range fast path.
+fn build_multi_plan_visible_store(
+    plan_count: u64,
+    per_plan: usize,
+    interleaved: bool,
+    now: Timestamp,
+) -> TransferStore {
+    let mut store = TransferStore::default();
+    for p in 1..=plan_count {
+        let root = make_job(p, TransferState::Planning, now);
+        store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(TransferPlanSnapshot {
+                plan: TransferPlan {
+                    id: TransferPlanId(p),
+                    root_job_id: root.id,
+                    remote_connection_key: None,
+                    source_root: root.source.clone(),
+                    destination_root: root.destination.clone(),
+                    state: TransferPlanState::Planning,
+                    planned_count: 0,
+                    total_bytes: Some(0),
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::Ask,
+                },
+                root_job: root,
+            })),
+            now,
+        );
+    }
+
+    let first_child = plan_count + 1;
+    for p in 0..plan_count {
+        let mut batch = Vec::with_capacity(per_plan);
+        for i in 0..per_plan {
+            let id = if interleaved {
+                first_child + (i as u64) * plan_count + p
+            } else {
+                first_child + p * (per_plan as u64) + i as u64
+            };
+            batch.push(make_job(id, TransferState::Queued, now));
+        }
+        store.apply_event(
+            &TransferEvent::PlanProgress(TransferPlanProgress {
+                plan_id: TransferPlanId(p + 1),
+                child_jobs: batch,
+                planned_count: per_plan,
+                total_bytes: Some((per_plan as u64) * 4096),
+            }),
+            now,
+        );
+    }
+    // Deliberately leave the plans in `Planning`: that is the state where every
+    // plan contributes a hidden-child matcher instead of just one hidden root.
+    store
+}
+
 fn main() {
     let now = Timestamp::from_secs_since_epoch(1_700_000_000);
     println!("=== macsftp-core release hot-path benchmarks ===");
@@ -316,6 +379,61 @@ fn main() {
         || {
             let visible = base_10k.visible_jobs();
             black_box(visible.len());
+        },
+    );
+
+    // 2b. visible_jobs() with many plans: one IdMatcher per plan, scanned for
+    // every job. 20 plans x 500 children = 10k child jobs.
+    const PLAN_COUNT: u64 = 20;
+    const PER_PLAN: usize = 500;
+    let many_contiguous = build_multi_plan_visible_store(PLAN_COUNT, PER_PLAN, false, now);
+    let many_interleaved = build_multi_plan_visible_store(PLAN_COUNT, PER_PLAN, true, now);
+    measure(
+        "visible_jobs 10k / 20 plans (contiguous ids)",
+        2,
+        11,
+        10_000,
+        || {
+            let visible = many_contiguous.visible_jobs();
+            black_box(visible.len());
+        },
+    );
+    measure(
+        "visible_jobs 10k / 20 plans (INTERLEAVED ids)",
+        2,
+        11,
+        10_000,
+        || {
+            let visible = many_interleaved.visible_jobs();
+            black_box(visible.len());
+        },
+    );
+    // Synthetic but reachable state (all store fields are public): unsorted
+    // child_jobs force `IdMatcher::new` to rebuild a HashSet per plan per call.
+    let mut many_unsorted = many_interleaved.clone();
+    for plan in &mut many_unsorted.plans {
+        plan.child_jobs.reverse();
+    }
+    measure(
+        "visible_jobs 10k / 20 plans (UNSORTED child_jobs)",
+        2,
+        11,
+        10_000,
+        || {
+            let visible = many_unsorted.visible_jobs();
+            black_box(visible.len());
+        },
+    );
+    measure(
+        "visible_jobs 10k / 20 plans x60 (frame loop)",
+        1,
+        5,
+        60,
+        || {
+            for _ in 0..60 {
+                let visible = many_interleaved.visible_jobs();
+                black_box(visible.len());
+            }
         },
     );
 
