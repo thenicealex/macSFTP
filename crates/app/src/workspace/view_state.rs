@@ -408,6 +408,7 @@ pub(crate) struct ModalInputsUi {
     /// user submits it.
     pub(crate) conflict_rename: InputState,
     pub(crate) conflict_rename_error: Option<gpui_kit::SharedString>,
+    pub(crate) conflict_rename_expanded: bool,
     pub(crate) conflict_apply_to_all: bool,
     /// Phase 1 delete confirmation modal (view-local).
     pub(crate) delete_confirm: Option<crate::workspace::file_ops::DeleteConfirmState>,
@@ -437,6 +438,7 @@ impl ModalInputsUi {
         Self {
             conflict_rename: InputState::new(),
             conflict_rename_error: None,
+            conflict_rename_expanded: false,
             conflict_apply_to_all: false,
             delete_confirm: None,
             inline_edit: None,

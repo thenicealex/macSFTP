@@ -38,7 +38,9 @@ impl Workspace {
                 "Full folder path",
             ));
         }
-        if let Some(prompt) = self.active_transfer_conflict_prompt() {
+        if self.modal_inputs.conflict_rename_expanded
+            && let Some(prompt) = self.active_transfer_conflict_prompt()
+        {
             drafts.push((
                 TextInputTarget::ConflictRename(prompt.request_id),
                 self.modal_inputs.conflict_rename.value().to_string(),
@@ -150,7 +152,11 @@ impl Workspace {
                                         .active_transfer_conflict_prompt()
                                         .is_some_and(|prompt| prompt.request_id == request_id)
                                     {
-                                        workspace.submit_transfer_rename(false, window, cx);
+                                        workspace.submit_transfer_rename(
+                                            workspace.modal_inputs.conflict_apply_to_all,
+                                            window,
+                                            cx,
+                                        );
                                     }
                                 }
                                 TextInputTarget::InlineEdit => {
@@ -186,6 +192,10 @@ impl Workspace {
                 // replaces it, an arrow key keeps it for editing.
                 if target == TextInputTarget::GoToPath && self.go_to_path.select_on_first_render {
                     self.go_to_path.select_on_first_render = false;
+                    input.state().update(cx, |state, cx| {
+                        state.select_all(window, cx);
+                    });
+                } else if matches!(target, TextInputTarget::ConflictRename(_)) {
                     input.state().update(cx, |state, cx| {
                         state.select_all(window, cx);
                     });
