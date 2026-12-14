@@ -588,7 +588,10 @@ impl crate::workspace::Workspace {
             .and_then(|tab| tab.remote())
             .is_some_and(|remote| remote.pane.is_refreshing);
         let show_hidden_files = self.show_hidden_files(slot);
-        let entry_count = self.entry_count(slot);
+        // One full-listing scan per pane per frame: both the row count and the
+        // filter-bar "N of M" total come from the same derived snapshot.
+        let visible_counts = self.visible_counts(slot);
+        let entry_count = visible_counts.with_query;
         let remote_error = tab_state
             .and_then(|tab| tab.remote())
             .and_then(|remote| remote.pane.error.clone());
@@ -1559,18 +1562,21 @@ impl crate::workspace::Workspace {
                     let show_hidden = workspace_view.show_hidden_files(slot);
                     let query = workspace_view.filter_query(slot);
                     let is_identity = query.is_empty() && show_hidden;
+                    // Only derive the ~60 rows on screen. `real_indices[i]`
+                    // maps to visible position `visible_range.start + i`.
                     let real_indices = if is_identity {
                         Vec::new()
                     } else {
-                        workspace_view.visible_indices(slot)
+                        workspace_view.visible_indices_window(slot, visible_range.clone())
                     };
 
                     visible_range
-                        .filter_map(|visible_index| {
+                        .enumerate()
+                        .filter_map(|(offset, visible_index)| {
                             let real_index = if is_identity {
                                 visible_index
                             } else {
-                                *real_indices.get(visible_index)?
+                                *real_indices.get(offset)?
                             };
                             let (model, drag_item) = match &tab.target {
                                 PaneTarget::Empty => return None,
@@ -1849,7 +1855,7 @@ impl crate::workspace::Workspace {
             .when(self.pane_filter(slot).is_active(), |pane| {
                 let filter = self.pane_filter(slot);
                 let matched = entry_count;
-                let total_after_hidden = self.count_after_hidden(slot);
+                let total_after_hidden = visible_counts.after_hidden;
                 let explicit_focus = filter.explicit_focus;
                 let query_display = filter.query.clone();
                 let filter_field_id = match slot {

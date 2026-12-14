@@ -169,6 +169,85 @@ pub(crate) fn count_visible_remote(
     )
 }
 
+/// Derived per-frame counts for a file list, computed in one pass.
+///
+/// `with_query` is the number of rows the list actually shows;
+/// `after_hidden` is the total before the name query is applied (used by the
+/// filter bar's "N of M" label). `render_pane` needs both every frame; doing
+/// them together halves the number of full-listing scans.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VisibleCounts {
+    pub(crate) with_query: usize,
+    pub(crate) after_hidden: usize,
+}
+
+fn visible_counts<'a>(
+    total_count: usize,
+    entries: impl Iterator<Item = (&'a str, bool)>,
+    show_hidden: bool,
+    query: &str,
+) -> VisibleCounts {
+    let matcher = QueryMatcher::new(query);
+    if matcher.is_empty() {
+        // With no name query both counts are identical: either every entry,
+        // or every entry that survives the hidden-file filter.
+        let after_hidden = if show_hidden {
+            total_count
+        } else {
+            entries.filter(|(_, hidden)| !hidden).count()
+        };
+        return VisibleCounts {
+            with_query: after_hidden,
+            after_hidden,
+        };
+    }
+    let mut with_query = 0usize;
+    let mut after_hidden = 0usize;
+    for (name, hidden) in entries {
+        if !show_hidden && hidden {
+            continue;
+        }
+        after_hidden += 1;
+        if matcher.matches(name) {
+            with_query += 1;
+        }
+    }
+    VisibleCounts {
+        with_query,
+        after_hidden,
+    }
+}
+
+pub(crate) fn visible_counts_local(
+    entries: &[LocalEntry],
+    show_hidden: bool,
+    query: &str,
+) -> VisibleCounts {
+    visible_counts(
+        entries.len(),
+        entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), is_local_hidden(entry))),
+        show_hidden,
+        query,
+    )
+}
+
+pub(crate) fn visible_counts_remote(
+    entries: &[RemoteEntry],
+    show_hidden: bool,
+    query: &str,
+) -> VisibleCounts {
+    visible_counts(
+        entries.len(),
+        entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), is_dotfile(&entry.name))),
+        show_hidden,
+        query,
+    )
+}
+
 fn count_visible<'a>(
     total_count: usize,
     entries: impl Iterator<Item = (&'a str, bool)>,
@@ -278,6 +357,109 @@ fn visible_indices<'a>(
         }
     }
     result
+}
+
+/// Real indices for the visible positions in `window`, from a single forward
+/// scan that stops as soon as the window is filled.
+///
+/// `uniform_list` only asks for the ~60 rows actually on screen. The previous
+/// call site built the complete `Vec<usize>` for the whole listing on every
+/// frame (one `entries.len()`-sized allocation plus a full scan). This variant
+/// allocates at most `window.len()` entries; element `i` corresponds to
+/// visible position `window.start + i`, and the vector is shorter when the
+/// listing ends before `window.end`.
+fn visible_indices_window<'a>(
+    total_count: usize,
+    entries: impl Iterator<Item = (&'a str, bool)>,
+    show_hidden: bool,
+    query: &str,
+    window: std::ops::Range<usize>,
+) -> Vec<usize> {
+    if window.is_empty() {
+        return Vec::new();
+    }
+    // There can never be more visible positions than stored entries, so this
+    // also bounds the allocation when a caller passes an open-ended range.
+    let end = window.end.min(total_count);
+    if window.start >= end {
+        return Vec::new();
+    }
+    let wanted = end - window.start;
+    let matcher = QueryMatcher::new(query);
+
+    if matcher.is_empty() {
+        // Identity projection: every stored index is its own visible index.
+        if show_hidden {
+            return (window.start..end).collect();
+        }
+        // Default app config (hide dotfiles, no name query): tight loop with
+        // no name matching at all, mirroring `visible_indices()`.
+        let mut result = Vec::with_capacity(wanted);
+        let mut visible_pos = 0usize;
+        for (index, (_, hidden)) in entries.enumerate() {
+            if hidden {
+                continue;
+            }
+            if visible_pos >= window.start {
+                result.push(index);
+                if result.len() >= wanted {
+                    break;
+                }
+            }
+            visible_pos += 1;
+        }
+        return result;
+    }
+
+    let mut result = Vec::with_capacity(wanted);
+    let mut visible_pos = 0usize;
+    for (index, (name, hidden)) in entries.enumerate() {
+        if (!show_hidden && hidden) || !matcher.matches(name) {
+            continue;
+        }
+        if visible_pos >= window.start {
+            result.push(index);
+            if result.len() >= wanted {
+                break;
+            }
+        }
+        visible_pos += 1;
+    }
+    result
+}
+
+pub(crate) fn visible_local_indices_window(
+    entries: &[LocalEntry],
+    show_hidden: bool,
+    query: &str,
+    window: std::ops::Range<usize>,
+) -> Vec<usize> {
+    visible_indices_window(
+        entries.len(),
+        entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), is_local_hidden(entry))),
+        show_hidden,
+        query,
+        window,
+    )
+}
+
+pub(crate) fn visible_remote_indices_window(
+    entries: &[RemoteEntry],
+    show_hidden: bool,
+    query: &str,
+    window: std::ops::Range<usize>,
+) -> Vec<usize> {
+    visible_indices_window(
+        entries.len(),
+        entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), is_dotfile(&entry.name))),
+        show_hidden,
+        query,
+        window,
+    )
 }
 
 #[cfg(test)]
@@ -460,6 +642,96 @@ mod tests {
         let shown = visible_remote_indices(&entries, false, "");
         assert_eq!(shown.len(), 10_000 - (10_000 / 50));
         let _ = visible_remote_indices(&entries, true, "entry-1");
+    }
+
+    #[test]
+    fn window_indices_match_full_recompute_for_every_window() {
+        use super::{
+            visible_counts_local, visible_counts_remote, visible_local_indices_window,
+            visible_remote_indices_window,
+        };
+
+        let local: Vec<LocalEntry> = [
+            ".hidden-a",
+            "Alpha.TXT",
+            "beta.rs",
+            ".config",
+            "ReadMe.md",
+            "文档_Übersicht.txt",
+            "gamma.log",
+            ".hidden-b",
+            "delta",
+            "APP.TXT",
+            "epsilon",
+            ".dot",
+            "zeta.txt",
+        ]
+        .iter()
+        .map(|name| local(name))
+        .collect();
+        let remote: Vec<RemoteEntry> =
+            [".hidden-a", "Alpha.TXT", "beta.rs", ".config", "ReadMe.md"]
+                .iter()
+                .map(|name| remote(name))
+                .collect();
+
+        for show_hidden in [false, true] {
+            for query in ["", "a", "E", "txt", ".", "Ü", "zzz"] {
+                let full_local = visible_local_indices(&local, show_hidden, query);
+                let total = full_local.len();
+                let counts = visible_counts_local(&local, show_hidden, query);
+                assert_eq!(
+                    counts.with_query, total,
+                    "local count mismatch for {query:?}/{show_hidden}"
+                );
+                assert_eq!(
+                    counts.after_hidden,
+                    visible_local_indices(&local, show_hidden, "").len(),
+                    "local after_hidden mismatch for {query:?}/{show_hidden}"
+                );
+
+                let mut starts = vec![0, 1, 2, 5, total.saturating_sub(1), total, total + 3];
+                starts.sort_unstable();
+                starts.dedup();
+                for start in starts {
+                    for len in [0, 1, 3, 7, total + 5] {
+                        let range = start..start.saturating_add(len);
+                        let expected: Vec<usize> =
+                            full_local.iter().copied().skip(start).take(len).collect();
+                        let actual =
+                            visible_local_indices_window(&local, show_hidden, query, range.clone());
+                        assert_eq!(
+                            actual, expected,
+                            "local window {range:?} mismatch for {query:?}/{show_hidden}"
+                        );
+                    }
+                }
+
+                let full_remote = visible_remote_indices(&remote, show_hidden, query);
+                assert_eq!(
+                    visible_counts_remote(&remote, show_hidden, query).with_query,
+                    full_remote.len(),
+                    "remote count mismatch for {query:?}/{show_hidden}"
+                );
+                for start in 0..=full_remote.len() + 2 {
+                    for len in [0, 1, 2, 4] {
+                        let range = start..start + len;
+                        let expected: Vec<usize> =
+                            full_remote.iter().copied().skip(start).take(len).collect();
+                        let actual = visible_remote_indices_window(
+                            &remote,
+                            show_hidden,
+                            query,
+                            range.clone(),
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "remote window {range:?} mismatch for {query:?}/{show_hidden}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

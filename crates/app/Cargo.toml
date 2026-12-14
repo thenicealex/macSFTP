@@ -28,5 +28,9 @@ gpui-kit = { workspace = true, features = ["test-support"] }
 gpui-pre-apple.workspace = true
 macsftp-core = { path = "../core", features = ["test-support"] }
 
+[[bench]]
+name = "visible_indices"
+harness = false
+
 [lints]
 workspace = true

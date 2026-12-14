@@ -15,9 +15,10 @@ use tracing::warn;
 use crate::resources::ActiveResources;
 use crate::workspace::helpers::connected_transfer_session;
 use crate::workspace::visible_entries::{
-    QueryMatcher, count_visible_local, count_visible_remote, first_prefix_match, is_dotfile,
-    is_local_hidden, real_local_index_at, real_remote_index_at, visible_local_indices,
-    visible_remote_indices,
+    QueryMatcher, VisibleCounts, count_visible_local, count_visible_remote, first_prefix_match,
+    is_dotfile, is_local_hidden, real_local_index_at, real_remote_index_at, visible_counts_local,
+    visible_counts_remote, visible_local_indices, visible_local_indices_window,
+    visible_remote_indices, visible_remote_indices_window,
 };
 use crate::workspace::*;
 
@@ -104,7 +105,53 @@ impl crate::workspace::Workspace {
         }
     }
 
+    /// Both per-frame list counts from a single pass over the listing.
+    /// `render_pane` uses this instead of calling `entry_count()` and
+    /// `count_after_hidden()` separately (two full scans).
+    pub(crate) fn visible_counts(&self, slot: PaneSlot) -> VisibleCounts {
+        let Some(tab) = self.active_tab(slot) else {
+            return VisibleCounts::default();
+        };
+        let show_hidden = tab.show_hidden;
+        let query = self.filter_query(slot);
+        match &tab.target {
+            PaneTarget::Empty => VisibleCounts::default(),
+            PaneTarget::Local(local) => visible_counts_local(&local.entries, show_hidden, query),
+            PaneTarget::Remote(remote) => {
+                visible_counts_remote(&remote.pane.entries, show_hidden, query)
+            }
+        }
+    }
+
+    /// Real indices for just the rows `uniform_list` is about to paint.
+    /// Unlike `visible_indices()` this does not allocate one `usize` per
+    /// stored entry on every frame.
+    pub(crate) fn visible_indices_window(
+        &self,
+        slot: PaneSlot,
+        window: std::ops::Range<usize>,
+    ) -> Vec<usize> {
+        let Some(tab) = self.active_tab(slot) else {
+            return Vec::new();
+        };
+        let show_hidden = tab.show_hidden;
+        let query = self.filter_query(slot);
+        match &tab.target {
+            PaneTarget::Empty => Vec::new(),
+            PaneTarget::Local(local) => {
+                visible_local_indices_window(&local.entries, show_hidden, query, window)
+            }
+            PaneTarget::Remote(remote) => {
+                visible_remote_indices_window(&remote.pane.entries, show_hidden, query, window)
+            }
+        }
+    }
+
     /// Visible count after hidden-files filter only (ignores name query).
+    /// The render path now takes this from `visible_counts()` in the same
+    /// pass as the row count; this helper remains for the filter invariant
+    /// test.
+    #[cfg(test)]
     pub(crate) fn count_after_hidden(&self, slot: PaneSlot) -> usize {
         let Some(tab) = self.active_tab(slot) else {
             return 0;
