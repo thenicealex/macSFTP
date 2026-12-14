@@ -3,72 +3,63 @@
 use std::path::Path;
 
 use gpui_kit::{
-    Context, IntoElement, KeyDownEvent, ParentElement, SharedString, Styled, Window, div, px,
+    Context, FontWeight, IntoElement, KeyDownEvent, ParentElement, SharedString, Styled, Window,
+    div, px,
 };
 use macsftp_core::{
     AppCommand, ConnectionState, EntryPath, FileKind, FsCommand, FsEntryRef, FsOp, FsPath, FsScope,
     PaneSlot, PaneTarget, TabId, UserFacingError, is_bidi_or_control,
 };
 use macsftp_platform::{create_directory, delete_entry, local_fs_error, rename_entry};
-use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, icon, text_button};
+use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, icon};
 
 use crate::resources::ActiveResources;
+use crate::workspace::modals::{NativeModalButtonRole, native_modal_button, native_modal_card};
 use crate::workspace::overlay::OverlayFade;
 use crate::workspace::*;
 
-const DELETE_NAME_PREVIEW_LIMIT: usize = 8;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct DeleteNamePreview {
-    name: String,
-    is_dir: bool,
+enum DeleteLocation<'a> {
+    Local,
+    Remote(Option<&'a str>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeleteConfirmPresentation {
     title: String,
-    names: Vec<DeleteNamePreview>,
-    overflow: usize,
-    risk_message: String,
+    subtitle: String,
+    icon: IconName,
 }
 
-fn delete_confirm_presentation(entries: &[FsEntryRef]) -> DeleteConfirmPresentation {
+fn delete_confirm_presentation(
+    entries: &[FsEntryRef],
+    location: DeleteLocation<'_>,
+) -> DeleteConfirmPresentation {
     let count = entries.len();
-    let names: Vec<DeleteNamePreview> = entries
-        .iter()
-        .take(DELETE_NAME_PREVIEW_LIMIT)
-        .map(|entry| DeleteNamePreview {
-            name: Path::new(entry.path.as_str())
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| entry.path.as_str().to_string()),
-            is_dir: entry.is_dir,
-        })
-        .collect();
-    let directory_count = entries.iter().filter(|entry| entry.is_dir).count();
     let title = if count == 1 {
-        "Delete This Item?".to_string()
+        let name = Path::new(entries[0].path.as_str())
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entries[0].path.as_str().to_string());
+        format!("Delete \u{201C}{name}\u{201D}?")
     } else {
         format!("Delete {count} items?")
     };
-    let risk_message = match (count, directory_count) {
-        (1, 1) => "This folder and everything inside it will be permanently deleted.".to_string(),
-        (1, _) => "This item will be permanently deleted. You can’t undo this.".to_string(),
-        (_, 0) => "These items will be permanently deleted. You can’t undo this.".to_string(),
-        (_, 1) => {
-            "Selected items and everything inside the selected folder will be permanently deleted."
-                .to_string()
-        }
-        (_, directory_count) => format!(
-            "Selected items and everything inside {directory_count} selected folders will be permanently deleted."
-        ),
+    let subtitle = match location {
+        DeleteLocation::Remote(Some(host)) => format!("Permanent on {host}."),
+        DeleteLocation::Remote(None) => "Permanent on remote server.".to_string(),
+        DeleteLocation::Local => "Permanent on this Mac.".to_string(),
+    };
+    let icon = if !entries.is_empty() && entries.iter().all(|entry| entry.is_dir) {
+        IconName::Folder
+    } else {
+        IconName::File
     };
 
     DeleteConfirmPresentation {
         title,
-        overflow: count.saturating_sub(names.len()),
-        names,
-        risk_message,
+        subtitle,
+        icon,
     }
 }
 
@@ -518,6 +509,34 @@ impl crate::workspace::Workspace {
         }
     }
 
+    fn delete_confirm_location(&self, scope: &FsScope) -> DeleteLocation<'_> {
+        match scope {
+            FsScope::Local { .. } => DeleteLocation::Local,
+            FsScope::Remote { tab_id, .. } => {
+                let host = self.state.find_tab(*tab_id).and_then(|tab| {
+                    let remote = tab.remote()?;
+                    remote
+                        .connection_settings
+                        .as_deref()
+                        .map(|settings| settings.host.as_str())
+                        .filter(|host| !host.is_empty())
+                        .or_else(|| {
+                            remote
+                                .restored_target
+                                .as_deref()
+                                .map(|target| target.host.as_str())
+                                .filter(|host| !host.is_empty())
+                        })
+                        .or_else(|| {
+                            let title = tab.title.as_str();
+                            (!title.is_empty()).then_some(title)
+                        })
+                });
+                DeleteLocation::Remote(host)
+            }
+        }
+    }
+
     pub(crate) fn render_delete_confirm_modal(
         &self,
         window: &mut Window,
@@ -527,55 +546,11 @@ impl crate::workspace::Workspace {
         let fade = OverlayFade::sample("delete-confirm", open, window, cx);
         let state = self.modal_inputs.delete_confirm.as_ref()?;
         let theme = cx.theme().clone();
-        let presentation = delete_confirm_presentation(&state.entries);
-        let show_dont_ask = cx.resources().config.config().confirm_delete;
+        let presentation =
+            delete_confirm_presentation(&state.entries, self.delete_confirm_location(&state.scope));
 
-        let mut name_list = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .rounded(theme.sizes.input_radius)
-            .border_1()
-            .border_color(theme.colors.border)
-            .bg(theme.colors.surface);
-        for (index, entry) in presentation.names.iter().enumerate() {
-            let name = entry.name.clone();
-            let entry_icon = if entry.is_dir {
-                IconName::Folder
-            } else {
-                IconName::File
-            };
-            name_list = name_list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .when(index > 0, |row| {
-                        row.border_t_1().border_color(theme.colors.border)
-                    })
-                    .text_role(&theme, theme.typography.body)
-                    .text_color(theme.colors.text)
-                    .child(icon(entry_icon, theme.colors.text_muted))
-                    .child(div().min_w_0().truncate().child(name)),
-            );
-        }
-        if presentation.overflow > 0 {
-            name_list = name_list.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .border_t_1()
-                    .border_color(theme.colors.border)
-                    .text_role(&theme, theme.typography.secondary)
-                    .text_color(theme.colors.text_muted)
-                    .child(format!("and {} more", presentation.overflow)),
-            );
-        }
-
-        let mut card = crate::workspace::modals::modal_card(&theme, 460.0)
+        let card = native_modal_card(&theme, 292.0)
+            .items_center()
             .key_context("DeleteConfirmModal")
             .track_focus(&self.modal_focus)
             .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
@@ -589,136 +564,70 @@ impl crate::workspace::Workspace {
                 }
             }))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .size(px(30.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(gpui_kit::Hsla {
-                                a: 0.15,
-                                ..theme.colors.error
-                            })
-                            .child(icon(IconName::Trash, theme.colors.error)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_role(&theme, theme.typography.title)
-                            .text_color(theme.colors.text)
-                            .child(presentation.title.clone()),
-                    ),
+                icon(presentation.icon, theme.colors.text_muted)
+                    .w(px(36.0))
+                    .h(px(36.0)),
             )
-            .child(name_list);
-
-        card = card.child(
-            div()
-                .flex()
-                .items_start()
-                .gap(px(8.0))
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(theme.sizes.input_radius)
-                .border_l_2()
-                .border_color(theme.colors.error)
-                .bg(gpui_kit::Hsla {
-                    a: 0.10,
-                    ..theme.colors.error
-                })
-                .child(
-                    div()
-                        .min_w_0()
-                        .text_role(&theme, theme.typography.secondary)
-                        .text_color(theme.colors.text)
-                        .child(presentation.risk_message),
-                ),
-        );
-
-        if show_dont_ask {
-            let checked = state.dont_ask_again;
-            let toggle_track = if checked {
-                theme.colors.accent
-            } else {
-                theme.colors.text_disabled
-            };
-            card = card.child(
+            .child(
                 div()
+                    .mt(px(14.0))
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_role(&theme, theme.typography.title)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.colors.text)
+                    .child(presentation.title),
+            )
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_role(&theme, theme.typography.body)
+                    .text_color(theme.colors.text_muted)
+                    .child(presentation.subtitle),
+            )
+            .child(
+                div()
+                    .mt(px(20.0))
+                    .w_full()
                     .flex()
+                    .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .child(
-                        gpui_kit::base::Toggle::new("delete-dont-ask")
-                            .pressed(checked)
-                            .accessibility_label("Don’t ask before deleting")
-                            .w(px(34.0))
-                            .h(px(20.0))
-                            .flex_none()
-                            .p(px(2.0))
-                            .rounded_full()
-                            .bg(toggle_track)
-                            .when(checked, |toggle| toggle.justify_end())
-                            .when(!checked, |toggle| toggle.justify_start())
-                            .hover(|style| style.opacity(0.9))
-                            .focus_visible(|style| {
-                                style.border_1().border_color(theme.colors.border_focused)
-                            })
-                            .on_change({
-                                let weak = cx.weak_entity();
-                                move |pressed, _event, _window, cx| {
-                                    if let Err(err) = weak.update(cx, |workspace, cx| {
-                                        if let Some(state) =
-                                            &mut workspace.modal_inputs.delete_confirm
-                                        {
-                                            state.dont_ask_again = pressed;
-                                            cx.notify();
-                                        }
-                                    }) {
-                                        tracing::debug!(
-                                            ?err,
-                                            "delete confirm modal closed before toggle updated"
-                                        );
-                                    }
-                                }
-                            })
-                            .child(
-                                div()
-                                    .size(px(16.0))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(theme.colors.switch_knob),
-                            ),
+                        native_modal_button(
+                            "delete-cancel",
+                            "Cancel",
+                            NativeModalButtonRole::Secondary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
+                                workspace.cancel_delete_confirm(window, cx);
+                            },
+                        )),
                     )
                     .child(
-                        div()
-                            .text_role(&theme, theme.typography.secondary)
-                            .text_color(theme.colors.text_muted)
-                            .child("Don’t ask before deleting"),
+                        native_modal_button(
+                            "delete-confirm",
+                            "Delete",
+                            NativeModalButtonRole::Destructive,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
+                                workspace.confirm_delete(window, cx);
+                            },
+                        )),
                     ),
             );
-        }
-
-        card = card.child(
-            crate::workspace::modals::modal_action_row(&theme)
-                .child(text_button("delete-cancel", "Cancel").on_click(cx.listener(
-                    |workspace, _event, window, cx| {
-                        workspace.cancel_delete_confirm(window, cx);
-                    },
-                )))
-                .child(
-                    text_button("delete-confirm", "Delete Permanently")
-                        .danger(true)
-                        .on_click(cx.listener(|workspace, _event, window, cx| {
-                            workspace.confirm_delete(window, cx);
-                        })),
-                ),
-        );
 
         Some(
             div()
@@ -830,9 +739,10 @@ fn execute_local_fs_operation(op: &FsOp) -> Result<(), UserFacingError> {
 
 #[cfg(test)]
 mod delete_confirm_presentation_tests {
-    use macsftp_core::{FsEntryRef, FsPath, LocalPath};
+    use macsftp_core::{FsEntryRef, FsPath, LocalPath, RemotePath};
+    use macsftp_ui::IconName;
 
-    use super::{DELETE_NAME_PREVIEW_LIMIT, delete_confirm_presentation};
+    use super::{DeleteLocation, delete_confirm_presentation};
 
     fn local_entry(path: &str, is_dir: bool) -> FsEntryRef {
         FsEntryRef {
@@ -841,35 +751,47 @@ mod delete_confirm_presentation_tests {
         }
     }
 
-    #[test]
-    fn single_folder_uses_its_name_and_recursive_delete_warning() {
-        let presentation = delete_confirm_presentation(&[local_entry("/tmp/project-assets", true)]);
-
-        assert_eq!(presentation.title, "Delete This Item?");
-        assert_eq!(presentation.names.len(), 1);
-        assert_eq!(presentation.names[0].name, "project-assets");
-        assert!(presentation.names[0].is_dir);
-        assert_eq!(presentation.overflow, 0);
-        assert_eq!(
-            presentation.risk_message,
-            "This folder and everything inside it will be permanently deleted."
-        );
+    fn remote_entry(path: &str, is_dir: bool) -> FsEntryRef {
+        FsEntryRef {
+            path: FsPath::Remote(RemotePath::new(path)),
+            is_dir,
+        }
     }
 
     #[test]
-    fn mixed_selection_reports_folder_count_and_preview_overflow() {
-        let entries: Vec<FsEntryRef> = (0..DELETE_NAME_PREVIEW_LIMIT + 2)
+    fn single_remote_file_uses_quoted_name_and_host_subtitle() {
+        let presentation = delete_confirm_presentation(
+            &[remote_entry("/GDmolRNA/results/fit_8vm8_R.pdb", false)],
+            DeleteLocation::Remote(Some("10.68.247.110")),
+        );
+
+        assert_eq!(presentation.title, "Delete \u{201C}fit_8vm8_R.pdb\u{201D}?");
+        assert_eq!(presentation.subtitle, "Permanent on 10.68.247.110.");
+        assert_eq!(presentation.icon, IconName::File);
+    }
+
+    #[test]
+    fn single_local_folder_uses_quoted_name_and_folder_icon() {
+        let presentation = delete_confirm_presentation(
+            &[local_entry("/tmp/project-assets", true)],
+            DeleteLocation::Local,
+        );
+
+        assert_eq!(presentation.title, "Delete \u{201C}project-assets\u{201D}?");
+        assert_eq!(presentation.subtitle, "Permanent on this Mac.");
+        assert_eq!(presentation.icon, IconName::Folder);
+    }
+
+    #[test]
+    fn mixed_selection_reports_item_count_and_file_icon() {
+        let entries: Vec<FsEntryRef> = (0..10)
             .map(|index| local_entry(&format!("/tmp/item-{index}"), index < 2))
             .collect();
-        let presentation = delete_confirm_presentation(&entries);
+        let presentation = delete_confirm_presentation(&entries, DeleteLocation::Local);
 
         assert_eq!(presentation.title, "Delete 10 items?");
-        assert_eq!(presentation.names.len(), DELETE_NAME_PREVIEW_LIMIT);
-        assert_eq!(presentation.overflow, 2);
-        assert_eq!(
-            presentation.risk_message,
-            "Selected items and everything inside 2 selected folders will be permanently deleted."
-        );
+        assert_eq!(presentation.subtitle, "Permanent on this Mac.");
+        assert_eq!(presentation.icon, IconName::File);
     }
 
     #[test]

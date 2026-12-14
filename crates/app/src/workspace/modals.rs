@@ -2,8 +2,8 @@ use std::path::Path;
 
 use gpui_kit::base::Button;
 use gpui_kit::{
-    Context, Div, IntoElement, KeyDownEvent, ParentElement, SharedString, Stateful, Styled, Window,
-    div, px,
+    Context, Div, ElementId, FontWeight, Hsla, IntoElement, KeyDownEvent, ParentElement,
+    SharedString, Stateful, Styled, Window, div, hsla, px, rgb,
 };
 use macsftp_core::{
     AppCommand, AuthMethodKind, ConflictDecision, ConflictDecisionCommand, ConflictRequestId,
@@ -13,9 +13,9 @@ use macsftp_core::{
     TransferConflictPrompt, TransferEndpoint, TrustRequestId,
 };
 use macsftp_ui::{
-    ActiveTheme, IconName, InputKeyResult, InputState, TextFieldModel, TextRoleExt, Theme,
-    copy_name, format_size, format_timestamp, icon, icon_button, plain_text_field, text_button,
-    text_field,
+    ActiveTheme, Appearance, IconName, InputKeyResult, InputState, TextFieldModel, TextRoleExt,
+    Theme, copy_name, format_size, format_timestamp, icon, icon_button, plain_text_field,
+    text_button, text_field,
 };
 
 use crate::resources::{ActiveResources, ActiveTransfers};
@@ -56,19 +56,6 @@ pub(crate) fn modal_card(theme: &Theme, width: f32) -> Div {
         .shadow(theme.shadow_modal())
 }
 
-pub(crate) fn modal_header(
-    theme: &Theme,
-    title: impl Into<SharedString>,
-    subtitle: impl Into<SharedString>,
-) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(modal_title(theme, title))
-        .child(modal_secondary_text(theme, subtitle))
-}
-
 pub(crate) fn modal_title(theme: &Theme, title: impl Into<SharedString>) -> Div {
     div()
         .text_role(theme, theme.typography.title)
@@ -93,6 +80,109 @@ pub(crate) fn modal_action_row(theme: &Theme) -> Div {
         .pt(px(16.0))
         .border_t_1()
         .border_color(theme.colors.border)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeModalButtonRole {
+    Secondary,
+    Primary,
+    Destructive,
+}
+
+pub(crate) fn native_modal_card(theme: &Theme, width: f32) -> Div {
+    let (card_bg, card_border): (Hsla, Hsla) = match theme.appearance {
+        Appearance::Light => (rgb(0xf4f4f5).into(), hsla(0.0, 0.0, 0.0, 0.08)),
+        Appearance::Dark => (theme.colors.elevated_surface, hsla(0.0, 0.0, 1.0, 0.10)),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .max_w(px(width))
+        .pt(px(22.0))
+        .pb(px(18.0))
+        .px(px(20.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(card_border)
+        .rounded(px(16.0))
+        .shadow(theme.shadow_modal())
+}
+
+pub(crate) fn native_modal_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    role: NativeModalButtonRole,
+    theme: &Theme,
+) -> Button {
+    let label = label.into();
+    let (bg, border, hover_bg, active_bg, text_color): (Hsla, Hsla, Hsla, Hsla, Hsla) =
+        match (theme.appearance, role) {
+            (Appearance::Light, NativeModalButtonRole::Secondary) => (
+                rgb(0xe5e5e7).into(),
+                hsla(0.0, 0.0, 0.0, 0.06),
+                rgb(0xdcdce0).into(),
+                rgb(0xd1d1d6).into(),
+                theme.colors.text,
+            ),
+            (Appearance::Dark, NativeModalButtonRole::Secondary) => (
+                hsla(0.0, 0.0, 1.0, 0.12),
+                hsla(0.0, 0.0, 1.0, 0.08),
+                hsla(0.0, 0.0, 1.0, 0.17),
+                hsla(0.0, 0.0, 1.0, 0.22),
+                theme.colors.text,
+            ),
+            (Appearance::Light, NativeModalButtonRole::Primary) => (
+                theme.colors.accent,
+                hsla(0.0, 0.0, 0.0, 0.08),
+                rgb(0x1d4ed8).into(),
+                rgb(0x1e40af).into(),
+                theme.colors.text_on_accent,
+            ),
+            (Appearance::Dark, NativeModalButtonRole::Primary) => (
+                theme.colors.accent,
+                hsla(0.0, 0.0, 1.0, 0.10),
+                rgb(0x2563eb).into(),
+                rgb(0x1d4ed8).into(),
+                theme.colors.text_on_accent,
+            ),
+            (Appearance::Light, NativeModalButtonRole::Destructive) => (
+                rgb(0xff3b30).into(),
+                hsla(0.0, 0.0, 0.0, 0.08),
+                rgb(0xf2352b).into(),
+                rgb(0xd92b22).into(),
+                theme.colors.text_on_accent,
+            ),
+            (Appearance::Dark, NativeModalButtonRole::Destructive) => (
+                rgb(0xff453a).into(),
+                hsla(0.0, 0.0, 1.0, 0.10),
+                rgb(0xf23c32).into(),
+                rgb(0xd92f26).into(),
+                theme.colors.text_on_accent,
+            ),
+        };
+    let focused_border = theme.colors.border_focused;
+
+    Button::new(id)
+        .min_w(px(76.0))
+        .h(px(34.0))
+        .px(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border)
+        .bg(bg)
+        .cursor_default()
+        .text_role(theme, theme.typography.body_medium)
+        .text_size(px(14.0))
+        .text_color(text_color)
+        .hover(move |style| style.bg(hover_bg))
+        .active(move |style| style.bg(active_bg))
+        .focus_visible(move |style| style.border_color(focused_border))
+        .accessibility_label(label.clone())
+        .child(div().truncate().child(label))
 }
 
 /// Every modal, sheet, surface, or popover that can sit above the file panes
@@ -919,41 +1009,85 @@ impl crate::workspace::Workspace {
             None => "Folder",
         };
 
+        let card = native_modal_card(&theme, 340.0)
+            .gap(px(14.0))
+            .key_context("GoToPath")
+            .track_focus(&self.modal_focus)
+            .on_key_down(cx.listener(Self::handle_go_to_path_key))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        icon(IconName::Folder, theme.colors.text_muted)
+                            .w(px(32.0))
+                            .h(px(32.0)),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_center()
+                            .truncate()
+                            .text_role(&theme, theme.typography.title)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.colors.text)
+                            .child(format!("Go to Folder ({side_label})")),
+                    ),
+            )
+            .child(self.render_text_input(TextInputTarget::GoToPath, "go-to-path-input", cx))
+            .when_some(self.go_to_path.error.clone(), |card, error| {
+                card.child(
+                    div()
+                        .text_center()
+                        .text_role(&theme, theme.typography.secondary)
+                        .text_color(theme.colors.error)
+                        .child(error),
+                )
+            })
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        native_modal_button(
+                            "go-to-path-cancel",
+                            "Cancel",
+                            NativeModalButtonRole::Secondary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
+                                workspace.close_go_to_path(window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        native_modal_button(
+                            "go-to-path-go",
+                            "Go",
+                            NativeModalButtonRole::Primary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
+                                workspace.submit_go_to_path(window, cx);
+                            },
+                        )),
+                    ),
+            );
+
         Some(
             modal_scrim("go-to-path-scrim", &theme, fade.opacity())
-                .child(
-                    modal_card(&theme, 480.0)
-                        .key_context("GoToPath")
-                        .track_focus(&self.modal_focus)
-                        .on_key_down(cx.listener(Self::handle_go_to_path_key))
-                        .child(modal_title(&theme, format!("Go to Folder ({side_label})")))
-                        .child(self.render_text_input(
-                            TextInputTarget::GoToPath,
-                            "go-to-path-input",
-                            cx,
-                        ))
-                        .when_some(self.go_to_path.error.clone(), |card, error| {
-                            card.child(
-                                div()
-                                    .text_role(&theme, theme.typography.secondary)
-                                    .text_color(theme.colors.error)
-                                    .child(error),
-                            )
-                        })
-                        .child(
-                            modal_action_row(&theme)
-                                .child(text_button("go-to-path-cancel", "Cancel").on_click(
-                                    cx.listener(|workspace, _event, window, cx| {
-                                        workspace.close_go_to_path(window, cx);
-                                    }),
-                                ))
-                                .child(text_button("go-to-path-go", "Go").primary(true).on_click(
-                                    cx.listener(|workspace, _event, window, cx| {
-                                        workspace.submit_go_to_path(window, cx);
-                                    }),
-                                )),
-                        ),
-                )
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -1797,7 +1931,8 @@ impl crate::workspace::Workspace {
         let theme = cx.theme().clone();
         let request_id = prompt.request_id;
         let target_label = self.modal_target_context(prompt.scope.tab_id);
-        let mut card = modal_card(&theme, 520.0)
+        let mut card = native_modal_card(&theme, 380.0)
+            .gap(px(14.0))
             .id("keyboard-interactive-card")
             .key_context("KeyboardInteractive")
             .track_focus(&self.modal_focus)
@@ -1806,20 +1941,35 @@ impl crate::workspace::Workspace {
                 div()
                     .flex()
                     .flex_col()
+                    .items_center()
                     .gap(px(6.0))
-                    .child(modal_title(
-                        &theme,
-                        if prompt.name.is_empty() {
-                            "Complete Sign-In".to_string()
-                        } else {
-                            prompt.name.clone()
-                        },
-                    ))
+                    .child(
+                        icon(IconName::Server, theme.colors.text_muted)
+                            .w(px(32.0))
+                            .h(px(32.0)),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .w_full()
+                            .text_center()
+                            .truncate()
+                            .text_role(&theme, theme.typography.title)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.colors.text)
+                            .child(if prompt.name.is_empty() {
+                                "Complete Sign-In".to_string()
+                            } else {
+                                prompt.name.clone()
+                            }),
+                    )
                     .when_some(target_label, |header, context| {
-                        header.child(modal_secondary_text(&theme, context))
+                        header.child(modal_secondary_text(&theme, context).text_center())
                     })
                     .when(!prompt.instruction.is_empty(), |header| {
-                        header.child(modal_secondary_text(&theme, prompt.instruction.clone()))
+                        header.child(
+                            modal_secondary_text(&theme, prompt.instruction.clone()).text_center(),
+                        )
                     }),
             );
         for (index, field) in prompt.prompts.iter().enumerate() {
@@ -1860,20 +2010,41 @@ impl crate::workspace::Workspace {
             );
         }
         card = card.child(
-            modal_action_row(&theme)
+            div()
+                .mt(px(6.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
                 .child(
-                    text_button("keyboard-interactive-cancel", "Cancel").on_click(cx.listener(
+                    native_modal_button(
+                        "keyboard-interactive-cancel",
+                        "Cancel",
+                        NativeModalButtonRole::Secondary,
+                        &theme,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .on_click(cx.listener(
                         move |workspace, _event, window, cx| {
                             workspace.cancel_keyboard_interactive(request_id, window, cx);
                         },
                     )),
                 )
                 .child(
-                    text_button("keyboard-interactive-submit", "Continue")
-                        .primary(true)
-                        .on_click(cx.listener(move |workspace, _event, window, cx| {
+                    native_modal_button(
+                        "keyboard-interactive-submit",
+                        "Continue",
+                        NativeModalButtonRole::Primary,
+                        &theme,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .on_click(cx.listener(
+                        move |workspace, _event, window, cx| {
                             workspace.submit_keyboard_interactive(request_id, window, cx);
-                        })),
+                        },
+                    )),
                 ),
         );
         Some(
@@ -1926,69 +2097,112 @@ impl crate::workspace::Workspace {
         };
 
         let target_label = self.modal_target_context(prompt.tab_id);
+        let card = native_modal_card(&theme, 400.0)
+            .gap(px(14.0))
+            .key_context("HostKeyModal")
+            .track_focus(&self.modal_focus)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        icon(IconName::Server, theme.colors.text_muted)
+                            .w(px(34.0))
+                            .h(px(34.0)),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .w_full()
+                            .text_center()
+                            .truncate()
+                            .text_role(&theme, theme.typography.title)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.colors.text)
+                            .child("Verify Server"),
+                    )
+                    .when_some(target_label, |header, context| {
+                        header.child(modal_secondary_text(&theme, context).text_center())
+                    })
+                    .child(
+                        modal_secondary_text(
+                            &theme,
+                            "Verify this server’s fingerprint before trusting it.",
+                        )
+                        .text_center(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .bg(theme.colors.surface)
+                    .child(info_row(
+                        "Server Address",
+                        format!("{}:{}", prompt.host, prompt.port).into(),
+                        false,
+                    ))
+                    .child(info_row("Key Type", prompt.algorithm.clone().into(), false))
+                    .child(info_row(
+                        "Fingerprint",
+                        prompt.fingerprint_sha256.clone().into(),
+                        true,
+                    ))
+                    .child(info_row(
+                        "Save Location",
+                        "~/Library/Application Support/macSFTP/known_hosts".into(),
+                        true,
+                    )),
+            )
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        native_modal_button(
+                            "host-key-cancel",
+                            "Cancel",
+                            NativeModalButtonRole::Secondary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            move |workspace, _event, window, cx| {
+                                workspace.reject_host_key(request_id, window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        native_modal_button(
+                            "host-key-trust",
+                            "Trust and Save",
+                            NativeModalButtonRole::Primary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            move |workspace, _event, window, cx| {
+                                workspace.accept_host_key(request_id, window, cx);
+                            },
+                        )),
+                    ),
+            );
+
         Some(
             modal_scrim("host-key-scrim", &theme, fade.opacity())
-                .child(
-                    modal_card(&theme, 480.0)
-                        .key_context("HostKeyModal")
-                        .track_focus(&self.modal_focus)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(modal_title(&theme, "Verify Server"))
-                                .when_some(target_label, |header, context| {
-                                    header.child(modal_secondary_text(&theme, context))
-                                })
-                                .child(modal_secondary_text(
-                                    &theme,
-                                    "Verify this server’s fingerprint before trusting it.",
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .p(px(16.0))
-                                .rounded(theme.sizes.button_radius)
-                                .bg(theme.colors.surface)
-                                .child(info_row(
-                                    "Server Address",
-                                    format!("{}:{}", prompt.host, prompt.port).into(),
-                                    false,
-                                ))
-                                .child(info_row("Key Type", prompt.algorithm.clone().into(), false))
-                                .child(info_row(
-                                    "Server Fingerprint",
-                                    prompt.fingerprint_sha256.clone().into(),
-                                    true,
-                                ))
-                                .child(info_row(
-                                    "Save Location",
-                                    "~/Library/Application Support/macSFTP/known_hosts".into(),
-                                    true,
-                                )),
-                        )
-                        .child(
-                            modal_action_row(&theme)
-                                .child(text_button("host-key-cancel", "Cancel").on_click(
-                                    cx.listener(move |workspace, _event, window, cx| {
-                                        workspace.reject_host_key(request_id, window, cx);
-                                    }),
-                                ))
-                                .child(
-                                    text_button("host-key-trust", "Trust and Save")
-                                        .primary(true)
-                                        .on_click(cx.listener(
-                                            move |workspace, _event, window, cx| {
-                                                workspace.accept_host_key(request_id, window, cx);
-                                            },
-                                        )),
-                                ),
-                        ),
-                )
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -2069,14 +2283,14 @@ impl crate::workspace::Workspace {
         let decision_button = |id: &'static str,
                                label: &'static str,
                                decision: ConflictDecision,
-                               primary: bool,
+                               role: NativeModalButtonRole,
                                cx: &mut Context<Self>| {
             let prompt = prompt.clone();
-            text_button(id, label)
-                .primary(primary)
-                .on_click(cx.listener(move |workspace, _event, window, cx| {
+            native_modal_button(id, label, role, &theme).on_click(cx.listener(
+                move |workspace, _event, window, cx| {
                     workspace.resolve_transfer_conflict(&prompt, decision.clone(), window, cx);
-                }))
+                },
+            ))
         };
         let toggle_track = if apply_to_all {
             theme.colors.accent
@@ -2087,22 +2301,52 @@ impl crate::workspace::Workspace {
         Some(
             modal_scrim("transfer-conflict-scrim", &theme, fade.opacity())
                 .child(
-                    modal_card(&theme, 480.0)
+                    native_modal_card(&theme, 440.0)
+                        .gap(px(14.0))
                         .key_context("TransferConflictModal")
                         .track_focus(&self.modal_focus)
                         .on_key_down(cx.listener(Self::handle_transfer_conflict_key))
-                        .child(modal_header(
-                            &theme,
-                            "File Already Exists",
-                            format!("“{file_name}” already exists in the destination folder."),
-                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    icon(IconName::File, theme.colors.text_muted)
+                                        .w(px(34.0))
+                                        .h(px(34.0)),
+                                )
+                                .child(
+                                    div()
+                                        .mt(px(4.0))
+                                        .w_full()
+                                        .text_center()
+                                        .truncate()
+                                        .text_role(&theme, theme.typography.title)
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.colors.text)
+                                        .child("File Already Exists"),
+                                )
+                                .child(
+                                    modal_secondary_text(
+                                        &theme,
+                                        format!(
+                                            "“{file_name}” already exists in the destination folder."
+                                        ),
+                                    )
+                                    .text_center(),
+                                ),
+                        )
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.0))
-                                .p(px(16.0))
-                                .rounded(theme.sizes.button_radius)
+                                .p(px(12.0))
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(theme.colors.border)
                                 .bg(theme.colors.surface)
                                 .child(detail_row(
                                     "conflict-source-path",
@@ -2218,17 +2462,17 @@ impl crate::workspace::Workspace {
                         )
                         .child(
                             div()
+                                .mt(px(4.0))
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .pt(px(16.0))
-                                .border_t_1()
-                                .border_color(theme.colors.border)
+                                .gap(px(8.0))
                                 .child(decision_button(
                                     "conflict-cancel",
                                     "Cancel",
                                     ConflictDecision::CancelJob,
-                                    false,
+                                    NativeModalButtonRole::Secondary,
                                     cx,
                                 ))
                                 .child(
@@ -2240,28 +2484,32 @@ impl crate::workspace::Workspace {
                                             "conflict-skip",
                                             "Skip",
                                             ConflictDecision::Skip { apply_to_all },
-                                            false,
+                                            NativeModalButtonRole::Secondary,
                                             cx,
                                         ))
                                         .child(decision_button(
                                             "conflict-overwrite",
                                             "Replace",
                                             ConflictDecision::Overwrite { apply_to_all },
-                                            false,
+                                            NativeModalButtonRole::Destructive,
                                             cx,
                                         ))
                                         .child(
-                                            text_button("conflict-rename", "Rename")
-                                                .primary(true)
-                                                .on_click(cx.listener(
-                                                    move |workspace, _event, window, cx| {
-                                                        workspace.submit_transfer_rename(
-                                                            apply_to_all,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
+                                            native_modal_button(
+                                                "conflict-rename",
+                                                "Rename",
+                                                NativeModalButtonRole::Primary,
+                                                &theme,
+                                            )
+                                            .on_click(cx.listener(
+                                                move |workspace, _event, window, cx| {
+                                                    workspace.submit_transfer_rename(
+                                                        apply_to_all,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
                                         ),
                                 ),
                         ),
@@ -2279,16 +2527,17 @@ impl crate::workspace::Workspace {
         let open = self.settings.profile_delete_confirm.is_some();
         let fade = OverlayFade::sample("profile-delete-confirm", open, window, cx);
         let profile_id = self.settings.profile_delete_confirm?;
-        let body = {
+        let (title, subtitle) = {
             let profile = cx.resources().profiles.find_profile(profile_id)?;
-            format!(
-                "Delete \"{}\" ({}@{})? You can’t undo this.",
-                profile.name, profile.username, profile.host
+            (
+                format!("Delete \u{201C}{}\u{201D}?", profile.name),
+                format!("Saved connection {}@{}.", profile.username, profile.host),
             )
         };
         let theme = cx.theme().clone();
 
-        let card = modal_card(&theme, 440.0)
+        let card = native_modal_card(&theme, 292.0)
+            .items_center()
             .key_context("ProfileDeleteConfirmModal")
             .track_focus(&self.modal_focus)
             .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
@@ -2300,22 +2549,68 @@ impl crate::workspace::Workspace {
                     workspace.confirm_delete_profile(window, cx);
                 }
             }))
-            .child(modal_header(&theme, "Delete Saved Connection?", body))
             .child(
-                modal_action_row(&theme)
+                icon(IconName::Server, theme.colors.text_muted)
+                    .w(px(36.0))
+                    .h(px(36.0)),
+            )
+            .child(
+                div()
+                    .mt(px(14.0))
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_role(&theme, theme.typography.title)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.colors.text)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_role(&theme, theme.typography.body)
+                    .text_color(theme.colors.text_muted)
+                    .child(subtitle),
+            )
+            .child(
+                div()
+                    .mt(px(20.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
                     .child(
-                        text_button("profile-delete-cancel", "Cancel")
-                            .primary(true)
-                            .on_click(cx.listener(|workspace, _event, window, cx| {
+                        native_modal_button(
+                            "profile-delete-cancel",
+                            "Cancel",
+                            NativeModalButtonRole::Secondary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
                                 workspace.cancel_delete_profile(window, cx);
-                            })),
+                            },
+                        )),
                     )
                     .child(
-                        text_button("profile-delete-confirm", "Delete Connection")
-                            .danger(true)
-                            .on_click(cx.listener(|workspace, _event, window, cx| {
+                        native_modal_button(
+                            "profile-delete-confirm",
+                            "Delete",
+                            NativeModalButtonRole::Destructive,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
                                 workspace.confirm_delete_profile(window, cx);
-                            })),
+                            },
+                        )),
                     ),
             );
 

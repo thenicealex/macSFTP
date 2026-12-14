@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 
-use gpui_kit::{Context, IntoElement, ParentElement, Styled, Window, div, prelude::*, px};
+use gpui_kit::{
+    Context, FontWeight, IntoElement, ParentElement, Styled, Window, div, prelude::*, px,
+};
 use macsftp_core::{
     AppCommand, BeginEdit, EditEffect, EditNotice, EditPhase, EditSessionId, EntryPath, LocalPath,
     RemotePath, RemoteSnapshot, TabId, Timestamp, UploadRequest, is_bidi_or_control,
 };
-use macsftp_ui::{ActiveTheme, TextRoleExt, format_size, text_button};
+use macsftp_ui::{ActiveTheme, IconName, TextRoleExt, format_size, icon};
 use tracing::warn;
 
 pub(crate) use macsftp_core::{ConflictChoice, PendingEdit, conflict_remote_path};
@@ -15,6 +17,7 @@ use crate::event_coordinator::workspace_windows;
 use crate::resources::{ActiveResources, AppResources};
 use crate::workspace::Workspace;
 use crate::workspace::helpers::connected_edit_session;
+use crate::workspace::modals::{NativeModalButtonRole, native_modal_button, native_modal_card};
 use crate::workspace::overlay::OverlayFade;
 
 pub(crate) const EDIT_SIZE_WARN_THRESHOLD: u64 = 100 * 1024 * 1024;
@@ -550,18 +553,52 @@ impl Workspace {
             None => "This is a large file. Download a copy to edit?".to_string(),
         };
 
-        let card = crate::workspace::modals::modal_card(&theme, 440.0)
+        let card = native_modal_card(&theme, 300.0)
+            .items_center()
             .key_context("EditConflictModal")
             .track_focus(&self.modal_focus)
-            .child(crate::workspace::modals::modal_header(
-                &theme,
-                "Edit Large File?",
-                body,
-            ))
             .child(
-                crate::workspace::modals::modal_action_row(&theme)
+                icon(IconName::File, theme.colors.text_muted)
+                    .w(px(36.0))
+                    .h(px(36.0)),
+            )
+            .child(
+                div()
+                    .mt(px(14.0))
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_role(&theme, theme.typography.title)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.colors.text)
+                    .child("Edit Large File?"),
+            )
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .w_full()
+                    .text_center()
+                    .text_role(&theme, theme.typography.body)
+                    .text_color(theme.colors.text_muted)
+                    .child(body),
+            )
+            .child(
+                div()
+                    .mt(px(20.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
                     .child(
-                        text_button("large-edit-cancel", "Cancel").on_click(cx.listener(
+                        native_modal_button(
+                            "large-edit-cancel",
+                            "Cancel",
+                            NativeModalButtonRole::Secondary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
                             |workspace, _event, window, cx| {
                                 workspace.cancel_large_edit(cx);
                                 workspace.restore_focus_after_modal(window, cx);
@@ -569,12 +606,20 @@ impl Workspace {
                         )),
                     )
                     .child(
-                        text_button("large-edit-confirm", "Open for Editing")
-                            .primary(true)
-                            .on_click(cx.listener(|workspace, _event, window, cx| {
+                        native_modal_button(
+                            "large-edit-confirm",
+                            "Open",
+                            NativeModalButtonRole::Primary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
                                 workspace.confirm_large_edit(cx);
                                 workspace.restore_focus_after_modal(window, cx);
-                            })),
+                            },
+                        )),
                     ),
             );
 
@@ -617,40 +662,62 @@ impl Workspace {
             .edit_sessions
             .session(id)
             .and_then(|session| self.modal_target_context(session.tab_id));
-        let card = crate::workspace::modals::modal_card(&theme, 480.0)
+        let card = native_modal_card(&theme, 400.0)
+            .gap(px(14.0))
             .key_context("EditConflictModal")
             .track_focus(&self.modal_focus)
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .items_center()
                     .gap(px(6.0))
-                    .child(crate::workspace::modals::modal_title(
-                        &theme,
-                        "Server File Changed",
-                    ))
+                    .child(
+                        icon(IconName::File, theme.colors.text_muted)
+                            .w(px(34.0))
+                            .h(px(34.0)),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .w_full()
+                            .text_center()
+                            .truncate()
+                            .text_role(&theme, theme.typography.title)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme.colors.text)
+                            .child("Server File Changed"),
+                    )
                     .when_some(target_label, |header, context| {
                         header.child(
                             div()
+                                .text_center()
                                 .text_role(&theme, theme.typography.label)
                                 .text_color(theme.colors.text_muted)
                                 .child(context),
                         )
                     })
-                    .child(crate::workspace::modals::modal_secondary_text(
-                        &theme,
-                        "The server file changed after you opened it. Replacing it will discard those changes.",
-                    )),
+                    .child(
+                        crate::workspace::modals::modal_secondary_text(
+                            &theme,
+                            "The server file changed after you opened it. Replacing it will discard those changes.",
+                        )
+                        .text_center(),
+                    ),
             )
             .when(!diff_tool_available, |card| {
-                card.child(crate::workspace::modals::modal_secondary_text(
-                    &theme,
-                    "No supported diff tool found (/usr/bin/opendiff or code).",
-                ))
+                card.child(
+                    crate::workspace::modals::modal_secondary_text(
+                        &theme,
+                        "No supported diff tool found (/usr/bin/opendiff or code).",
+                    )
+                    .text_center(),
+                )
             })
             .when_some(compare_error, |card, error| {
                 card.child(
                     div()
+                        .text_center()
                         .text_role(&theme, theme.typography.secondary)
                         .text_color(theme.colors.error)
                         .child(error.to_string()),
@@ -658,71 +725,101 @@ impl Workspace {
             })
             .child(
                 div()
+                    .mt(px(4.0))
+                    .w_full()
                     .flex()
-                    .flex_wrap()
-                    .justify_between()
-                    .items_center()
+                    .flex_col()
                     .gap(px(8.0))
-                    .pt(px(16.0))
-                    .border_t_1()
-                    .border_color(theme.colors.border)
                     .child({
                         let is_disabled = !diff_tool_available || is_loading;
-                        let mut compare_button = text_button(
+                        let mut compare_button = native_modal_button(
                             "edit-conflict-compare",
                             if is_loading {
                                 "Comparing…"
                             } else {
                                 "Compare Changes…"
                             },
-                        );
+                            NativeModalButtonRole::Secondary,
+                            &theme,
+                        )
+                        .w_full();
                         if !is_disabled {
-                            compare_button = compare_button.on_click(cx.listener(move |workspace, _event, _window, cx| {
-                                workspace.compare_edit_conflict(id, cx);
-                            }));
+                            compare_button = compare_button.on_click(cx.listener(
+                                move |workspace, _event, _window, cx| {
+                                    workspace.compare_edit_conflict(id, cx);
+                                },
+                            ));
                         }
                         div()
+                            .w_full()
                             .when(is_disabled, |this| this.opacity(0.5))
                             .child(compare_button)
                     })
                     .child(
                         div()
+                            .w_full()
                             .flex()
-                            .gap_2()
+                            .items_center()
+                            .gap(px(8.0))
                             .child(
-                                text_button("edit-conflict-later", "Decide Later").on_click(
-                                    cx.listener(move |workspace, _event, window, cx| {
+                                native_modal_button(
+                                    "edit-conflict-later",
+                                    "Later",
+                                    NativeModalButtonRole::Secondary,
+                                    &theme,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .on_click(cx.listener(
+                                    move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::Later,
                                             cx,
                                         );
                                         workspace.restore_focus_after_modal(window, cx);
-                                    }),
-                                ),
+                                    },
+                                )),
                             )
                             .child(
-                                text_button("edit-conflict-discard", "Discard My Changes")
-                                    .on_click(cx.listener(move |workspace, _event, window, cx| {
+                                native_modal_button(
+                                    "edit-conflict-discard",
+                                    "Discard",
+                                    NativeModalButtonRole::Secondary,
+                                    &theme,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .on_click(cx.listener(
+                                    move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::DiscardLocal,
                                             cx,
                                         );
                                         workspace.restore_focus_after_modal(window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                text_button("edit-conflict-overwrite", "Replace Server File")
-                                    .danger(true)
-                                    .on_click(cx.listener(move |workspace, _event, window, cx| {
+                                native_modal_button(
+                                    "edit-conflict-overwrite",
+                                    "Replace",
+                                    NativeModalButtonRole::Destructive,
+                                    &theme,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .on_click(cx.listener(
+                                    move |workspace, _event, window, cx| {
                                         workspace.resolve_edit_conflict(
                                             id,
                                             ConflictChoice::Overwrite,
                                             cx,
                                         );
                                         workspace.restore_focus_after_modal(window, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             );
