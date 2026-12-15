@@ -25,7 +25,10 @@ gateways that expose only RSA host keys without enabling RSA client signing.
 - zeroize keyboard-interactive responses after the client session encodes
   them, including channel-send failure paths;
 - remove agent-client debug output containing identity blobs, public keys,
-  signed payloads, or signature responses.
+  signed payloads, or signature responses;
+- relax `p256`/`p384`/`p521` from `=0.14.0-rc.15` to `0.14` / `0.14.1` so the
+  workspace resolves `p521 >= 0.14.1` (RUSTSEC-2026-0662) alongside `ecdsa >= 0.17.1`
+  (RUSTSEC-2026-0675).
 
 The complete RustCrypto RSA client-private-key feature remains disabled in
 `crates/sftp/Cargo.toml`. macSFTP implements client RSA-SHA2 signing separately

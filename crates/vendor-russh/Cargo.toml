@@ -221,15 +221,15 @@ version = "0.4.6"
 package = "num-bigint"
 
 [dependencies.p256]
-version = "=0.14.0-rc.15"
+version = "0.14"
 features = ["ecdh"]
 
 [dependencies.p384]
-version = "=0.14.0-rc.15"
+version = "0.14"
 features = ["ecdh"]
 
 [dependencies.p521]
-version = "=0.14.0-rc.15"
+version = "0.14.1"
 features = ["ecdh"]
 
 [dependencies.pbkdf2]
