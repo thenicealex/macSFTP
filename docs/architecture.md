@@ -380,7 +380,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 
 ### 12.14 GPUI Base 组件约束
 
-App 和 UI 通过 workspace 的 `gpui-kit = "=0.13.0"`（gpui-pre snapshot）引入 GPUI 和 `gpui-base`，不启用 Kit 的 component 和 asset 层；组件和 GPUI 类型不能来自不同版本。
+App 和 UI 通过 workspace 的 `gpui-kit = "=1.0.0"`（经 `gpui-pre` 兼容 feature 引入官方 GPUI `0.3.0` 系列 crate）引入 GPUI 和 `gpui-base`，不启用 Kit 的 component 和 asset 层；组件和 GPUI 类型不能来自不同版本。
 
 - 每个生产窗口以 `gpui-base::Root` 承载 `Workspace`，Root 只管理组件浮层和交互；事件分发、远程编辑清理和 session checkpoint 必须读取其中的 Workspace，不能仅按窗口根类型筛选。
 - `Theme::install` 从 macSFTP 主题 token 派生 Base 语义主题并刷新所有窗口；项目的 `WindowPresentation` Root 插件统一设置 13px rem、字体、背景和文字色，明暗切换只通过该入口更新。
