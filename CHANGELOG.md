@@ -5,6 +5,8 @@ based on Keep a Changelog, and releases use semantic versioning.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-15
+
 ### Added
 
 - **Decoupled Dual-Pane Tabs & Position-Independent Sessions (ADR-0007)**:
@@ -16,10 +18,24 @@ based on Keep a Changelog, and releases use semantic versioning.
 - **Same-Kind Dual-Pane Transfers: `Local ↔ Local` Copy & `Remote ↔ Remote` Streaming Relay (ADR-0008)**:
   - Added offline `Local ↔ Local` file and recursive directory copy across two local panes (path-bar `→`/`←`, `TransferSelection`, drag-and-drop, `⌘C`/`⌘V`, right-click **Copy to Opposite Pane**, and Command Palette) with streaming planning, `.macsftp-part-*` atomic commits, symlink-aware self-descendant and `(dev, ino)` same-file guards, full conflict handling, metadata preservation, and zero macOS download quarantine tagging.
   - Added `Remote ↔ Remote` client-relayed streaming transfers across two connected remote panes (both cross-server and same-server) with strictly bounded in-memory pipelining (≤ 8 MiB, no local disk staging), ADR-0006 atomic `hardlink`→`rename` commit, destination-scoped residual temp cleanup and pane auto-refresh, same-server channel-budget deadlock prevention and fast limit reporting (`Server Channel Limit Reached`), self-directory / same-file guards, symlink preservation, special-file skipping, cancellation cleanup, and dual-connection retry.
+- **Finder-Style "Open With" Submenu**:
+  - Added an asynchronous macOS **Open With** submenu to local file and symlink context menus, listing the default app and registered applications with native app icons plus an **Other…** `NSOpenPanel` picker, guarded against stale requests and selection drift.
+
+### Changed
+
+- **Native macOS Modal & Alert Redesign**:
+  - Redesigned workspace dialogs, secondary modals, and transfer conflict prompts with native macOS alert styling, and polished secondary/tertiary UI spacing, copy, and controls.
+- **Performance & Release Build Optimization**:
+  - Scanned pane entries once per frame and sliced visible indices instead of rescanning per row, unified hidden-ID lookup in `TransferStore::visible_jobs`, and enabled thin LTO, single codegen unit, and symbol stripping for release builds.
+- **GPUI Kit 1.0.0 & Dependency Security Updates**:
+  - Upgraded `gpui-kit` to `1.0.0` using the official standalone GPUI `0.3.0` crate family, removed the obsolete vendored `block` 0.1.6 patch, and updated `serde_json` (`1.0.157`), `ecdsa` (`0.17.1`), and `p521` (`0.14.1`) to resolve `RUSTSEC-2026-0649`, `0650`, `0659`, `0662`, and `0675`.
 
 ### Fixed
 
-- Fixed concurrent pooled connection handshakes so authentication and handshake failures fan out to every waiting tab instead of leaving secondary tabs stuck in `Connecting`.
+- Fixed concurrent pooled connection handshakes so authentication and handshake failures fan out to every waiting tab, and handed off pooled handshake prompts when the leader tab closes instead of leaving secondary tabs stuck in `Connecting`.
+- Cancelled session tokens synchronously before rejecting pending auth/trust prompts.
+- Blocked symlink directory traversal during local downloads.
+- Eliminated `active_channels` drift with atomic RAII accounting, reclaimed transfer slots on task panic via `JoinSet` supervision, and guarded late `Running`/`Conflict` events while fixing `RenameAll`.
 - Scoped post-transfer directory refreshes by `remote_connection_key` (including failed plan completions) so transfers to one server never refresh same-path directories on another server, and deduplicated concurrent same-server residual temp-file cleanups.
 - Hardened modal focus restoration, dual-pane modal priority, `EditConflict` overlay blocking, and explicit `target_tab_id` binding so background prompts never steal focus or target the wrong tab.
 
