@@ -40,7 +40,6 @@ todo = "deny"
 unwrap_used = "deny"
 
 [patch.crates-io]
-block = { path = "crates/vendor-block" }
 russh = { path = "crates/vendor-russh" }
 
 [profile.release]

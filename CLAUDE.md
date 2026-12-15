@@ -81,7 +81,7 @@ test_support -> core
 | `crates/platform` (`macsftp-platform`) | macOS and local-filesystem boundary: app paths, local directory reads, opening editors, permission/mtime/symlink handling, diagnostics. |
 | `crates/native-menu` (`macsftp-native-menu`) | AppKit `NSMenu` presenter for input and file-list context menus. Only crate allowed `unsafe` (solely `src/macos.rs`); no GPUI entities or business drafts. |
 | `crates/test_support` | Loopback `sshd` fixture for integration tests. Not part of product behavior. |
-| `crates/vendor-block`, `crates/vendor-russh` | Patched vendored dependencies via `[patch.crates-io]`; excluded from the workspace. Change only when a dependency fix is the task. |
+| `crates/vendor-russh` | Patched vendored dependency via `[patch.crates-io]`; excluded from the workspace. Change only when a dependency fix is the task. |
 
 ## Runtime bridge and state ownership
 
