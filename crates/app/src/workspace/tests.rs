@@ -15369,3 +15369,338 @@ fn remote_to_remote_transfer_entries_palette_and_destination_scoped_refresh(
         "completed RemoteTransfer must reload ONLY the destination server tab, never the source tab"
     );
 }
+
+struct OpenWithSeamReset;
+
+impl Drop for OpenWithSeamReset {
+    fn drop(&mut self) {
+        crate::workspace::set_application_path_opener(None);
+        crate::workspace::set_open_with_apps_lister(None);
+        crate::workspace::set_rich_menu_presenter(None);
+    }
+}
+
+#[gpui_kit::test]
+fn open_with_application_action_launches_app_and_reports_errors_to_status(cx: &mut TestAppContext) {
+    thread_local! {
+        static LAUNCHED: std::cell::RefCell<Vec<(String, String)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn stub_opener(
+        file_path: &std::path::Path,
+        app_path: &std::path::Path,
+    ) -> Result<(), macsftp_platform::OpenWithError> {
+        let file = file_path.to_string_lossy().into_owned();
+        let app = app_path.to_string_lossy().into_owned();
+        if app.contains("Broken.app") {
+            return Err(macsftp_platform::OpenWithError::InvalidPath(
+                "simulated launch failure".to_string(),
+            ));
+        }
+        LAUNCHED.with(|calls| calls.borrow_mut().push((file, app)));
+        Ok(())
+    }
+
+    let _reset = OpenWithSeamReset;
+    LAUNCHED.with(|calls| calls.borrow_mut().clear());
+    crate::workspace::set_application_path_opener(Some(stub_opener));
+
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.focus_pane(PaneSlot::Left, window, cx);
+        });
+    });
+    cx.dispatch_action(crate::app_actions::OpenWithApplicationContextAction {
+        file_path: "/tmp/notes.txt".to_string(),
+        app_path: "/Applications/Zed.app".to_string(),
+    });
+    cx.run_until_parked();
+
+    LAUNCHED.with(|calls| {
+        assert_eq!(
+            *calls.borrow(),
+            vec![(
+                "/tmp/notes.txt".to_string(),
+                "/Applications/Zed.app".to_string()
+            )]
+        );
+    });
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace.status_message.is_none(),
+            "successful Open With must not show an error status"
+        );
+    });
+
+    cx.dispatch_action(crate::app_actions::OpenWithApplicationContextAction {
+        file_path: "/tmp/notes.txt".to_string(),
+        app_path: "/Applications/Broken.app".to_string(),
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        let status = workspace
+            .status_message
+            .as_ref()
+            .expect("failed Open With must surface a status message");
+        assert!(
+            status.message.contains("Couldn’t open with application"),
+            "unexpected status message: {}",
+            status.message
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn consecutive_file_context_menu_requests_drop_stale_async_open_with_query(
+    cx: &mut TestAppContext,
+) {
+    #[derive(Debug, PartialEq, Eq)]
+    struct RecordedMenu {
+        open_with_target: Option<String>,
+        open_with_labels: Vec<String>,
+    }
+
+    thread_local! {
+        static PRESENTED: std::cell::RefCell<Vec<RecordedMenu>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn stub_lister(
+        _path: &std::path::Path,
+    ) -> Result<macsftp_platform::OpenWithApplications, macsftp_platform::OpenWithError> {
+        Ok(macsftp_platform::OpenWithApplications {
+            default_app: Some(macsftp_platform::OpenWithApp {
+                display_name: "TextEdit".to_string(),
+                app_path: std::path::PathBuf::from("/System/Applications/TextEdit.app"),
+                bundle_id: Some("com.apple.TextEdit".to_string()),
+                is_default: true,
+            }),
+            other_apps: vec![macsftp_platform::OpenWithApp {
+                display_name: "Zed".to_string(),
+                app_path: std::path::PathBuf::from("/Applications/Zed.app"),
+                bundle_id: Some("dev.zed.Zed".to_string()),
+                is_default: false,
+            }],
+        })
+    }
+
+    fn record_menu(
+        menu: macsftp_native_menu::RichMenu,
+        _position: gpui_kit::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> std::io::Result<()> {
+        let mut open_with_target = None;
+        let mut open_with_labels = Vec::new();
+        for item in &menu.items {
+            if let macsftp_native_menu::RichMenuItem::Submenu { label, items, .. } = item
+                && label == "Open With"
+            {
+                for child in items {
+                    if let macsftp_native_menu::RichMenuItem::Action { label, action, .. } = child {
+                        open_with_labels.push(label.clone());
+                        if let Some(other) = action
+                            .as_any()
+                            .downcast_ref::<crate::app_actions::OpenWithOtherContextAction>(
+                        ) {
+                            open_with_target = Some(other.file_path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        PRESENTED.with(|menus| {
+            menus.borrow_mut().push(RecordedMenu {
+                open_with_target,
+                open_with_labels,
+            });
+        });
+        Ok(())
+    }
+
+    let _reset = OpenWithSeamReset;
+    PRESENTED.with(|menus| menus.borrow_mut().clear());
+    crate::workspace::set_open_with_apps_lister(Some(stub_lister));
+    crate::workspace::set_rich_menu_presenter(Some(record_menu));
+
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let dir = LocalPath::new("/tmp/open-with-race");
+    let docs_dir = macsftp_core::LocalEntry {
+        name: "docs".to_string(),
+        path: LocalPath::new("/tmp/open-with-race/docs"),
+        kind: FileKind::Directory,
+        size: None,
+        permissions: None,
+        modified_at: None,
+        link_target: None,
+        is_hidden: false,
+    };
+    let alpha = macsftp_core::LocalEntry {
+        name: "alpha.txt".to_string(),
+        path: LocalPath::new("/tmp/open-with-race/alpha.txt"),
+        kind: FileKind::File,
+        size: Some(12),
+        permissions: None,
+        modified_at: None,
+        link_target: None,
+        is_hidden: false,
+    };
+    let beta = macsftp_core::LocalEntry {
+        name: "beta.txt".to_string(),
+        path: LocalPath::new("/tmp/open-with-race/beta.txt"),
+        kind: FileKind::File,
+        size: Some(24),
+        permissions: None,
+        modified_at: None,
+        link_target: None,
+        is_hidden: false,
+    };
+
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let tab_id = workspace.left_tab().expect("left tab must exist").id;
+            if let Some(local) = workspace
+                .state
+                .find_tab_mut(tab_id)
+                .and_then(|tab| tab.local_mut())
+            {
+                local.path = Some(dir.clone());
+                local.entries = vec![docs_dir.clone(), alpha.clone(), beta.clone()];
+                local.error = None;
+            }
+            let pos = gpui_kit::point(px(10.0), px(10.0));
+            // Trigger two async Open With requests back-to-back: alpha.txt then beta.txt.
+            workspace.show_file_context_menu(PaneSlot::Left, Some(1), pos, window, cx);
+            workspace.show_file_context_menu(PaneSlot::Left, Some(2), pos, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    PRESENTED.with(|menus| {
+        let menus = menus.borrow();
+        assert_eq!(
+            menus.len(),
+            1,
+            "stale first context-menu request must be dropped"
+        );
+        assert_eq!(
+            menus[0].open_with_target.as_deref(),
+            Some("/tmp/open-with-race/beta.txt")
+        );
+        assert_eq!(
+            menus[0].open_with_labels,
+            vec!["TextEdit (default)", "Zed", "Other…"]
+        );
+    });
+
+    // Now trigger an async file request followed immediately by a synchronous
+    // directory context menu; only the directory menu (no Open With) must appear.
+    PRESENTED.with(|menus| menus.borrow_mut().clear());
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let pos = gpui_kit::point(px(10.0), px(10.0));
+            workspace.show_file_context_menu(PaneSlot::Left, Some(1), pos, window, cx);
+            workspace.show_file_context_menu(PaneSlot::Left, Some(0), pos, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    PRESENTED.with(|menus| {
+        let menus = menus.borrow();
+        assert_eq!(
+            menus.len(),
+            1,
+            "synchronous directory menu must cancel the earlier async file request"
+        );
+        assert!(menus[0].open_with_target.is_none());
+        assert!(menus[0].open_with_labels.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn open_with_lister_failure_degrades_to_other_only_submenu(cx: &mut TestAppContext) {
+    thread_local! {
+        static SUBMENU_LABELS: std::cell::RefCell<Vec<Vec<String>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn failing_lister(
+        _path: &std::path::Path,
+    ) -> Result<macsftp_platform::OpenWithApplications, macsftp_platform::OpenWithError> {
+        Err(macsftp_platform::OpenWithError::InvalidPath(
+            "simulated discovery failure".to_string(),
+        ))
+    }
+
+    fn record_submenu(
+        menu: macsftp_native_menu::RichMenu,
+        _position: gpui_kit::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> std::io::Result<()> {
+        let mut labels = Vec::new();
+        for item in &menu.items {
+            if let macsftp_native_menu::RichMenuItem::Submenu { label, items, .. } = item
+                && label == "Open With"
+            {
+                for child in items {
+                    if let macsftp_native_menu::RichMenuItem::Action { label, .. } = child {
+                        labels.push(label.clone());
+                    }
+                }
+            }
+        }
+        SUBMENU_LABELS.with(|recorded| recorded.borrow_mut().push(labels));
+        Ok(())
+    }
+
+    let _reset = OpenWithSeamReset;
+    SUBMENU_LABELS.with(|recorded| recorded.borrow_mut().clear());
+    crate::workspace::set_open_with_apps_lister(Some(failing_lister));
+    crate::workspace::set_rich_menu_presenter(Some(record_submenu));
+
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let tab_id = workspace.left_tab().expect("left tab must exist").id;
+            if let Some(local) = workspace
+                .state
+                .find_tab_mut(tab_id)
+                .and_then(|tab| tab.local_mut())
+            {
+                local.path = Some(LocalPath::new("/tmp/open-with-fallback"));
+                local.entries = vec![macsftp_core::LocalEntry {
+                    name: "notes.txt".to_string(),
+                    path: LocalPath::new("/tmp/open-with-fallback/notes.txt"),
+                    kind: FileKind::File,
+                    size: Some(10),
+                    permissions: None,
+                    modified_at: None,
+                    link_target: None,
+                    is_hidden: false,
+                }];
+                local.error = None;
+            }
+            workspace.show_file_context_menu(
+                PaneSlot::Left,
+                Some(0),
+                gpui_kit::point(px(12.0), px(12.0)),
+                window,
+                cx,
+            );
+        });
+    });
+    cx.run_until_parked();
+
+    SUBMENU_LABELS.with(|recorded| {
+        assert_eq!(*recorded.borrow(), vec![vec!["Other…".to_string()]]);
+    });
+}

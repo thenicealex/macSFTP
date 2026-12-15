@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use gpui_kit::{
-    App, ClipboardItem, Context, FocusHandle, Focusable, IntoElement, ParentElement, Pixels,
+    App, ClipboardItem, Context, FocusHandle, Focusable, IntoElement, ParentElement, Pixels, Point,
     Render, SharedString, Styled, Subscription, UniformListScrollHandle, Window, div, prelude::*,
     px,
 };
@@ -98,14 +98,106 @@ pub(crate) fn open_local_path(cx: &mut App, path: &Path) {
     (system_path_opener())(cx, path);
 }
 
+/// Seam for launching a specific macOS application to open a local file.
+pub(crate) type ApplicationPathOpener =
+    fn(&Path, &Path) -> Result<(), macsftp_platform::OpenWithError>;
+
+/// Seam for querying candidate applications for a local file off the UI thread.
+pub(crate) type OpenWithAppsLister =
+    fn(&Path) -> Result<macsftp_platform::OpenWithApplications, macsftp_platform::OpenWithError>;
+
+/// Seam for presenting a native `RichMenu` without entering AppKit in headless tests.
+pub(crate) type RichMenuPresenter =
+    fn(macsftp_native_menu::RichMenu, Point<Pixels>, &mut Window, &mut App) -> std::io::Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static APPLICATION_PATH_OPENER: std::cell::Cell<Option<ApplicationPathOpener>> =
+        const { std::cell::Cell::new(None) };
+    static OPEN_WITH_APPS_LISTER: std::cell::Cell<Option<OpenWithAppsLister>> =
+        const { std::cell::Cell::new(None) };
+    static RICH_MENU_PRESENTER: std::cell::Cell<Option<RichMenuPresenter>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_application_path_opener(opener: Option<ApplicationPathOpener>) {
+    APPLICATION_PATH_OPENER.with(|cell| cell.set(opener));
+}
+
+#[cfg(test)]
+pub(crate) fn set_open_with_apps_lister(lister: Option<OpenWithAppsLister>) {
+    OPEN_WITH_APPS_LISTER.with(|cell| cell.set(lister));
+}
+
+#[cfg(test)]
+pub(crate) fn set_rich_menu_presenter(presenter: Option<RichMenuPresenter>) {
+    RICH_MENU_PRESENTER.with(|cell| cell.set(presenter));
+}
+
+#[cfg(test)]
+fn application_path_opener() -> ApplicationPathOpener {
+    APPLICATION_PATH_OPENER
+        .with(|opener| opener.get())
+        .unwrap_or(macsftp_platform::open_with_application)
+}
+
+#[cfg(not(test))]
+fn application_path_opener() -> ApplicationPathOpener {
+    macsftp_platform::open_with_application
+}
+
+#[cfg(test)]
+pub(crate) fn open_with_apps_lister() -> OpenWithAppsLister {
+    OPEN_WITH_APPS_LISTER
+        .with(|lister| lister.get())
+        .unwrap_or(macsftp_platform::list_applications_for_path)
+}
+
+#[cfg(not(test))]
+pub(crate) fn open_with_apps_lister() -> OpenWithAppsLister {
+    macsftp_platform::list_applications_for_path
+}
+
+#[cfg(test)]
+fn rich_menu_presenter() -> RichMenuPresenter {
+    RICH_MENU_PRESENTER
+        .with(|presenter| presenter.get())
+        .unwrap_or(macsftp_native_menu::show_rich)
+}
+
+#[cfg(not(test))]
+fn rich_menu_presenter() -> RichMenuPresenter {
+    macsftp_native_menu::show_rich
+}
+
+/// Launch `app_path` to open `file_path`. Local files only.
+pub(crate) fn open_local_path_with_app(
+    file_path: &Path,
+    app_path: &Path,
+) -> Result<(), macsftp_platform::OpenWithError> {
+    (application_path_opener())(file_path, app_path)
+}
+
+/// Present a native `RichMenu` at `position`.
+pub(crate) fn present_rich_menu(
+    menu: macsftp_native_menu::RichMenu,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> std::io::Result<()> {
+    (rich_menu_presenter())(menu, position, window, cx)
+}
+
 use crate::app_actions::{
     ActivateNextTab, ActivatePrevTab, CancelActiveModal, CancelAllTransfers, CloseTab,
     CloseTabContextAction, ConfirmTabSwitcher, ConnectRecent, CopyFiles, CopyPath,
     CopyRecentEndpoint, CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane,
     FocusLeftPane, FocusRightPane, ForgetRecent, GoToPath, MinimizeWindow, MoveTabContextAction,
     MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab, NewTabInSlotAction,
-    OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings, PageDown,
-    PageUp, ParentDirectory, PasteFiles, ReconnectTab, RefreshPane, RenameEntry, SelectAllEntries,
+    OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings,
+    OpenWithApplicationContextAction, OpenWithOtherContextAction, PageDown, PageUp,
+    ParentDirectory, PasteFiles, ReconnectTab, RefreshPane, RenameEntry, SelectAllEntries,
     SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend, SelectPrevEntry,
     SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
     SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
@@ -166,6 +258,10 @@ pub struct Workspace {
     /// Bumped on every `show_status` so an older expiry timer cannot clear a
     /// newer line that replaced it.
     status_generation: u64,
+    /// Monotonically incremented on every context-menu request so a slower
+    /// background "Open With" query cannot present a stale menu after another
+    /// right-click.
+    context_menu_request_id: u64,
     /// The link resolution whose “Checking the link…” line is still showing.
     pending_link_check: Option<PendingLinkCheck>,
     config_error: Option<SharedString>,
@@ -278,6 +374,7 @@ impl Workspace {
             default_local_path,
             status_message: None,
             status_generation: 0,
+            context_menu_request_id: 0,
             pending_link_check: None,
             config_error,
             log_file,
@@ -1958,6 +2055,32 @@ impl Render for Workspace {
             .on_action(cx.listener(|workspace, _: &ShowInFinder, _window, cx| {
                 workspace.reveal_local_selection(cx);
             }))
+            .on_action(cx.listener(
+                |workspace, action: &OpenWithApplicationContextAction, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
+                    workspace.open_local_path_with_application(
+                        Path::new(&action.file_path),
+                        Path::new(&action.app_path),
+                        cx,
+                    );
+                },
+            ))
+            .on_action(cx.listener(
+                |workspace, action: &OpenWithOtherContextAction, window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
+                    workspace.open_local_path_with_other(action.file_path.clone(), window, cx);
+                },
+            ))
             .on_action(
                 cx.listener(|workspace, action: &ConnectRecent, window, cx| {
                     workspace.open_recent_connection(action.id, window, cx);

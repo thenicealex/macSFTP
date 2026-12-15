@@ -4771,10 +4771,12 @@ dependencies = [
 name = "macsftp-native-menu"
 version = "0.9.0"
 dependencies = [
+ "block2 0.6.2",
  "gpui-kit",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "objc2-uniform-type-identifiers",
  "raw-window-handle",
  "tracing",
 ]
@@ -4785,6 +4787,8 @@ version = "0.9.0"
 dependencies = [
  "macsftp-core",
  "notify 8.2.0",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "ssh2-config",
  "tracing",
 ]

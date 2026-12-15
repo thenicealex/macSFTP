@@ -250,3 +250,20 @@ pub(crate) struct NewTabInSlotAction {
 pub(crate) struct CloseTabContextAction {
     pub(crate) tab_id: u64,
 }
+
+/// Local file context-menu commands for Finder-style "Open With".
+///
+/// Both actions carry the targeted `file_path` directly so an async menu click
+/// or `NSOpenPanel` sheet cannot open the wrong file if selection drifts.
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct OpenWithApplicationContextAction {
+    pub(crate) file_path: String,
+    pub(crate) app_path: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]
+#[action(namespace = macsftp, no_json)]
+pub(crate) struct OpenWithOtherContextAction {
+    pub(crate) file_path: String,
+}

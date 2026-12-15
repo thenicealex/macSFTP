@@ -1,20 +1,25 @@
 //! Native (AppKit) context menus for local and remote file panes.
 //!
-//! The menu model is plain data ([`NativeMenu`]), so the item set is unit
-//! tested without a window; only [`macsftp_native_menu::show`] touches AppKit.
-//! The presenter keeps the GPUI window unborrowed while NSMenu tracks the
-//! mouse and dispatches the selected item through the focused pane.
+//! The menu model is plain data ([`RichMenu`] / [`NativeMenu`]), so the item
+//! set is unit tested without a window; only [`macsftp_native_menu`] touches
+//! AppKit. The presenter keeps the GPUI window unborrowed while NSMenu tracks
+//! the mouse and dispatches the selected item through the focused pane.
+
+use std::path::{Path, PathBuf};
 
 use gpui_kit::base::input::NativeMenu;
 use gpui_kit::{Context, Pixels, Point, Window};
-use macsftp_core::{FileKind, FsSide, PaneSlot, PaneTarget, TabId};
-use tracing::warn;
+use macsftp_core::{EntryPath, FileKind, FsSide, LocalPath, PaneSlot, PaneTarget, TabId};
+use macsftp_native_menu::{RichMenu, RichMenuItem};
+use macsftp_platform::OpenWithApplications;
+use tracing::{debug, warn};
 
 use crate::app_actions::{
     CloseTabContextAction, ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, DeleteSelection,
     DownloadSelection, ForgetRecent, MoveTabContextAction, NewFolder, NewTabInSlotAction,
-    OpenSelectedEntry, PasteFiles, RefreshPane, RenameEntry, ShowInFinder, SwitchTabToLocalAction,
-    ToggleHiddenFiles, TransferSelection, UploadSelection,
+    OpenSelectedEntry, OpenWithApplicationContextAction, OpenWithOtherContextAction, PasteFiles,
+    RefreshPane, RenameEntry, ShowInFinder, SwitchTabToLocalAction, ToggleHiddenFiles,
+    TransferSelection, UploadSelection,
 };
 use crate::workspace::Workspace;
 use crate::workspace::helpers::connected_transfer_session;
@@ -28,6 +33,69 @@ pub(crate) enum ContextMenuTarget {
     Entry(FileKind),
 }
 
+/// Resolved data needed to render Finder-style "Open With" submenu items.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpenWithMenuContext<'a> {
+    pub(crate) file_path: &'a str,
+    pub(crate) apps: &'a OpenWithApplications,
+}
+
+/// Only local files and symlinks support the Finder-style "Open With" submenu.
+pub(crate) fn should_show_open_with(side: FsSide, target: ContextMenuTarget) -> bool {
+    matches!(
+        (side, target),
+        (
+            FsSide::Local,
+            ContextMenuTarget::Entry(FileKind::File | FileKind::Symlink)
+        )
+    )
+}
+
+/// Build the Finder-style "Open With" submenu items for `file_path`.
+pub(crate) fn build_open_with_items(
+    file_path: &str,
+    apps: &OpenWithApplications,
+) -> Vec<RichMenuItem> {
+    let mut items = Vec::new();
+    if let Some(default_app) = &apps.default_app {
+        items.push(RichMenuItem::Action {
+            label: format!("{} (default)", default_app.display_name),
+            disabled: false,
+            icon_app_path: Some(default_app.app_path.clone()),
+            action: Box::new(OpenWithApplicationContextAction {
+                file_path: file_path.to_string(),
+                app_path: default_app.app_path.to_string_lossy().into_owned(),
+            }),
+        });
+    }
+    if apps.default_app.is_some() && !apps.other_apps.is_empty() {
+        items.push(RichMenuItem::Separator);
+    }
+    for app in &apps.other_apps {
+        items.push(RichMenuItem::Action {
+            label: app.display_name.clone(),
+            disabled: false,
+            icon_app_path: Some(app.app_path.clone()),
+            action: Box::new(OpenWithApplicationContextAction {
+                file_path: file_path.to_string(),
+                app_path: app.app_path.to_string_lossy().into_owned(),
+            }),
+        });
+    }
+    if apps.default_app.is_some() || !apps.other_apps.is_empty() {
+        items.push(RichMenuItem::Separator);
+    }
+    items.push(RichMenuItem::Action {
+        label: "Other…".to_string(),
+        disabled: false,
+        icon_app_path: None,
+        action: Box::new(OpenWithOtherContextAction {
+            file_path: file_path.to_string(),
+        }),
+    });
+    items
+}
+
 /// Build the pane context menu.
 ///
 /// HIG conventions: primary action first, the destructive item in its own
@@ -37,6 +105,7 @@ pub(crate) enum ContextMenuTarget {
 /// `can_transfer_to_opposite` gates cross-pane Upload/Download/Copy/Transfer
 /// independently (e.g., a connected remote pane opposite a disconnected remote
 /// pane keeps local file operations enabled while disabling cross-pane transfer).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn file_context_menu(
     side: FsSide,
     target: ContextMenuTarget,
@@ -45,7 +114,8 @@ pub(crate) fn file_context_menu(
     opposite_side: Option<FsSide>,
     can_paste: bool,
     show_hidden_files: bool,
-) -> NativeMenu {
+    open_with: Option<OpenWithMenuContext<'_>>,
+) -> RichMenu {
     let hidden_label = if show_hidden_files {
         "Hide Hidden Files"
     } else {
@@ -54,77 +124,99 @@ pub(crate) fn file_context_menu(
     match (side, target) {
         (_, ContextMenuTarget::Background) => {
             let enabled = side == FsSide::Local || self_connected;
-            NativeMenu::new()
-                .menu_with_disabled("New Folder…", !enabled, Box::new(NewFolder))
+            RichMenu::new()
+                .action_with_options("New Folder…", !enabled, None, Box::new(NewFolder))
                 .separator()
-                .menu_with_disabled("Refresh", !enabled, Box::new(RefreshPane))
+                .action_with_options("Refresh", !enabled, None, Box::new(RefreshPane))
                 .separator()
-                .menu(hidden_label, Box::new(ToggleHiddenFiles))
+                .action(hidden_label, Box::new(ToggleHiddenFiles))
         }
-        (FsSide::Local, ContextMenuTarget::Entry(_)) => {
-            let menu = NativeMenu::new()
-                .menu("Open", Box::new(OpenSelectedEntry))
-                .separator();
+        (FsSide::Local, ContextMenuTarget::Entry(kind)) => {
+            let mut menu = RichMenu::new().action("Open", Box::new(OpenSelectedEntry));
+            if should_show_open_with(side, ContextMenuTarget::Entry(kind))
+                && let Some(open_with) = open_with
+            {
+                menu = menu.submenu(
+                    "Open With",
+                    false,
+                    build_open_with_items(open_with.file_path, open_with.apps),
+                );
+            }
+            let menu = menu.separator();
             let menu = if opposite_side == Some(FsSide::Local) {
-                menu.menu_with_disabled(
+                menu.action_with_options(
                     "Copy to Opposite Pane",
                     !can_transfer_to_opposite,
+                    None,
                     Box::new(TransferSelection),
                 )
             } else {
-                menu.menu_with_disabled(
+                menu.action_with_options(
                     "Upload",
                     !can_transfer_to_opposite,
+                    None,
                     Box::new(UploadSelection),
                 )
             };
             menu.separator()
-                .menu("Rename…", Box::new(RenameEntry))
-                .menu("New Folder…", Box::new(NewFolder))
+                .action("Rename…", Box::new(RenameEntry))
+                .action("New Folder…", Box::new(NewFolder))
                 .separator()
-                .menu("Delete…", Box::new(DeleteSelection))
+                .action("Delete…", Box::new(DeleteSelection))
                 .separator()
-                .menu("Copy", Box::new(CopyFiles))
-                .menu_with_disabled("Paste", !can_paste, Box::new(PasteFiles))
+                .action("Copy", Box::new(CopyFiles))
+                .action_with_options("Paste", !can_paste, None, Box::new(PasteFiles))
                 .separator()
-                .menu("Copy Path", Box::new(CopyPath))
-                .menu("Show in Finder", Box::new(ShowInFinder))
+                .action("Copy Path", Box::new(CopyPath))
+                .action("Show in Finder", Box::new(ShowInFinder))
                 .separator()
-                .menu(hidden_label, Box::new(ToggleHiddenFiles))
+                .action(hidden_label, Box::new(ToggleHiddenFiles))
         }
         (FsSide::Remote, ContextMenuTarget::Entry(kind)) => {
             let open_label = match kind {
                 FileKind::Directory | FileKind::Symlink => "Open",
                 _ => "Open for Editing",
             };
-            let menu = NativeMenu::new()
-                .menu_with_disabled(open_label, !self_connected, Box::new(OpenSelectedEntry))
+            let menu = RichMenu::new()
+                .action_with_options(
+                    open_label,
+                    !self_connected,
+                    None,
+                    Box::new(OpenSelectedEntry),
+                )
                 .separator();
             let menu = if opposite_side == Some(FsSide::Remote) {
-                menu.menu_with_disabled(
+                menu.action_with_options(
                     "Transfer to Opposite Pane",
                     !can_transfer_to_opposite,
+                    None,
                     Box::new(TransferSelection),
                 )
             } else {
-                menu.menu_with_disabled(
+                menu.action_with_options(
                     "Download",
                     !can_transfer_to_opposite,
+                    None,
                     Box::new(DownloadSelection),
                 )
             };
             menu.separator()
-                .menu_with_disabled("Rename…", !self_connected, Box::new(RenameEntry))
-                .menu_with_disabled("New Folder…", !self_connected, Box::new(NewFolder))
+                .action_with_options("Rename…", !self_connected, None, Box::new(RenameEntry))
+                .action_with_options("New Folder…", !self_connected, None, Box::new(NewFolder))
                 .separator()
-                .menu_with_disabled("Delete…", !self_connected, Box::new(DeleteSelection))
+                .action_with_options("Delete…", !self_connected, None, Box::new(DeleteSelection))
                 .separator()
-                .menu("Copy", Box::new(CopyFiles))
-                .menu_with_disabled("Paste", !can_paste || !self_connected, Box::new(PasteFiles))
+                .action("Copy", Box::new(CopyFiles))
+                .action_with_options(
+                    "Paste",
+                    !can_paste || !self_connected,
+                    None,
+                    Box::new(PasteFiles),
+                )
                 .separator()
-                .menu("Copy Path", Box::new(CopyPath))
+                .action("Copy Path", Box::new(CopyPath))
                 .separator()
-                .menu(hidden_label, Box::new(ToggleHiddenFiles))
+                .action(hidden_label, Box::new(ToggleHiddenFiles))
         }
     }
 }
@@ -178,6 +270,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu_request_id = self.context_menu_request_id.wrapping_add(1);
+        let request_id = self.context_menu_request_id;
+
         self.focus_pane(slot, window, cx);
         if let Some(index) = entry_index {
             self.select_index(slot, index, cx);
@@ -188,6 +283,78 @@ impl Workspace {
         let Some(side) = tab.fs_side() else {
             return;
         };
+        let tab_id = tab.id;
+        let entry_info = entry_index.and_then(|index| self.entry_info_at(slot, index));
+        let target = match entry_info.as_ref() {
+            Some((kind, _)) => ContextMenuTarget::Entry(*kind),
+            None => ContextMenuTarget::Background,
+        };
+
+        if should_show_open_with(side, target)
+            && let Some((_, Some(file_path))) = entry_info
+        {
+            let lister = crate::workspace::open_with_apps_lister();
+            let query_path = PathBuf::from(file_path.as_str());
+            let apps_task = cx
+                .background_executor()
+                .spawn(async move { (lister)(&query_path) });
+            cx.spawn_in(window, async move |workspace, cx| {
+                let apps_result = apps_task.await;
+                if let Err(error) = workspace.update_in(cx, |workspace, window, cx| {
+                    if !workspace
+                        .is_context_menu_request_current(request_id, slot, tab_id, &file_path)
+                    {
+                        return;
+                    }
+                    let apps = match apps_result {
+                        Ok(apps) => apps,
+                        Err(error) => {
+                            warn!(
+                                %error,
+                                "could not list Open With applications; falling back to Other"
+                            );
+                            OpenWithApplications::default()
+                        }
+                    };
+                    let Some(menu) = workspace.build_file_context_menu(
+                        slot,
+                        target,
+                        Some(OpenWithMenuContext {
+                            file_path: file_path.as_str(),
+                            apps: &apps,
+                        }),
+                    ) else {
+                        return;
+                    };
+                    if let Err(error) =
+                        crate::workspace::present_rich_menu(menu, position, window, cx)
+                    {
+                        warn!(%error, "could not present the file context menu");
+                    }
+                }) {
+                    debug!(%error, "workspace closed before Open With menu query completed");
+                }
+            })
+            .detach();
+            return;
+        }
+
+        let Some(menu) = self.build_file_context_menu(slot, target, None) else {
+            return;
+        };
+        if let Err(error) = crate::workspace::present_rich_menu(menu, position, window, cx) {
+            warn!(%error, "could not present the file context menu");
+        }
+    }
+
+    fn build_file_context_menu(
+        &self,
+        slot: PaneSlot,
+        target: ContextMenuTarget,
+        open_with: Option<OpenWithMenuContext<'_>>,
+    ) -> Option<RichMenu> {
+        let tab = self.active_tab(slot)?;
+        let side = tab.fs_side()?;
         let self_connected = side == FsSide::Local || connected_transfer_session(tab).is_some();
         let show_hidden_files = tab.show_hidden;
         let can_transfer_to_opposite = self.can_transfer_between_active_panes();
@@ -195,11 +362,7 @@ impl Workspace {
             .active_tab(slot.opposite())
             .and_then(|opposite| opposite.fs_side());
         let can_paste = self.can_paste_into_slot(slot);
-        let target = match entry_index.and_then(|index| self.entry_kind_at(slot, index)) {
-            Some(kind) => ContextMenuTarget::Entry(kind),
-            None => ContextMenuTarget::Background,
-        };
-        let menu = file_context_menu(
+        Some(file_context_menu(
             side,
             target,
             self_connected,
@@ -207,9 +370,86 @@ impl Workspace {
             opposite_side,
             can_paste,
             show_hidden_files,
-        );
-        if let Err(error) = macsftp_native_menu::show(menu, position, window, cx) {
-            warn!(%error, "could not present the file context menu");
+            open_with,
+        ))
+    }
+
+    fn is_context_menu_request_current(
+        &self,
+        request_id: u64,
+        slot: PaneSlot,
+        tab_id: TabId,
+        file_path: &LocalPath,
+    ) -> bool {
+        if self.context_menu_request_id != request_id {
+            return false;
+        }
+        let Some(tab) = self.active_tab(slot) else {
+            return false;
+        };
+        if tab.id != tab_id {
+            return false;
+        }
+        let Some(local) = tab.local() else {
+            return false;
+        };
+        let selected_matches = tab.selection.selected_paths.len() == 1
+            && matches!(
+                tab.selection.selected_paths.first(),
+                Some(EntryPath::Local(selected)) if selected == file_path
+            );
+        let entry_present = local.entries.iter().any(|entry| &entry.path == file_path);
+        selected_matches && entry_present
+    }
+
+    /// Launch a specific application for a local file targeted by "Open With".
+    pub(crate) fn open_local_path_with_application(
+        &mut self,
+        file_path: &Path,
+        app_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = crate::workspace::open_local_path_with_app(file_path, app_path) {
+            warn!(%error, "could not open local file with application");
+            self.show_status(
+                format!("Couldn’t open with application: {error}").into(),
+                cx,
+            );
+        }
+    }
+
+    /// Present the native macOS application picker for "Open With ▸ Other…".
+    pub(crate) fn open_local_path_with_other(
+        &mut self,
+        file_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = cx.entity().downgrade();
+        if let Err(error) =
+            macsftp_native_menu::pick_application(window, cx, move |selected_app, _window, cx| {
+                let Some(app_path) = selected_app else {
+                    return;
+                };
+                if let Err(update_error) = workspace.update(cx, |workspace, cx| {
+                    workspace.open_local_path_with_application(
+                        Path::new(&file_path),
+                        &app_path,
+                        cx,
+                    );
+                }) {
+                    debug!(
+                        error = %update_error,
+                        "workspace closed before Open With application picker completed"
+                    );
+                }
+            })
+        {
+            warn!(%error, "could not present application picker for Open With");
+            self.show_status(
+                format!("Couldn’t open application chooser: {error}").into(),
+                cx,
+            );
         }
     }
 
@@ -222,6 +462,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu_request_id = self.context_menu_request_id.wrapping_add(1);
         let menu = NativeMenu::new()
             .menu("Connect", Box::new(ConnectRecent { id: recent_id }))
             .menu(
@@ -247,6 +488,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu_request_id = self.context_menu_request_id.wrapping_add(1);
         let pane = self.state.pane(slot);
         let Some(tab) = pane.find_tab(tab_id) else {
             return;
@@ -259,16 +501,25 @@ impl Workspace {
         }
     }
 
-    /// Kind of the entry at a visible index, used for menu item wording.
-    fn entry_kind_at(&self, slot: PaneSlot, visible_index: usize) -> Option<FileKind> {
+    /// Kind (and local path, when local) of the entry at a visible index.
+    fn entry_info_at(
+        &self,
+        slot: PaneSlot,
+        visible_index: usize,
+    ) -> Option<(FileKind, Option<LocalPath>)> {
         let real_index = self.real_index_at(slot, visible_index)?;
         let tab = self.active_tab(slot)?;
         match &tab.target {
             PaneTarget::Empty => None,
-            PaneTarget::Local(local) => local.entries.get(real_index).map(|entry| entry.kind),
-            PaneTarget::Remote(remote) => {
-                remote.pane.entries.get(real_index).map(|entry| entry.kind)
-            }
+            PaneTarget::Local(local) => local
+                .entries
+                .get(real_index)
+                .map(|entry| (entry.kind, Some(entry.path.clone()))),
+            PaneTarget::Remote(remote) => remote
+                .pane
+                .entries
+                .get(real_index)
+                .map(|entry| (entry.kind, None)),
         }
     }
 }
@@ -278,6 +529,7 @@ mod tests {
     use super::*;
     use gpui_kit::Action;
     use gpui_kit::base::input::NativeMenuItem;
+    use macsftp_platform::OpenWithApp;
 
     /// `(label, disabled)` per item; separators have no label.
     fn layout(menu: &NativeMenu) -> Vec<(Option<&str>, bool)> {
@@ -288,6 +540,21 @@ mod tests {
                 NativeMenuItem::Action {
                     label, disabled, ..
                 } => (Some(label.as_ref()), *disabled),
+            })
+            .collect()
+    }
+
+    fn rich_layout(items: &[RichMenuItem]) -> Vec<(Option<&str>, bool)> {
+        items
+            .iter()
+            .map(|item| match item {
+                RichMenuItem::Separator => (None, false),
+                RichMenuItem::Action {
+                    label, disabled, ..
+                }
+                | RichMenuItem::Submenu {
+                    label, disabled, ..
+                } => (Some(label.as_str()), *disabled),
             })
             .collect()
     }
@@ -308,6 +575,42 @@ mod tests {
         );
     }
 
+    fn assert_rich_action<A: Action + 'static>(menu: &RichMenu, label: &str) {
+        let item = menu
+            .items
+            .iter()
+            .find(|item| matches!(item, RichMenuItem::Action { label: item_label, .. } if item_label == label))
+            .unwrap_or_else(|| panic!("menu must contain {label}"));
+        let RichMenuItem::Action { action, .. } = item else {
+            panic!("{label} must be an action item");
+        };
+        assert!(
+            action.as_any().is::<A>(),
+            "{label} must dispatch {}",
+            std::any::type_name::<A>()
+        );
+    }
+
+    fn find_submenu<'a>(menu: &'a RichMenu, label: &str) -> Option<&'a [RichMenuItem]> {
+        menu.items.iter().find_map(|item| match item {
+            RichMenuItem::Submenu {
+                label: item_label,
+                items,
+                ..
+            } if item_label == label => Some(items.as_slice()),
+            _ => None,
+        })
+    }
+
+    fn sample_app(name: &str, path: &str, is_default: bool) -> OpenWithApp {
+        OpenWithApp {
+            display_name: name.to_string(),
+            app_path: PathBuf::from(path),
+            bundle_id: None,
+            is_default,
+        }
+    }
+
     #[test]
     fn local_directory_menu_groups_open_transfer_edit_delete_and_path() {
         let menu = file_context_menu(
@@ -318,9 +621,10 @@ mod tests {
             Some(FsSide::Remote),
             true,
             false,
+            None,
         );
         assert_eq!(
-            layout(&menu),
+            rich_layout(&menu.items),
             vec![
                 (Some("Open"), false),
                 (None, false),
@@ -340,18 +644,26 @@ mod tests {
                 (Some("Show Hidden Files"), false),
             ]
         );
-        assert_action::<OpenSelectedEntry>(&menu, "Open");
-        assert_action::<UploadSelection>(&menu, "Upload");
-        assert_action::<RenameEntry>(&menu, "Rename…");
-        assert_action::<NewFolder>(&menu, "New Folder…");
-        assert_action::<DeleteSelection>(&menu, "Delete…");
-        assert_action::<CopyPath>(&menu, "Copy Path");
-        assert_action::<ShowInFinder>(&menu, "Show in Finder");
-        assert_action::<ToggleHiddenFiles>(&menu, "Show Hidden Files");
+        assert_rich_action::<OpenSelectedEntry>(&menu, "Open");
+        assert_rich_action::<UploadSelection>(&menu, "Upload");
+        assert_rich_action::<RenameEntry>(&menu, "Rename…");
+        assert_rich_action::<NewFolder>(&menu, "New Folder…");
+        assert_rich_action::<DeleteSelection>(&menu, "Delete…");
+        assert_rich_action::<CopyPath>(&menu, "Copy Path");
+        assert_rich_action::<ShowInFinder>(&menu, "Show in Finder");
+        assert_rich_action::<ToggleHiddenFiles>(&menu, "Show Hidden Files");
     }
 
     #[test]
-    fn local_file_menu_leads_with_open() {
+    fn local_file_menu_leads_with_open_and_open_with() {
+        let apps = OpenWithApplications {
+            default_app: Some(sample_app(
+                "TextEdit",
+                "/System/Applications/TextEdit.app",
+                true,
+            )),
+            other_apps: vec![sample_app("Zed", "/Applications/Zed.app", false)],
+        };
         let menu = file_context_menu(
             FsSide::Local,
             ContextMenuTarget::Entry(FileKind::File),
@@ -360,10 +672,200 @@ mod tests {
             Some(FsSide::Remote),
             true,
             false,
+            Some(OpenWithMenuContext {
+                file_path: "/tmp/notes.txt",
+                apps: &apps,
+            }),
         );
-        assert_eq!(layout(&menu)[0], (Some("Open"), false));
-        assert_action::<OpenSelectedEntry>(&menu, "Open");
-        assert_action::<UploadSelection>(&menu, "Upload");
+        let items = rich_layout(&menu.items);
+        assert_eq!(items[0], (Some("Open"), false));
+        assert_eq!(items[1], (Some("Open With"), false));
+        assert_eq!(items[2], (None, false));
+        assert_eq!(items[3], (Some("Upload"), false));
+        assert_rich_action::<OpenSelectedEntry>(&menu, "Open");
+        assert_rich_action::<UploadSelection>(&menu, "Upload");
+        assert!(find_submenu(&menu, "Open With").is_some());
+    }
+
+    #[test]
+    fn open_with_submenu_formats_default_others_and_other_item() {
+        let apps = OpenWithApplications {
+            default_app: Some(sample_app(
+                "TextEdit",
+                "/System/Applications/TextEdit.app",
+                true,
+            )),
+            other_apps: vec![
+                sample_app("BBEdit", "/Applications/BBEdit.app", false),
+                sample_app("Zed", "/Applications/Zed.app", false),
+            ],
+        };
+        let items = build_open_with_items("/tmp/notes.txt", &apps);
+        assert_eq!(
+            rich_layout(&items),
+            vec![
+                (Some("TextEdit (default)"), false),
+                (None, false),
+                (Some("BBEdit"), false),
+                (Some("Zed"), false),
+                (None, false),
+                (Some("Other…"), false),
+            ]
+        );
+        match &items[0] {
+            RichMenuItem::Action {
+                icon_app_path,
+                action,
+                ..
+            } => {
+                assert_eq!(
+                    icon_app_path.as_deref(),
+                    Some(Path::new("/System/Applications/TextEdit.app"))
+                );
+                let open_action = action
+                    .as_any()
+                    .downcast_ref::<OpenWithApplicationContextAction>()
+                    .expect("default item must dispatch OpenWithApplicationContextAction");
+                assert_eq!(open_action.file_path, "/tmp/notes.txt");
+                assert_eq!(open_action.app_path, "/System/Applications/TextEdit.app");
+            }
+            _ => panic!("expected default action at index 0"),
+        }
+        match &items[5] {
+            RichMenuItem::Action {
+                icon_app_path,
+                action,
+                ..
+            } => {
+                assert!(icon_app_path.is_none(), "Other… must have no icon");
+                let other_action = action
+                    .as_any()
+                    .downcast_ref::<OpenWithOtherContextAction>()
+                    .expect("Other… must dispatch OpenWithOtherContextAction");
+                assert_eq!(other_action.file_path, "/tmp/notes.txt");
+            }
+            _ => panic!("expected Other… action at index 5"),
+        }
+    }
+
+    #[test]
+    fn open_with_submenu_handles_default_only_others_only_and_empty() {
+        let only_default = OpenWithApplications {
+            default_app: Some(sample_app(
+                "TextEdit",
+                "/System/Applications/TextEdit.app",
+                true,
+            )),
+            other_apps: Vec::new(),
+        };
+        assert_eq!(
+            rich_layout(&build_open_with_items("/tmp/a.txt", &only_default)),
+            vec![
+                (Some("TextEdit (default)"), false),
+                (None, false),
+                (Some("Other…"), false),
+            ]
+        );
+
+        let only_others = OpenWithApplications {
+            default_app: None,
+            other_apps: vec![sample_app("Zed", "/Applications/Zed.app", false)],
+        };
+        assert_eq!(
+            rich_layout(&build_open_with_items("/tmp/a.txt", &only_others)),
+            vec![(Some("Zed"), false), (None, false), (Some("Other…"), false),]
+        );
+
+        let empty = OpenWithApplications::default();
+        assert_eq!(
+            rich_layout(&build_open_with_items("/tmp/a.txt", &empty)),
+            vec![(Some("Other…"), false)]
+        );
+    }
+
+    #[test]
+    fn open_with_appears_only_for_local_files_and_symlinks() {
+        let apps = OpenWithApplications {
+            default_app: Some(sample_app(
+                "TextEdit",
+                "/System/Applications/TextEdit.app",
+                true,
+            )),
+            other_apps: Vec::new(),
+        };
+        let open_with = Some(OpenWithMenuContext {
+            file_path: "/tmp/item",
+            apps: &apps,
+        });
+
+        for kind in [FileKind::File, FileKind::Symlink] {
+            let menu = file_context_menu(
+                FsSide::Local,
+                ContextMenuTarget::Entry(kind),
+                true,
+                true,
+                Some(FsSide::Remote),
+                true,
+                false,
+                open_with,
+            );
+            assert!(
+                find_submenu(&menu, "Open With").is_some(),
+                "local {kind:?} must include Open With"
+            );
+        }
+
+        for kind in [FileKind::Directory, FileKind::Other, FileKind::Unknown] {
+            let menu = file_context_menu(
+                FsSide::Local,
+                ContextMenuTarget::Entry(kind),
+                true,
+                true,
+                Some(FsSide::Remote),
+                true,
+                false,
+                open_with,
+            );
+            assert!(
+                find_submenu(&menu, "Open With").is_none(),
+                "local {kind:?} must not include Open With"
+            );
+        }
+
+        for kind in [
+            FileKind::File,
+            FileKind::Symlink,
+            FileKind::Directory,
+            FileKind::Other,
+            FileKind::Unknown,
+        ] {
+            let menu = file_context_menu(
+                FsSide::Remote,
+                ContextMenuTarget::Entry(kind),
+                true,
+                true,
+                Some(FsSide::Local),
+                true,
+                false,
+                open_with,
+            );
+            assert!(
+                find_submenu(&menu, "Open With").is_none(),
+                "remote {kind:?} must not include Open With"
+            );
+        }
+
+        let local_bg = file_context_menu(
+            FsSide::Local,
+            ContextMenuTarget::Background,
+            true,
+            true,
+            Some(FsSide::Remote),
+            true,
+            false,
+            open_with,
+        );
+        assert!(find_submenu(&local_bg, "Open With").is_none());
     }
 
     #[test]
@@ -376,11 +878,15 @@ mod tests {
             Some(FsSide::Local),
             true,
             false,
+            None,
         );
-        assert_eq!(layout(&menu)[0], (Some("Open"), false));
-        assert_eq!(layout(&menu)[2], (Some("Copy to Opposite Pane"), false));
-        assert_action::<TransferSelection>(&menu, "Copy to Opposite Pane");
-        assert_action::<PasteFiles>(&menu, "Paste");
+        assert_eq!(rich_layout(&menu.items)[0], (Some("Open"), false));
+        assert_eq!(
+            rich_layout(&menu.items)[2],
+            (Some("Copy to Opposite Pane"), false)
+        );
+        assert_rich_action::<TransferSelection>(&menu, "Copy to Opposite Pane");
+        assert_rich_action::<PasteFiles>(&menu, "Paste");
     }
 
     #[test]
@@ -393,9 +899,10 @@ mod tests {
             Some(FsSide::Local),
             true,
             true,
+            None,
         );
         assert_eq!(
-            layout(&menu),
+            rich_layout(&menu.items),
             vec![
                 (Some("Open for Editing"), false),
                 (None, false),
@@ -414,11 +921,11 @@ mod tests {
                 (Some("Hide Hidden Files"), false),
             ]
         );
-        assert_action::<OpenSelectedEntry>(&menu, "Open for Editing");
-        assert_action::<DownloadSelection>(&menu, "Download");
-        assert_action::<ToggleHiddenFiles>(&menu, "Hide Hidden Files");
+        assert_rich_action::<OpenSelectedEntry>(&menu, "Open for Editing");
+        assert_rich_action::<DownloadSelection>(&menu, "Download");
+        assert_rich_action::<ToggleHiddenFiles>(&menu, "Hide Hidden Files");
         assert!(
-            layout(&menu)
+            rich_layout(&menu.items)
                 .iter()
                 .all(|(label, _)| *label != Some("Show in Finder")),
             "Show in Finder only reveals local paths"
@@ -435,8 +942,9 @@ mod tests {
             Some(FsSide::Local),
             true,
             false,
+            None,
         );
-        for (label, disabled) in layout(&menu) {
+        for (label, disabled) in rich_layout(&menu.items) {
             match label {
                 Some("Copy Path") => assert!(!disabled, "Copy Path works offline"),
                 Some("Copy") => assert!(!disabled, "Copy works offline"),
@@ -459,14 +967,18 @@ mod tests {
             Some(FsSide::Remote),
             true,
             false,
+            None,
         );
-        assert_eq!(layout(&enabled)[0], (Some("Open for Editing"), false));
         assert_eq!(
-            layout(&enabled)[2],
+            rich_layout(&enabled.items)[0],
+            (Some("Open for Editing"), false)
+        );
+        assert_eq!(
+            rich_layout(&enabled.items)[2],
             (Some("Transfer to Opposite Pane"), false)
         );
-        assert_action::<TransferSelection>(&enabled, "Transfer to Opposite Pane");
-        assert_action::<PasteFiles>(&enabled, "Paste");
+        assert_rich_action::<TransferSelection>(&enabled, "Transfer to Opposite Pane");
+        assert_rich_action::<PasteFiles>(&enabled, "Paste");
 
         let opposite_disconnected = file_context_menu(
             FsSide::Remote,
@@ -476,8 +988,9 @@ mod tests {
             Some(FsSide::Remote),
             false,
             false,
+            None,
         );
-        for (label, disabled) in layout(&opposite_disconnected) {
+        for (label, disabled) in rich_layout(&opposite_disconnected.items) {
             match label {
                 Some("Transfer to Opposite Pane") | Some("Paste") => {
                     assert!(
@@ -504,9 +1017,10 @@ mod tests {
             Some(FsSide::Remote),
             true,
             false,
+            None,
         );
-        assert_eq!(layout(&disconnected)[0], (Some("Open"), false));
-        assert_eq!(layout(&disconnected)[2], (Some("Upload"), true));
+        assert_eq!(rich_layout(&disconnected.items)[0], (Some("Open"), false));
+        assert_eq!(rich_layout(&disconnected.items)[2], (Some("Upload"), true));
     }
 
     #[test]
@@ -519,16 +1033,17 @@ mod tests {
             Some(FsSide::Remote),
             false,
             false,
+            None,
         );
-        for (label, disabled) in layout(&menu) {
+        for (label, disabled) in rich_layout(&menu.items) {
             match label {
                 Some("Paste") => assert!(disabled, "nothing is copied yet"),
                 Some("Copy") => assert!(!disabled, "Copy only needs the selection"),
                 _ => {}
             }
         }
-        assert_action::<CopyFiles>(&menu, "Copy");
-        assert_action::<PasteFiles>(&menu, "Paste");
+        assert_rich_action::<CopyFiles>(&menu, "Copy");
+        assert_rich_action::<PasteFiles>(&menu, "Paste");
     }
 
     #[test]
@@ -541,9 +1056,10 @@ mod tests {
             None,
             true,
             false,
+            None,
         );
         assert_eq!(
-            layout(&menu),
+            rich_layout(&menu.items),
             vec![
                 (Some("New Folder…"), false),
                 (None, false),
@@ -552,9 +1068,9 @@ mod tests {
                 (Some("Show Hidden Files"), false),
             ]
         );
-        assert_action::<NewFolder>(&menu, "New Folder…");
-        assert_action::<RefreshPane>(&menu, "Refresh");
-        assert_action::<ToggleHiddenFiles>(&menu, "Show Hidden Files");
+        assert_rich_action::<NewFolder>(&menu, "New Folder…");
+        assert_rich_action::<RefreshPane>(&menu, "Refresh");
+        assert_rich_action::<ToggleHiddenFiles>(&menu, "Show Hidden Files");
 
         let offline = file_context_menu(
             FsSide::Remote,
@@ -564,9 +1080,10 @@ mod tests {
             Some(FsSide::Local),
             true,
             true,
+            None,
         );
         assert_eq!(
-            layout(&offline),
+            rich_layout(&offline.items),
             vec![
                 (Some("New Folder…"), true),
                 (None, false),
@@ -576,7 +1093,7 @@ mod tests {
             ],
             "a disconnected remote pane disables session commands while keeping hidden-files toggle enabled"
         );
-        assert_action::<ToggleHiddenFiles>(&offline, "Hide Hidden Files");
+        assert_rich_action::<ToggleHiddenFiles>(&offline, "Hide Hidden Files");
     }
 
     #[test]
