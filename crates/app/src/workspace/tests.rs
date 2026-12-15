@@ -9972,7 +9972,7 @@ fn regenerate_workspace_ux_evidence() {
     // not. Building it directly gives the same `font-kit` text system the app
     // runs with (gpui-kit enables that feature for shipped builds).
     let mut cx = HeadlessAppContext::with_platform(
-        std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
+        std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new()),
         std::sync::Arc::new(crate::assets::Assets),
         gpui_kit::platform::current_headless_renderer,
     );

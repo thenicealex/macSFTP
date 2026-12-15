@@ -20,15 +20,16 @@ rust-version = "1.100.0"
 version = "0.9.0"
 
 [workspace.dependencies]
-# Single UI dependency: GPUI (gpui-pre snapshot) and GPUI Base, pinned
-# together by the Kit release. macSFTP draws its own controls, so the Kit's
-# component and asset layers stay off.
-gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre"] }
-# Test-only companion of the Kit, pinned to the same GPUI snapshot: the
-# visual-evidence capture test supplies this platform text system (real glyph
-# metrics) to `HeadlessAppContext`. `font-kit` matches the feature gpui-kit
-# enables for the shipped app, so captures and the app shape text identically.
-gpui-pre-apple = { version = "=0.3.16", default-features = false, features = ["font-kit"] }
+# Single UI dependency: official GPUI 0.3.0 (selected via gpui-kit's `gpui-pre`
+# backend feature) and GPUI Base, pinned together by the Kit release. macSFTP
+# draws its own controls, so the Kit's component and asset layers stay off.
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre"] }
+# Test-only companion of the Kit, pinned to the same official GPUI 0.3.0
+# release: the visual-evidence capture test supplies this platform text system
+# (real glyph metrics) to `HeadlessAppContext`. `font-kit` matches the feature
+# gpui-kit enables for the shipped app, so captures and the app shape text
+# identically.
+gpui_platform_apple = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
