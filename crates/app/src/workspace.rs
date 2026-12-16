@@ -1957,6 +1957,12 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|workspace, _: &RefreshPane, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.refresh_focused_pane(window, cx);
             }))
             .on_action(
@@ -1966,21 +1972,51 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, _: &TransferSelection, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.transfer_selection_to_opposite_pane(workspace.state.focused_slot, cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &UploadSelection, _window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.upload_selection(cx);
             }))
             .on_action(cx.listener(|workspace, _: &UploadEditedFile, _window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.upload_selected_edit(cx);
             }))
             .on_action(
                 cx.listener(|workspace, _: &DownloadSelection, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.download_selection(cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &ReconnectTab, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.request_connect(window, cx);
             }))
             .on_action(
@@ -2034,9 +2070,21 @@ impl Render for Workspace {
                 workspace.go_to_parent_directory(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &NavigateBack, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.navigate_focused(HistoryOp::Back, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &NavigateForward, window, cx| {
+                if workspace
+                    .top_overlay(cx)
+                    .is_some_and(modals::OverlayKind::blocks_pane_input)
+                {
+                    return;
+                }
                 workspace.navigate_focused(HistoryOp::Forward, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &GoToPath, window, cx| {
@@ -2167,6 +2215,12 @@ impl Render for Workspace {
             }))
             .on_action(
                 cx.listener(|workspace, _: &ToggleHiddenFiles, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.toggle_hidden_files(cx);
                 }),
             )
@@ -2176,31 +2230,67 @@ impl Render for Workspace {
             // header is where the active sort shows (§12.2, §12.3).
             .on_action(
                 cx.listener(|workspace, _: &SortByNameAscending, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.set_sort(FileSortField::Name, SortDirection::Ascending, cx);
                 }),
             )
             .on_action(
                 cx.listener(|workspace, _: &SortByNameDescending, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.set_sort(FileSortField::Name, SortDirection::Descending, cx);
                 }),
             )
             .on_action(
                 cx.listener(|workspace, _: &SortBySizeAscending, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.set_sort(FileSortField::Size, SortDirection::Ascending, cx);
                 }),
             )
             .on_action(
                 cx.listener(|workspace, _: &SortBySizeDescending, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.set_sort(FileSortField::Size, SortDirection::Descending, cx);
                 }),
             )
             .on_action(
                 cx.listener(|workspace, _: &SortByDateModifiedAscending, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.set_sort(FileSortField::ModifiedAt, SortDirection::Ascending, cx);
                 }),
             )
             .on_action(
                 cx.listener(|workspace, _: &SortByDateModifiedDescending, _window, cx| {
+                    if workspace
+                        .top_overlay(cx)
+                        .is_some_and(modals::OverlayKind::blocks_pane_input)
+                    {
+                        return;
+                    }
                     workspace.set_sort(FileSortField::ModifiedAt, SortDirection::Descending, cx);
                 }),
             )
@@ -2247,6 +2337,8 @@ impl Render for Workspace {
             .bg(theme.colors.background)
             .text_color(theme.colors.text)
             .font_family(theme.fonts.ui_family.clone())
+            // Keep this bottom-to-top paint order in exact reverse of
+            // `OverlayKind::ALL` (`crates/app/src/workspace/modals.rs`).
             .child(workspace_content)
             .children(self.render_connect_form_modal(window, cx))
             .children(self.render_keyboard_interactive_modal(window, cx))

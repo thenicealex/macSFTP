@@ -211,22 +211,25 @@ pub(crate) enum OverlayKind {
 }
 
 impl OverlayKind {
+    // Keep in exact reverse of `Workspace::render`'s bottom-to-top paint order
+    // (`crates/app/src/workspace.rs`) so `top_overlay`, focus routing, and
+    // Escape dismissal always target the visually topmost overlay.
     const ALL: [Self; 15] = [
         Self::CommandPalette,
         Self::TabSwitcher,
-        Self::GoToPath,
         Self::About,
-        Self::ProfileDeleteConfirm,
-        Self::SettingsSurface,
+        Self::GoToPath,
         Self::EditConflict,
-        Self::DeleteConfirm,
-        Self::InlineEdit,
         Self::LargeEditConfirm,
+        Self::ProfileDeleteConfirm,
+        Self::DeleteConfirm,
+        Self::TransferConflict,
+        Self::HostKeyTrust,
+        Self::KeyboardInteractive,
         Self::ConnectProfilePicker,
         Self::ConnectForm,
-        Self::KeyboardInteractive,
-        Self::HostKeyTrust,
-        Self::TransferConflict,
+        Self::InlineEdit,
+        Self::SettingsSurface,
     ];
 
     pub(crate) const fn blocks_surface_switch(self) -> bool {

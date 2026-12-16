@@ -353,18 +353,41 @@ fn reload_panes_for_finished_plan(event: &TransferEvent, cx: &mut App) {
 /// Runs process-wide, mirroring the transfer reducer, because edit sessions
 /// live in the process-global [`AppResources`], not any single window.
 fn advance_edit_sessions(event: &TransferEvent, cx: &mut App) {
-    let (transfer_id, succeeded) = match event {
-        TransferEvent::Completed { transfer_id } => (*transfer_id, true),
-        TransferEvent::Failed(failure) => (failure.transfer_id, false),
+    // Capture the transfer's full shape (direction + both endpoints) before
+    // mutably borrowing resources below. Correlating on the local-path string
+    // alone is not enough: an unrelated transfer whose local endpoint happens
+    // to equal an edit temp path could otherwise drive — or tear down — the
+    // edit session.
+    //
+    // Mirror `advance_conflict_compare`: planning failures, plan cancellations,
+    // and skipped child jobs never reach `TransferFailed`, so they must also
+    // release/unwind the edit session instead of leaving it stranded.
+    let ((direction, source, destination), succeeded) = match event {
+        TransferEvent::Completed { transfer_id } => {
+            let Some(shape) = edit_transfer_shape_for_job(*transfer_id, cx) else {
+                return;
+            };
+            (shape, true)
+        }
+        TransferEvent::Failed(failure) => {
+            let Some(shape) = edit_transfer_shape_for_job(failure.transfer_id, cx) else {
+                return;
+            };
+            (shape, false)
+        }
+        TransferEvent::Skipped { transfer_id } => {
+            let Some(shape) = edit_transfer_shape_for_job(*transfer_id, cx) else {
+                return;
+            };
+            (shape, false)
+        }
+        TransferEvent::PlanFailed { plan_id, .. } | TransferEvent::PlanCancelled { plan_id } => {
+            let Some(shape) = edit_transfer_shape_for_plan(*plan_id, cx) else {
+                return;
+            };
+            (shape, false)
+        }
         _ => return,
-    };
-    // Capture the job's full shape (direction + both endpoints) before mutably
-    // borrowing resources below. Correlating on the local-path string alone is
-    // not enough: an unrelated transfer whose local endpoint happens to equal an
-    // edit temp path could otherwise drive — or tear down — the edit session.
-    let (direction, source, destination) = match cx.transfers().find_job(transfer_id) {
-        Some(job) => (job.direction, job.source.clone(), job.destination.clone()),
-        None => return,
     };
     if matches!(
         direction,
@@ -388,6 +411,31 @@ fn advance_edit_sessions(event: &TransferEvent, cx: &mut App) {
         local_facts,
     );
     apply_edit_effects(cx, effects);
+}
+
+fn edit_transfer_shape_for_job(
+    transfer_id: TransferId,
+    cx: &App,
+) -> Option<(TransferDirection, TransferEndpoint, TransferEndpoint)> {
+    let job = cx.transfers().find_job(transfer_id)?;
+    Some((job.direction, job.source.clone(), job.destination.clone()))
+}
+
+fn edit_transfer_shape_for_plan(
+    plan_id: TransferPlanId,
+    cx: &App,
+) -> Option<(TransferDirection, TransferEndpoint, TransferEndpoint)> {
+    let plan = cx.transfers().find_plan(plan_id)?;
+    let direction = match (&plan.source_root, &plan.destination_root) {
+        (TransferEndpoint::Remote(_), TransferEndpoint::Local(_)) => TransferDirection::Download,
+        (TransferEndpoint::Local(_), TransferEndpoint::Remote(_)) => TransferDirection::Upload,
+        _ => return None,
+    };
+    Some((
+        direction,
+        plan.source_root.clone(),
+        plan.destination_root.clone(),
+    ))
 }
 
 /// Read the facts the lifecycle needs about a local file; `None` when it cannot
@@ -1366,6 +1414,276 @@ mod tests {
                 session.remote_snapshot, baseline,
                 "a failed upload must not rebase the remote snapshot"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn download_plan_failed_plan_cancelled_and_skipped_release_edit_session(
+        cx: &mut TestAppContext,
+    ) {
+        install_test_globals(cx, "edit-dl-terminal");
+
+        // 1. PlanFailed
+        let (session_failed, temp_failed) =
+            seed_downloading_edit(cx, "dl-plan-fail", TransferId(151));
+        let plan_failed_id = TransferPlanId(151);
+        let plan_failed = TransferPlan {
+            id: plan_failed_id,
+            root_job_id: TransferId(151),
+            remote_connection_key: None,
+            source_root: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+            destination_root: TransferEndpoint::Local(temp_failed),
+            state: TransferPlanState::Planning,
+            planned_count: 0,
+            total_bytes: None,
+            child_jobs: Vec::new(),
+            conflict_policy: ConflictPolicy::default(),
+        };
+        let root_failed = cx.read(|cx| {
+            cx.transfers()
+                .find_job(TransferId(151))
+                .expect("seeded download job")
+                .clone()
+        });
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferPlanStarted(Box::new(TransferPlanSnapshot {
+                    plan: plan_failed,
+                    root_job: root_failed,
+                })),
+                cx,
+            );
+            dispatch_event(
+                AppEvent::TransferPlanFailed {
+                    plan_id: plan_failed_id,
+                    error: UserFacingError::new(
+                        macsftp_core::ErrorCode::NetworkError,
+                        "plan failed",
+                        "disconnected during planning",
+                    ),
+                },
+                cx,
+            );
+        });
+        cx.read(|cx| {
+            assert!(
+                cx.resources()
+                    .edit_sessions
+                    .session(session_failed)
+                    .is_none(),
+                "TransferPlanFailed must release Downloading edit session"
+            );
+        });
+
+        // 2. PlanCancelled
+        let (session_cancelled, temp_cancelled) =
+            seed_downloading_edit(cx, "dl-plan-cancel", TransferId(152));
+        let plan_cancelled_id = TransferPlanId(152);
+        let plan_cancelled = TransferPlan {
+            id: plan_cancelled_id,
+            root_job_id: TransferId(152),
+            remote_connection_key: None,
+            source_root: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+            destination_root: TransferEndpoint::Local(temp_cancelled),
+            state: TransferPlanState::Planning,
+            planned_count: 0,
+            total_bytes: None,
+            child_jobs: Vec::new(),
+            conflict_policy: ConflictPolicy::default(),
+        };
+        let root_cancelled = cx.read(|cx| {
+            cx.transfers()
+                .find_job(TransferId(152))
+                .expect("seeded download job")
+                .clone()
+        });
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferPlanStarted(Box::new(TransferPlanSnapshot {
+                    plan: plan_cancelled,
+                    root_job: root_cancelled,
+                })),
+                cx,
+            );
+            dispatch_event(
+                AppEvent::TransferPlanCancelled {
+                    plan_id: plan_cancelled_id,
+                },
+                cx,
+            );
+        });
+        cx.read(|cx| {
+            assert!(
+                cx.resources()
+                    .edit_sessions
+                    .session(session_cancelled)
+                    .is_none(),
+                "TransferPlanCancelled must release Downloading edit session"
+            );
+        });
+
+        // 3. Skipped
+        let (session_skipped, _temp_skipped) =
+            seed_downloading_edit(cx, "dl-skipped", TransferId(153));
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferSkipped {
+                    transfer_id: TransferId(153),
+                },
+                cx,
+            );
+        });
+        cx.read(|cx| {
+            assert!(
+                cx.resources()
+                    .edit_sessions
+                    .session(session_skipped)
+                    .is_none(),
+                "TransferSkipped must release Downloading edit session"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn upload_back_plan_failed_plan_cancelled_and_skipped_return_to_editing(
+        cx: &mut TestAppContext,
+    ) {
+        install_test_globals(cx, "edit-ul-terminal");
+        let baseline = RemoteSnapshot {
+            size: Some(7),
+            modified_at: Some(Timestamp::from_secs_since_epoch(70)),
+        };
+
+        // 1. PlanFailed
+        let (session_failed, temp_failed) =
+            seed_uploading_back_edit(cx, "ul-plan-fail", TransferId(161), baseline);
+        let plan_failed_id = TransferPlanId(161);
+        let plan_failed = TransferPlan {
+            id: plan_failed_id,
+            root_job_id: TransferId(161),
+            remote_connection_key: None,
+            source_root: TransferEndpoint::Local(temp_failed),
+            destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+            state: TransferPlanState::Planning,
+            planned_count: 0,
+            total_bytes: None,
+            child_jobs: Vec::new(),
+            conflict_policy: ConflictPolicy::default(),
+        };
+        let root_failed = cx.read(|cx| {
+            cx.transfers()
+                .find_job(TransferId(161))
+                .expect("seeded upload job")
+                .clone()
+        });
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferPlanStarted(Box::new(TransferPlanSnapshot {
+                    plan: plan_failed,
+                    root_job: root_failed,
+                })),
+                cx,
+            );
+            dispatch_event(
+                AppEvent::TransferPlanFailed {
+                    plan_id: plan_failed_id,
+                    error: UserFacingError::new(
+                        macsftp_core::ErrorCode::NetworkError,
+                        "plan failed",
+                        "disconnected during upload planning",
+                    ),
+                },
+                cx,
+            );
+        });
+        cx.read(|cx| {
+            let session = cx
+                .resources()
+                .edit_sessions
+                .session(session_failed)
+                .expect("session survives upload plan failure");
+            assert_eq!(
+                session.phase,
+                EditPhase::Editing,
+                "TransferPlanFailed must return UploadingBack session to Editing"
+            );
+            assert_eq!(session.remote_snapshot, baseline);
+        });
+
+        // 2. PlanCancelled
+        let (session_cancelled, temp_cancelled) =
+            seed_uploading_back_edit(cx, "ul-plan-cancel", TransferId(162), baseline);
+        let plan_cancelled_id = TransferPlanId(162);
+        let plan_cancelled = TransferPlan {
+            id: plan_cancelled_id,
+            root_job_id: TransferId(162),
+            remote_connection_key: None,
+            source_root: TransferEndpoint::Local(temp_cancelled),
+            destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+            state: TransferPlanState::Planning,
+            planned_count: 0,
+            total_bytes: None,
+            child_jobs: Vec::new(),
+            conflict_policy: ConflictPolicy::default(),
+        };
+        let root_cancelled = cx.read(|cx| {
+            cx.transfers()
+                .find_job(TransferId(162))
+                .expect("seeded upload job")
+                .clone()
+        });
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferPlanStarted(Box::new(TransferPlanSnapshot {
+                    plan: plan_cancelled,
+                    root_job: root_cancelled,
+                })),
+                cx,
+            );
+            dispatch_event(
+                AppEvent::TransferPlanCancelled {
+                    plan_id: plan_cancelled_id,
+                },
+                cx,
+            );
+        });
+        cx.read(|cx| {
+            let session = cx
+                .resources()
+                .edit_sessions
+                .session(session_cancelled)
+                .expect("session survives upload plan cancellation");
+            assert_eq!(
+                session.phase,
+                EditPhase::Editing,
+                "TransferPlanCancelled must return UploadingBack session to Editing"
+            );
+            assert_eq!(session.remote_snapshot, baseline);
+        });
+
+        // 3. Skipped
+        let (session_skipped, _temp_skipped) =
+            seed_uploading_back_edit(cx, "ul-skipped", TransferId(163), baseline);
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferSkipped {
+                    transfer_id: TransferId(163),
+                },
+                cx,
+            );
+        });
+        cx.read(|cx| {
+            let session = cx
+                .resources()
+                .edit_sessions
+                .session(session_skipped)
+                .expect("session survives skipped upload");
+            assert_eq!(
+                session.phase,
+                EditPhase::Editing,
+                "TransferSkipped must return UploadingBack session to Editing"
+            );
+            assert_eq!(session.remote_snapshot, baseline);
         });
     }
 

@@ -12670,10 +12670,9 @@ fn retry_failed_transfers_dispatches_only_retryable_visible_jobs(cx: &mut TestAp
         workspace.update(cx, |workspace, cx| {
             workspace.retry_failed_transfers(cx);
         });
-        assert_eq!(
-            cx.transfers().find_job(TransferId(800)).map(|j| &j.state),
-            Some(&TransferState::Queued),
-            "retried job must transition out of Failed so subsequent Running events are accepted"
+        assert!(
+            cx.transfers().find_job(TransferId(800)).is_none(),
+            "retried empty failed planning root must be removed so the replacement plan is not shadowed"
         );
     });
 
@@ -15923,4 +15922,188 @@ fn open_with_lister_failure_degrades_to_other_only_submenu(cx: &mut TestAppConte
     SUBMENU_LABELS.with(|recorded| {
         assert_eq!(*recorded.borrow(), vec![vec!["Other…".to_string()]]);
     });
+}
+
+#[gpui_kit::test]
+fn overlay_precedence_matches_visual_z_order_for_modals_above_settings_and_connect_form(
+    cx: &mut TestAppContext,
+) {
+    use crate::workspace::modals::OverlayKind;
+
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    // 1. TransferConflict sits visually above both SettingsSurface and ConnectForm.
+    let conflict_prompt = TransferConflictPrompt {
+        request_id: ConflictRequestId(1),
+        plan_id: TransferPlanId(1),
+        transfer_id: TransferId(1),
+        source: TransferEndpoint::Local(LocalPath::new("/tmp/a.txt")),
+        destination: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
+        source_size: Some(10),
+        source_modified_at: None,
+    };
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.surface = WorkspaceSurface::Settings;
+        workspace.present_transfer_conflict(conflict_prompt.clone(), window, cx);
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(OverlayKind::TransferConflict),
+            "TransferConflict must outrank SettingsSurface"
+        );
+    });
+
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_connect_form(window, cx);
+            assert_eq!(
+                workspace.top_overlay(cx),
+                Some(OverlayKind::TransferConflict),
+                "TransferConflict must outrank ConnectForm"
+            );
+            workspace.connect_form_ui.form = None;
+            workspace.resolve_transfer_conflict(
+                &conflict_prompt,
+                ConflictDecision::Skip {
+                    apply_to_all: false,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    // 2. EditConflict sits visually above SettingsSurface, and Escape dismisses
+    //    EditConflict first without closing SettingsSurface.
+    let conflict_id = register_conflict_session(
+        &workspace,
+        &mut cx,
+        RemotePath::new("/home/tester/zorder-conflict.txt"),
+        LocalPath::new("/tmp/edits/zorder/conflict.txt"),
+    );
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(OverlayKind::EditConflict),
+            "EditConflict must outrank SettingsSurface"
+        );
+    });
+
+    cx.dispatch_action(CancelActiveModal);
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.surface,
+            WorkspaceSurface::Settings,
+            "Escape on EditConflict must not dismiss SettingsSurface underneath"
+        );
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(OverlayKind::SettingsSurface),
+            "SettingsSurface remains active after EditConflict is dismissed"
+        );
+        assert_eq!(
+            cx.resources()
+                .edit_sessions
+                .session(conflict_id)
+                .map(|session| session.phase.clone()),
+            Some(EditPhase::Editing)
+        );
+    });
+
+    // 3. About is painted after GoToPath, so About must outrank GoToPath.
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.go_to_path.open = true;
+        workspace.modal_inputs.about_open = true;
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(OverlayKind::About),
+            "About is painted above GoToPath and must outrank it"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn pane_shortcuts_are_blocked_when_overlay_blocks_pane_input(cx: &mut TestAppContext) {
+    use crate::app_actions::{
+        DownloadSelection, NavigateForward, ReconnectTab, RefreshPane,
+        SortByDateModifiedDescending, SortByNameDescending, SortBySizeDescending,
+        TransferSelection, UploadEditedFile, UploadSelection,
+    };
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let dir_a =
+        std::env::temp_dir().join(format!("macsftp-shortcut-gate-a-{}", std::process::id()));
+    let dir_b =
+        std::env::temp_dir().join(format!("macsftp-shortcut-gate-b-{}", std::process::id()));
+    std::fs::create_dir_all(&dir_a).expect("create dir_a");
+    std::fs::create_dir_all(&dir_b).expect("create dir_b");
+    let file_b = dir_b.join("sample.txt");
+    std::fs::write(&file_b, b"hello").expect("write sample.txt");
+
+    let path_a = LocalPath::new(dir_a.to_string_lossy().as_ref());
+    let path_b = LocalPath::new(dir_b.to_string_lossy().as_ref());
+
+    // Populate navigation history (dir_a -> dir_b), select an entry, and open SettingsSurface.
+    cx.update(|window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            let tab_id = workspace.left_tab().expect("left tab").id;
+            workspace.navigate_tab_local(tab_id, path_a.clone(), HistoryOp::Push, window, cx);
+            workspace.navigate_tab_local(tab_id, path_b.clone(), HistoryOp::Push, window, cx);
+            workspace.select_index(PaneSlot::Left, 0, cx);
+            workspace.surface = WorkspaceSurface::Settings;
+            workspace.workspace_focus.focus(window, cx);
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+
+    // Drain any commands emitted during setup.
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // Dispatch all pane shortcuts while SettingsSurface (blocks_pane_input) is open.
+    cx.dispatch_action(RefreshPane);
+    cx.dispatch_action(ReconnectTab);
+    cx.dispatch_action(UploadSelection);
+    cx.dispatch_action(UploadEditedFile);
+    cx.dispatch_action(DownloadSelection);
+    cx.dispatch_action(TransferSelection);
+    cx.dispatch_action(NavigateBack);
+    cx.dispatch_action(NavigateForward);
+    cx.dispatch_action(ToggleHiddenFiles);
+    cx.dispatch_action(SortByNameDescending);
+    cx.dispatch_action(SortBySizeDescending);
+    cx.dispatch_action(SortByDateModifiedDescending);
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _cx| {
+        let tab = workspace.left_tab().expect("left tab");
+        assert!(
+            !tab.show_hidden,
+            "ToggleHiddenFiles must be blocked behind SettingsSurface"
+        );
+        assert_eq!(
+            tab.sort.field,
+            FileSortField::Name,
+            "SortBy* actions must be blocked behind SettingsSurface"
+        );
+        assert_eq!(
+            tab.sort.direction,
+            SortDirection::Ascending,
+            "SortBy* actions must be blocked behind SettingsSurface"
+        );
+        assert_eq!(
+            tab.local().and_then(|local| local.path.as_ref()),
+            Some(&path_b),
+            "NavigateBack / NavigateForward must be blocked behind SettingsSurface"
+        );
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "pane shortcuts behind SettingsSurface must not emit runtime commands"
+    );
+
+    std::fs::remove_dir_all(&dir_a).expect("remove dir_a");
+    std::fs::remove_dir_all(&dir_b).expect("remove dir_b");
 }
