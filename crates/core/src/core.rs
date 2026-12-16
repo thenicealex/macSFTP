@@ -1642,6 +1642,11 @@ impl TransferStore {
     /// If the job belongs to a finalized `Failed` plan, re-open the plan (and
     /// its `Failed` root job) to `Queued` so `finalize_plan_for_job` can
     /// finalize the plan once the retried job finishes.
+    ///
+    /// For an empty `Failed` planning root job (`plan.child_jobs.is_empty()`),
+    /// `TransferManager` starts a brand-new plan with a fresh `TransferPlanId`
+    /// and `root_job_id` and emits no further events for the old id; remove the
+    /// superseded failed plan and root job instead of wedging them in `Queued`.
     pub fn mark_retrying(&mut self, transfer_id: TransferId) -> bool {
         let Some(job_index) = self.find_job_index(transfer_id) else {
             return false;
@@ -1655,28 +1660,33 @@ impl TransferStore {
         ) {
             return false;
         }
+        if let Some(plan_index) = self.plans.iter().position(|plan| {
+            plan.root_job_id == transfer_id
+                && plan.child_jobs.is_empty()
+                && matches!(plan.state, TransferPlanState::Failed { .. })
+        }) {
+            let plan_id = self.plans[plan_index].id;
+            self.plans.remove(plan_index);
+            self.jobs.remove(job_index);
+            self.pending_conflicts.retain(|conflict| {
+                conflict.plan_id != plan_id && conflict.transfer_id != transfer_id
+            });
+            return true;
+        }
         self.jobs[job_index].state = TransferState::Queued;
         if let Some(plan) = self
             .plans
             .iter_mut()
             .find(|plan| plan_has_child(plan, transfer_id))
-        {
-            if matches!(plan.state, TransferPlanState::Failed { .. }) {
-                plan.state = TransferPlanState::Queued;
-                let root_job_id = plan.root_job_id;
-                if let Some(root_index) = self.find_job_index(root_job_id)
-                    && matches!(self.jobs[root_index].state, TransferState::Failed { .. })
-                {
-                    self.jobs[root_index].state = TransferState::Queued;
-                }
-            }
-        } else if let Some(plan) = self
-            .plans
-            .iter_mut()
-            .find(|plan| plan.root_job_id == transfer_id && plan.child_jobs.is_empty())
             && matches!(plan.state, TransferPlanState::Failed { .. })
         {
             plan.state = TransferPlanState::Queued;
+            let root_job_id = plan.root_job_id;
+            if let Some(root_index) = self.find_job_index(root_job_id)
+                && matches!(self.jobs[root_index].state, TransferState::Failed { .. })
+            {
+                self.jobs[root_index].state = TransferState::Queued;
+            }
         }
         true
     }
@@ -8372,6 +8382,67 @@ mod tests {
         assert_eq!(
             store.find_job(retryable).map(|j| &j.state),
             Some(&TransferState::Cancelling)
+        );
+    }
+
+    #[test]
+    fn mark_retrying_on_failed_planning_root_removes_superseded_plan_instead_of_wedging_queued() {
+        use super::{ErrorCode, TransferPlanSnapshot, UserFacingError};
+
+        let now = Timestamp::from_secs_since_epoch(402);
+        let mut store = TransferStore::default();
+        let plan_id = TransferPlanId(99);
+        let root_id = TransferId(450);
+
+        store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(TransferPlanSnapshot {
+                plan: TransferPlan {
+                    id: plan_id,
+                    root_job_id: root_id,
+                    remote_connection_key: None,
+                    source_root: TransferEndpoint::Remote(RemotePath::new("/srv/dir")),
+                    destination_root: TransferEndpoint::Local(LocalPath::new("/tmp/dir")),
+                    state: TransferPlanState::Planning,
+                    planned_count: 0,
+                    total_bytes: None,
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::Ask,
+                },
+                root_job: TransferJob {
+                    id: root_id,
+                    direction: TransferDirection::Download,
+                    source: TransferEndpoint::Remote(RemotePath::new("/srv/dir")),
+                    destination: TransferEndpoint::Local(LocalPath::new("/tmp/dir")),
+                    state: TransferState::Planning,
+                    metadata_policy: MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::Ask,
+                    warnings: Vec::new(),
+                    created_at: now,
+                },
+            })),
+            now,
+        );
+        store.apply_event(
+            &TransferEvent::PlanFailed {
+                plan_id,
+                error: UserFacingError::new(
+                    ErrorCode::NetworkTimeout,
+                    "Planning failed",
+                    "Could not scan remote directory.",
+                )
+                .with_retryable(true),
+            },
+            now,
+        );
+
+        assert!(store.mark_retrying(root_id));
+        assert!(
+            store.find_job(root_id).is_none(),
+            "superseded failed planning root job must be removed rather than wedged in Queued"
+        );
+        assert!(
+            store.find_plan(plan_id).is_none(),
+            "superseded failed planning plan must be removed when retried"
         );
     }
 
