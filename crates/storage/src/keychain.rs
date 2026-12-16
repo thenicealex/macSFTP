@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use macsftp_core::SecretRef;
 #[cfg(target_os = "macos")]
@@ -149,25 +149,77 @@ impl KeychainBackend for MemoryKeychain {
     }
 }
 
+#[cfg(test)]
+struct RecordingMemoryKeychain {
+    inner: MemoryKeychain,
+    log: Arc<Mutex<Vec<String>>>,
+}
+
+#[cfg(test)]
+impl KeychainBackend for RecordingMemoryKeychain {
+    fn store(&self, secret_ref: &SecretRef, secret: &str) -> Result<(), KeychainError> {
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!("store:{}", secret_ref.as_str()));
+        self.inner.store(secret_ref, secret)
+    }
+
+    fn load(&self, secret_ref: &SecretRef) -> Result<Option<String>, KeychainError> {
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!("load:{}", secret_ref.as_str()));
+        self.inner.load(secret_ref)
+    }
+
+    fn delete(&self, secret_ref: &SecretRef) -> Result<(), KeychainError> {
+        self.log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(format!("delete:{}", secret_ref.as_str()));
+        self.inner.delete(secret_ref)
+    }
+}
+
 /// Owned handle to the credential store. Construct with `new_os()` in the
 /// app and `new_memory()` in tests.
 pub(crate) struct KeychainStore {
-    backend: Box<dyn KeychainBackend>,
+    backend: Arc<dyn KeychainBackend>,
 }
 
 impl KeychainStore {
     /// Production backend backed by the macOS login Keychain.
     pub(crate) fn new_os() -> Self {
         Self {
-            backend: Box::new(OsKeychain::new()),
+            backend: Arc::new(OsKeychain::new()),
         }
     }
 
     /// In-memory backend for tests; never touches the OS Keychain.
     pub(crate) fn new_memory() -> Self {
         Self {
-            backend: Box::new(MemoryKeychain::new()),
+            backend: Arc::new(MemoryKeychain::new()),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            backend: Arc::clone(&self.backend),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_recording_memory() -> (Self, Arc<Mutex<Vec<String>>>) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let store = Self {
+            backend: Arc::new(RecordingMemoryKeychain {
+                inner: MemoryKeychain::new(),
+                log: Arc::clone(&log),
+            }),
+        };
+        (store, log)
     }
 
     pub(crate) fn store(&self, secret_ref: &SecretRef, secret: &str) -> Result<(), KeychainError> {

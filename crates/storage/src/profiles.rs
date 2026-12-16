@@ -24,7 +24,8 @@ pub struct ProfileStore {
 }
 
 #[cfg(test)]
-type CommitSaveOverride = Box<dyn FnMut(&ProfilesFile, &LocalPath) -> Result<(), PhasedSaveError>>;
+type CommitSaveOverride =
+    Box<dyn FnMut(&ProfilesFile, &LocalPath) -> Result<(), PhasedSaveError> + Send>;
 
 /// Passphrase portion of a private-key profile update. Replaces an older
 /// `Option<String>` that could only express "set and remember" or "keep
@@ -237,15 +238,16 @@ struct SecretUpdate<'a> {
     secret: &'a str,
 }
 
+#[cfg(test)]
 enum TransactionKind {
     Save { profile: Box<ConnectionProfile> },
     Delete { profile_id: ProfileId },
 }
 
+#[cfg(test)]
 enum TransactionOutcome {
-    /// The change was applied and the file committed. `warnings` carries
-    /// non-fatal follow-up problems (temp cleanup, unproven durability).
-    Committed { warnings: Vec<StorageWarning> },
+    /// The change was applied and the file committed.
+    Committed,
     /// Delete found nothing to remove (idempotent no-op).
     Unchanged,
 }
@@ -408,12 +410,13 @@ impl ProfileStore {
         match self.commit_transaction(TransactionKind::Save {
             profile: Box::new(profile),
         }) {
-            Ok(TransactionOutcome::Committed { .. }) => self
-                .find_profile(profile_id)
-                .cloned()
-                .ok_or_else(|| StorageError::Corrupt {
-                    message: "just-saved profile is missing from memory".to_string(),
-                }),
+            Ok(TransactionOutcome::Committed) => {
+                self.find_profile(profile_id)
+                    .cloned()
+                    .ok_or_else(|| StorageError::Corrupt {
+                        message: "just-saved profile is missing from memory".to_string(),
+                    })
+            }
             Ok(TransactionOutcome::Unchanged) => {
                 unreachable!("save transactions always produce a saved profile")
             }
@@ -423,10 +426,11 @@ impl ProfileStore {
 
     /// Remove a profile by id and flush. Removing a non-existent id is a
     /// no-op that still succeeds (idempotent).
+    #[cfg(test)]
     fn delete_profile(&mut self, profile_id: ProfileId) -> Result<(), StorageError> {
         self.ensure_writable()?;
         match self.commit_transaction(TransactionKind::Delete { profile_id }) {
-            Ok(TransactionOutcome::Committed { .. }) | Ok(TransactionOutcome::Unchanged) => Ok(()),
+            Ok(TransactionOutcome::Committed) | Ok(TransactionOutcome::Unchanged) => Ok(()),
             Err((error, _warnings)) => Err(error),
         }
     }
@@ -443,13 +447,67 @@ impl ProfileStore {
         })
     }
 
-    /// One full write transaction: acquire the advisory lock, re-read the
-    /// authoritative on-disk state, apply the change to that fresh state,
-    /// and commit. The in-memory snapshot is only replaced once the commit
-    /// landed. A commit whose durability is unproven still counts as
-    /// committed — only its warnings say so — because compensating actions
-    /// (such as rolling back a Keychain secret) would desynchronize disk and
-    /// credentials.
+    fn validate_save_conflict(
+        &self,
+        next_profiles: &mut ProfilesFile,
+        profile_id: ProfileId,
+    ) -> Result<(), StorageError> {
+        // `self.profiles` is the caller's snapshot; the freshly reloaded file
+        // is the authoritative state. An id that was absent from the snapshot
+        // but present on disk means another store instance created it in
+        // between: a save assuming "new" must conflict instead of silently
+        // overwriting.
+        if self.profiles.find_profile(profile_id).is_none()
+            && next_profiles.find_profile(profile_id).is_some()
+        {
+            return Err(StorageError::ConcurrentModification {
+                message: format!(
+                    "profile {} was created by another store instance; reload and retry",
+                    profile_id.0
+                ),
+            });
+        }
+        if next_profiles.find_profile(profile_id).is_none() {
+            if profile_id.0 < next_profiles.next_profile_high_water() {
+                return Err(StorageError::ConcurrentModification {
+                    message: format!(
+                        "profile id {} was already handed out by another store instance; reload and retry",
+                        profile_id.0
+                    ),
+                });
+            }
+            // Adopting a brand-new id moves the high-water mark past it; ids
+            // already handed out stay reserved even before the profile itself
+            // exists on disk.
+            next_profiles.next_profile_id = Some(profile_id.0 + 1);
+        }
+        Ok(())
+    }
+
+    fn prepare_delete(
+        next_profiles: &mut ProfilesFile,
+        profile_id: ProfileId,
+    ) -> Result<Option<ConnectionProfile>, StorageError> {
+        let Some(previous) = next_profiles.find_profile(profile_id).cloned() else {
+            return Ok(None);
+        };
+        if next_profiles.profiles.iter().any(|profile| {
+            matches!(
+                profile.route,
+                ConnectionRoute::JumpHost {
+                    profile_id: jump_id
+                } if jump_id == profile_id
+            )
+        }) {
+            return Err(StorageError::ProfileInUse { profile_id });
+        }
+        next_profiles
+            .profiles
+            .retain(|profile| profile.id != profile_id);
+        Ok(Some(previous))
+    }
+
+    #[cfg(test)]
     fn commit_transaction(
         &mut self,
         transaction: TransactionKind,
@@ -463,73 +521,25 @@ impl ProfileStore {
         // Apply the change to the freshly reloaded state.
         match &transaction {
             TransactionKind::Save { profile } => {
-                // `self.profiles` is the caller's snapshot; the freshly
-                // reloaded file is the authoritative state. An id that was
-                // absent from the snapshot but present on disk means another
-                // store instance created it in between: a save assuming
-                // "new" must conflict instead of silently overwriting.
-                if self.profiles.find_profile(profile.id).is_none()
-                    && next_profiles.find_profile(profile.id).is_some()
-                {
-                    return Err((
-                        StorageError::ConcurrentModification {
-                            message: format!(
-                                "profile {} was created by another store instance; reload and retry",
-                                profile.id.0
-                            ),
-                        },
-                        warnings,
-                    ));
-                }
-                if next_profiles.find_profile(profile.id).is_none() {
-                    if profile.id.0 < next_profiles.next_profile_high_water() {
-                        return Err((
-                            StorageError::ConcurrentModification {
-                                message: format!(
-                                    "profile id {} was already handed out by another store instance; reload and retry",
-                                    profile.id.0
-                                ),
-                            },
-                            warnings,
-                        ));
-                    }
-                    // Adopting a brand-new id moves the high-water mark past
-                    // it; ids already handed out stay reserved even before
-                    // the profile itself exists on disk.
-                    next_profiles.next_profile_id = Some(profile.id.0 + 1);
-                }
+                self.validate_save_conflict(&mut next_profiles, profile.id)
+                    .map_err(|error| (error, warnings.clone()))?;
                 next_profiles
                     .save_profile((**profile).clone())
                     .map_err(|error| (error, warnings.clone()))?;
             }
             TransactionKind::Delete { profile_id } => {
-                if next_profiles.find_profile(*profile_id).is_none() {
+                if Self::prepare_delete(&mut next_profiles, *profile_id)
+                    .map_err(|error| (error, warnings.clone()))?
+                    .is_none()
+                {
                     return Ok(TransactionOutcome::Unchanged);
                 }
-                if next_profiles.profiles.iter().any(|profile| {
-                    matches!(
-                        profile.route,
-                        ConnectionRoute::JumpHost {
-                            profile_id: jump_id
-                        } if jump_id == *profile_id
-                    )
-                }) {
-                    return Err((
-                        StorageError::ProfileInUse {
-                            profile_id: *profile_id,
-                        },
-                        warnings,
-                    ));
-                }
-                next_profiles
-                    .profiles
-                    .retain(|profile| profile.id != *profile_id);
             }
         }
         match self.commit_save(&next_profiles, warnings) {
-            Ok(warnings) => {
+            Ok(_warnings) => {
                 self.profiles = next_profiles;
-                Ok(TransactionOutcome::Committed { warnings })
+                Ok(TransactionOutcome::Committed)
             }
             Err(failure) => Err(failure),
         }
@@ -628,34 +638,39 @@ impl ProfileStore {
                         message: format!("profile {} jumps to itself", request.profile_id.0),
                     }));
                 }
-                let Some(jump) = self.find_profile(*profile_id) else {
-                    return Err(ProfileMutationError::Storage(StorageError::Corrupt {
-                        message: format!(
-                            "profile {} references missing jump profile {}",
-                            request.profile_id.0, profile_id.0
-                        ),
-                    }));
-                };
-                if !matches!(&jump.route, ConnectionRoute::Direct) {
-                    return Err(ProfileMutationError::Storage(StorageError::Corrupt {
-                        message: format!(
-                            "profile {} references non-direct jump profile {}",
-                            request.profile_id.0, profile_id.0
-                        ),
-                    }));
-                }
             }
         }
-        let previous = self.find_profile(request.profile_id).cloned();
-        let resolved = Self::resolve_auth(&request, previous.as_ref())?;
 
-        let previous_secret = match &resolved.secret_update {
-            Some(update) => self.keychain.load(&update.secret_ref)?.map(Zeroizing::new),
-            None => None,
-        };
-        if let Some(update) = &resolved.secret_update {
-            self.keychain.store(&update.secret_ref, update.secret)?;
+        // Hold the advisory lock across reading on-disk state, conflict
+        // validation, Keychain mutation, atomic disk commit, rollback, and
+        // obsolete-credential cleanup so concurrent store instances cannot
+        // race on Keychain entries or roll back another writer's secret.
+        let _lock = self.acquire_transaction_lock()?;
+        let mut next_profiles = ProfilesFile::load(&self.path)?;
+        let warnings = cleanup_stale_temp_files(&self.path);
+
+        if let ConnectionRoute::JumpHost { profile_id } = &request.route {
+            let Some(jump) = next_profiles.find_profile(*profile_id) else {
+                return Err(ProfileMutationError::Storage(StorageError::Corrupt {
+                    message: format!(
+                        "profile {} references missing jump profile {}",
+                        request.profile_id.0, profile_id.0
+                    ),
+                }));
+            };
+            if !matches!(&jump.route, ConnectionRoute::Direct) {
+                return Err(ProfileMutationError::Storage(StorageError::Corrupt {
+                    message: format!(
+                        "profile {} references non-direct jump profile {}",
+                        request.profile_id.0, profile_id.0
+                    ),
+                }));
+            }
         }
+
+        self.validate_save_conflict(&mut next_profiles, request.profile_id)?;
+        let previous = next_profiles.find_profile(request.profile_id).cloned();
+        let resolved = Self::resolve_auth(&request, previous.as_ref())?;
 
         let mut profile = ConnectionProfile::new(
             request.profile_id,
@@ -667,22 +682,24 @@ impl ProfileStore {
         profile.port = request.port;
         profile.default_remote_path = request.default_remote_path.clone();
         profile.route = request.route.clone();
-        let saved = match self.commit_transaction(TransactionKind::Save {
-            profile: Box::new(profile),
-        }) {
-            Ok(TransactionOutcome::Committed { warnings }) => {
+        next_profiles.save_profile(profile)?;
+
+        let previous_secret = match &resolved.secret_update {
+            Some(update) => self.keychain.load(&update.secret_ref)?.map(Zeroizing::new),
+            None => None,
+        };
+        if let Some(update) = &resolved.secret_update {
+            self.keychain.store(&update.secret_ref, update.secret)?;
+        }
+
+        let mut cleanup_warnings = match self.commit_save(&next_profiles, warnings) {
+            Ok(warnings) => {
                 // The commit landed (possibly without proven durability, in
                 // which case the transaction already attached a warning).
                 // Rolling back the Keychain here would leave disk and
                 // credentials permanently inconsistent.
-                let committed_profile = self
-                    .find_profile(request.profile_id)
-                    .cloned()
-                    .ok_or(ProfileMutationError::ProfileNotFound(request.profile_id))?;
-                (committed_profile, warnings)
-            }
-            Ok(TransactionOutcome::Unchanged) => {
-                return Err(ProfileMutationError::ProfileNotFound(request.profile_id));
+                self.profiles = next_profiles;
+                warnings
             }
             Err((storage_error, _warnings)) => {
                 // The rename never landed: disk still holds the previous
@@ -703,8 +720,11 @@ impl ProfileStore {
             }
         };
 
-        let current_refs = secret_refs_for_auth(&saved.0.auth);
-        let mut cleanup_warnings = saved.1;
+        let committed_profile = self
+            .find_profile(request.profile_id)
+            .cloned()
+            .ok_or(ProfileMutationError::ProfileNotFound(request.profile_id))?;
+        let current_refs = secret_refs_for_auth(&committed_profile.auth);
         if let Some(previous) = previous {
             for orphan in secret_refs_for_auth(&previous.auth) {
                 if !current_refs.contains(&orphan)
@@ -716,7 +736,7 @@ impl ProfileStore {
         }
 
         Ok(ProfileSaveOutcome {
-            profile: saved.0,
+            profile: committed_profile,
             cleanup_warnings,
         })
     }
@@ -834,13 +854,25 @@ impl ProfileStore {
         &mut self,
         profile_id: ProfileId,
     ) -> Result<ProfileDeleteOutcome, ProfileMutationError> {
-        let Some(previous) = self.find_profile(profile_id).cloned() else {
+        self.ensure_writable()?;
+        let _lock = self.acquire_transaction_lock()?;
+        let mut next_profiles = ProfilesFile::load(&self.path)?;
+        let warnings = cleanup_stale_temp_files(&self.path);
+        let Some(previous) = Self::prepare_delete(&mut next_profiles, profile_id)? else {
+            self.profiles = next_profiles;
             return Ok(ProfileDeleteOutcome {
                 deleted: false,
                 cleanup_warnings: Vec::new(),
             });
         };
-        self.delete_profile(profile_id)?;
+        match self.commit_save(&next_profiles, warnings) {
+            Ok(_warnings) => {
+                self.profiles = next_profiles;
+            }
+            Err((storage_error, _warnings)) => {
+                return Err(ProfileMutationError::Storage(storage_error));
+            }
+        }
         let mut cleanup_warnings = Vec::new();
         for secret_ref in secret_refs_for_auth(&previous.auth) {
             if let Err(error) = self.keychain.delete(&secret_ref) {
@@ -2342,5 +2374,375 @@ mod tests {
         assert!(rewritten.contains(r#""version": 5"#));
         assert!(!rewritten.contains("group_id"));
         cleanup(&path);
+    }
+
+    fn open_with_shared_keychain(
+        path: LocalPath,
+        keychain: crate::keychain::KeychainStore,
+    ) -> ProfileStore {
+        let mut store = ProfileStore::open_or_empty_memory(path);
+        store.keychain = keychain;
+        store
+    }
+
+    #[test]
+    fn concurrent_save_conflict_fails_before_mutating_keychain() {
+        let path = temp_profiles_path("conflict-no-keychain-mutation");
+        let lock_cleanup = path.as_str().to_string() + ".lock";
+        cleanup(&path);
+        let _ = std::fs::remove_file(&lock_cleanup);
+
+        let (keychain, op_log) = crate::keychain::KeychainStore::new_recording_memory();
+        let mut store_a = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+        let mut store_b = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+
+        let id_a = store_a.next_profile_id().expect("allocate id in store A");
+        let id_b = store_b.next_profile_id().expect("allocate id in store B");
+        assert_eq!(id_a, id_b);
+
+        store_a
+            .save_request(password_save_request(
+                id_a.0,
+                "Store A",
+                "a.example.com",
+                "secret-a",
+            ))
+            .expect("first store commits profile and secret");
+
+        op_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+
+        let conflict = store_b.save_request(password_save_request(
+            id_b.0,
+            "Store B",
+            "b.example.com",
+            "secret-b",
+        ));
+        assert!(
+            matches!(
+                conflict,
+                Err(ProfileMutationError::Storage(
+                    StorageError::ConcurrentModification { .. }
+                ))
+            ),
+            "stale store must fail with ConcurrentModification, got {:?}",
+            conflict.as_ref().err()
+        );
+
+        let recorded_ops = op_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert!(
+            recorded_ops.is_empty(),
+            "conflicting save must not touch Keychain before conflict check, got {recorded_ops:?}"
+        );
+
+        let secret_ref = SecretRef::keychain_ref(id_a, "password");
+        assert_eq!(
+            keychain.load(&secret_ref).expect("read committed secret"),
+            Some("secret-a".to_string()),
+            "committed secret from store A must remain intact"
+        );
+
+        cleanup(&path);
+        let _ = std::fs::remove_file(&lock_cleanup);
+    }
+
+    #[test]
+    fn concurrent_threads_save_request_never_deletes_winner_secret() {
+        use std::sync::{Arc, Barrier};
+
+        for iteration in 0..20 {
+            let path = temp_profiles_path(&format!("concurrent-save-race-{iteration}"));
+            let lock_cleanup = path.as_str().to_string() + ".lock";
+            cleanup(&path);
+            let _ = std::fs::remove_file(&lock_cleanup);
+
+            let keychain = crate::keychain::KeychainStore::new_memory();
+            let mut store_a = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+            let mut store_b = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+            let id = store_a.next_profile_id().expect("allocate id");
+            assert_eq!(id, store_b.next_profile_id().expect("allocate id"));
+
+            let barrier = Arc::new(Barrier::new(2));
+            let barrier_a = Arc::clone(&barrier);
+            let barrier_b = Arc::clone(&barrier);
+
+            let handle_a = std::thread::spawn(move || {
+                barrier_a.wait();
+                store_a.save_request(password_save_request(
+                    id.0,
+                    "Winner A",
+                    "a.example.com",
+                    "secret-a",
+                ))
+            });
+            let handle_b = std::thread::spawn(move || {
+                barrier_b.wait();
+                store_b.save_request(password_save_request(
+                    id.0,
+                    "Winner B",
+                    "b.example.com",
+                    "secret-b",
+                ))
+            });
+
+            let result_a = handle_a.join().expect("thread A must not panic");
+            let result_b = handle_b.join().expect("thread B must not panic");
+
+            let expected_secret = match (&result_a, &result_b) {
+                (
+                    Ok(_),
+                    Err(ProfileMutationError::Storage(StorageError::ConcurrentModification {
+                        ..
+                    })),
+                ) => "secret-a",
+                (
+                    Err(ProfileMutationError::Storage(StorageError::ConcurrentModification {
+                        ..
+                    })),
+                    Ok(_),
+                ) => "secret-b",
+                _ => panic!(
+                    "iteration {iteration}: expected one Ok and one ConcurrentModification, got ({:?}, {:?})",
+                    result_a.as_ref().err(),
+                    result_b.as_ref().err()
+                ),
+            };
+
+            let secret_ref = SecretRef::keychain_ref(id, "password");
+            assert_eq!(
+                keychain.load(&secret_ref).expect("inspect winning secret"),
+                Some(expected_secret.to_string()),
+                "iteration {iteration}: loser rollback must not delete or clobber winner's secret"
+            );
+
+            cleanup(&path);
+            let _ = std::fs::remove_file(&lock_cleanup);
+        }
+    }
+
+    #[test]
+    fn save_request_cleans_up_fresh_on_disk_orphan_secret_despite_stale_snapshot() {
+        let path = temp_profiles_path("save-stale-orphan-cleanup");
+        let lock_cleanup = path.as_str().to_string() + ".lock";
+        cleanup(&path);
+        let _ = std::fs::remove_file(&lock_cleanup);
+
+        let keychain = crate::keychain::KeychainStore::new_memory();
+        let mut store_a = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+        store_a
+            .save_request(password_save_request(
+                1,
+                "Server",
+                "example.com",
+                "initial-password",
+            ))
+            .expect("seed password profile");
+
+        // Store B opens while profile 1 still uses Password auth.
+        let mut store_b = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+
+        // Store A switches profile 1 to PrivateKey with a remembered passphrase.
+        store_a
+            .save_request(private_key_save_request(
+                1,
+                PrivateKeyPassphraseUpdate::Remember("key-passphrase".into()),
+            ))
+            .expect("switch profile 1 to private key with passphrase");
+        let passphrase_ref = SecretRef::keychain_ref(ProfileId(1), "passphrase");
+        assert_eq!(
+            keychain
+                .load(&passphrase_ref)
+                .expect("passphrase stored by store A"),
+            Some("key-passphrase".to_string())
+        );
+
+        // Store B (stale snapshot still shows Password) switches profile 1 to SshAgent.
+        store_b
+            .save_request(ProfileSaveRequest {
+                profile_id: ProfileId(1),
+                name: "Server".into(),
+                host: "example.com".into(),
+                port: 22,
+                username: "alex".into(),
+                auth: ProfileAuthUpdate::SshAgent { socket_path: None },
+                route: ConnectionRoute::Direct,
+                default_remote_path: None,
+            })
+            .expect("store B switches profile 1 to ssh agent");
+
+        assert_eq!(
+            keychain
+                .load(&passphrase_ref)
+                .expect("inspect passphrase after ssh-agent switch"),
+            None,
+            "passphrase from fresh on-disk profile must be cleaned up, not orphaned"
+        );
+
+        cleanup(&path);
+        let _ = std::fs::remove_file(&lock_cleanup);
+    }
+
+    #[test]
+    fn delete_profile_and_credentials_reads_fresh_on_disk_state_under_lock() {
+        let path = temp_profiles_path("delete-fresh-state");
+        let lock_cleanup = path.as_str().to_string() + ".lock";
+        cleanup(&path);
+        let _ = std::fs::remove_file(&lock_cleanup);
+
+        let keychain = crate::keychain::KeychainStore::new_memory();
+        let mut store_a = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+        // Store B opens before profile 1 exists.
+        let mut store_b = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+
+        store_a
+            .save_request(password_save_request(
+                1,
+                "Server",
+                "example.com",
+                "secret-one",
+            ))
+            .expect("store A creates profile 1");
+        let password_ref = SecretRef::keychain_ref(ProfileId(1), "password");
+
+        // Store B has a stale empty snapshot, but deleting profile 1 must see
+        // the fresh on-disk profile and remove both the disk entry and secret.
+        let outcome = store_b
+            .delete_profile_and_credentials(ProfileId(1))
+            .expect("store B deletes profile created by store A");
+        assert!(
+            outcome.deleted,
+            "stale store must report deleted=true when profile existed on disk"
+        );
+        assert!(outcome.cleanup_warnings.is_empty());
+        assert_eq!(
+            keychain
+                .load(&password_ref)
+                .expect("password deleted by store B"),
+            None
+        );
+
+        // Now test stale auth method: both stores see profile 2 with Password,
+        // store A switches it to PrivateKey + passphrase, then store B deletes it.
+        store_a
+            .save_request(password_save_request(
+                2,
+                "Server Two",
+                "two.example.com",
+                "secret-two",
+            ))
+            .expect("store A creates profile 2");
+        let mut store_c = open_with_shared_keychain(path.clone(), keychain.clone_handle());
+        store_a
+            .save_request(private_key_save_request(
+                2,
+                PrivateKeyPassphraseUpdate::Remember("passphrase-two".into()),
+            ))
+            .expect("store A switches profile 2 to private key");
+        let passphrase_ref = SecretRef::keychain_ref(ProfileId(2), "passphrase");
+        assert_eq!(
+            keychain
+                .load(&passphrase_ref)
+                .expect("passphrase exists before delete"),
+            Some("passphrase-two".to_string())
+        );
+
+        let outcome = store_c
+            .delete_profile_and_credentials(ProfileId(2))
+            .expect("store C deletes profile 2");
+        assert!(outcome.deleted);
+        assert!(outcome.cleanup_warnings.is_empty());
+        assert_eq!(
+            keychain
+                .load(&passphrase_ref)
+                .expect("passphrase must be removed on delete"),
+            None,
+            "delete must clean up credentials from fresh on-disk auth, not stale snapshot"
+        );
+
+        cleanup(&path);
+        let _ = std::fs::remove_file(&lock_cleanup);
+    }
+
+    #[test]
+    fn commit_failure_under_lock_rolls_back_keychain_for_create_and_update() {
+        use crate::profile_file::PhasedSaveError;
+
+        let path = temp_profiles_path("commit-failure-rollback");
+        let lock_cleanup = path.as_str().to_string() + ".lock";
+        cleanup(&path);
+        let _ = std::fs::remove_file(&lock_cleanup);
+
+        let mut store = ProfileStore::open_or_empty_memory(path.clone());
+
+        // 1. Failing commit during creation deletes the newly stored secret.
+        store.commit_save_override = Some(Box::new(|_file, target| {
+            Err(PhasedSaveError::NotCommitted(StorageError::Io {
+                path: target.as_str().to_string(),
+                message: "simulated disk full".to_string(),
+            }))
+        }));
+        let create_result = store.save_request(password_save_request(
+            1,
+            "New",
+            "new.example.com",
+            "new-secret",
+        ));
+        store.commit_save_override = None;
+        assert!(matches!(
+            create_result,
+            Err(ProfileMutationError::Storage(_))
+        ));
+        let ref_1 = SecretRef::keychain_ref(ProfileId(1), "password");
+        assert_eq!(
+            store
+                .keychain
+                .load(&ref_1)
+                .expect("inspect rolled back secret"),
+            None,
+            "failed create commit must roll back newly written secret"
+        );
+
+        // 2. Seed profile 1, then fail commit during update: prior secret is restored.
+        store
+            .save_request(password_save_request(
+                1,
+                "Before",
+                "before.example.com",
+                "old-secret",
+            ))
+            .expect("seed profile 1");
+        store.commit_save_override = Some(Box::new(|_file, target| {
+            Err(PhasedSaveError::NotCommitted(StorageError::Io {
+                path: target.as_str().to_string(),
+                message: "simulated rename failure".to_string(),
+            }))
+        }));
+        let update_result = store.save_request(password_save_request(
+            1,
+            "After",
+            "after.example.com",
+            "replacement-secret",
+        ));
+        store.commit_save_override = None;
+        assert!(matches!(
+            update_result,
+            Err(ProfileMutationError::Storage(_))
+        ));
+        assert_eq!(
+            store
+                .keychain
+                .load(&ref_1)
+                .expect("inspect restored secret"),
+            Some("old-secret".to_string()),
+            "failed update commit must restore previous secret under lock"
+        );
+
+        cleanup(&path);
+        let _ = std::fs::remove_file(&lock_cleanup);
     }
 }
