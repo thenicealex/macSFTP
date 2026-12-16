@@ -427,11 +427,11 @@ impl Workspace {
         choice: ConflictChoice,
         cx: &mut Context<Self>,
     ) {
-        let Some(phase) = cx
+        let Some((phase, tab_id)) = cx
             .resources()
             .edit_sessions
             .session(id)
-            .map(|session| session.phase.clone())
+            .map(|session| (session.phase.clone(), session.tab_id))
         else {
             return;
         };
@@ -444,11 +444,17 @@ impl Workspace {
         if phase != EditPhase::RemoteConflict {
             return;
         }
+        let current_connection_key = self
+            .state
+            .find_tab(tab_id)
+            .and_then(connected_edit_session)
+            .map(|(_, key)| key);
         self.modal_inputs.reset_conflict_compare();
-        let effects = cx
-            .resources_mut()
-            .edit_sessions
-            .resolve_conflict(id, choice);
+        let effects = cx.resources_mut().edit_sessions.resolve_conflict(
+            id,
+            choice,
+            current_connection_key.as_ref(),
+        );
         self.apply_edit_effects(effects, cx);
         cx.notify();
     }
@@ -478,18 +484,24 @@ impl Workspace {
         // present old remote content as if it were current.
         self.modal_inputs.begin_conflict_compare(id);
 
-        let live_profile_id = self
-            .state
-            .find_tab(tab_id)
+        let live_tab = self.state.find_tab(tab_id);
+        let live_profile_id = live_tab
             .and_then(|tab| tab.remote())
             .and_then(|remote| remote.profile_id)
             .unwrap_or(profile_id);
+        let live_connection_key = live_tab
+            .and_then(connected_edit_session)
+            .map(|(_, key)| key);
 
-        let Some(command) = cx
-            .resources()
-            .edit_sessions
-            .plan_conflict_compare(id, live_profile_id)
-        else {
+        let Some(command) = cx.resources().edit_sessions.plan_conflict_compare(
+            id,
+            live_profile_id,
+            live_connection_key.as_ref(),
+        ) else {
+            self.modal_inputs.conflict_compare_loading = false;
+            self.modal_inputs.conflict_compare_error =
+                Some(edit_notice_text(EditNotice::WrongConnection));
+            cx.notify();
             return;
         };
 

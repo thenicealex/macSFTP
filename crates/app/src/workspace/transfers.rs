@@ -561,7 +561,10 @@ impl crate::workspace::Workspace {
         transfer_id: macsftp_core::TransferId,
         cx: &mut Context<Self>,
     ) {
-        self.send_command(AppCommand::RetryTransfer { transfer_id }, cx);
+        if self.send_command(AppCommand::RetryTransfer { transfer_id }, cx) {
+            cx.mark_transfer_retrying(transfer_id);
+            cx.notify();
+        }
     }
 
     pub(crate) fn clean_remote_residual_temps(&mut self, tab_id: TabId, cx: &mut Context<Self>) {

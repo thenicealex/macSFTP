@@ -923,14 +923,17 @@ fn inv_transfer_store_child_jobs_slice_range_never_includes_foreign_plan_jobs() 
         now,
     );
 
-    // Plan 1 child 4 finishes, then user clears terminal jobs while both plans are active.
+    // Plan 1 child 4 finishes. Clearing terminal jobs keeps active-plan children
+    // intact, so simulate a gap in `store.jobs` directly to verify that
+    // `child_jobs_slice_range` still rejects interleaved foreign plan jobs.
     store.apply_event(
         &TransferEvent::Completed {
             transfer_id: TransferId(4),
         },
         now,
     );
-    assert!(store.clear_terminal());
+    assert!(!store.clear_terminal());
+    store.jobs.retain(|job| job.id != TransferId(4));
 
     // Invariant: child_jobs_slice_range(plan 1) must NEVER include Plan 2's job 3!
     let plan1_idx = store
@@ -1356,7 +1359,11 @@ fn inv_remote_edit_discard_local_refreshes_baseline_for_subsequent_upload() {
     );
 
     // User chooses DiscardLocal to re-download the latest server version (new_remote)
-    let effects = lc.resolve_conflict(started.session_id, ConflictChoice::DiscardLocal);
+    let effects = lc.resolve_conflict(
+        started.session_id,
+        ConflictChoice::DiscardLocal,
+        Some(&conn),
+    );
     let new_session_id = effects
         .iter()
         .find_map(|e| match e {

@@ -5073,10 +5073,33 @@ fn register_conflict_session(
     remote_path: RemotePath,
     temp_path: LocalPath,
 ) -> EditSessionId {
-    workspace.update(cx, |_workspace, cx| {
+    workspace.update(cx, |workspace, cx| {
+        let (session_epoch, profile_id, connection_key) =
+            if let Some(tab) = workspace.state.find_tab_mut(DEFAULT_REMOTE_TAB_ID) {
+                if let Some((epoch, key)) = crate::workspace::helpers::connected_edit_session(tab) {
+                    let profile_id = tab
+                        .remote()
+                        .and_then(|remote| remote.profile_id)
+                        .unwrap_or(ProfileId(0));
+                    (epoch, profile_id, key)
+                } else {
+                    let key = manual_connection_key();
+                    tab.begin_connect(SessionId(1));
+                    tab.complete_connect(SessionId(1), Timestamp::from_secs_since_epoch(100));
+                    if let Some(remote) = tab.remote_mut() {
+                        remote.connection_key = Some(Box::new(key.clone()));
+                    }
+                    (tab.session_epoch, ProfileId(0), key)
+                }
+            } else {
+                (1, ProfileId(0), manual_connection_key())
+            };
         let id = cx.resources_mut().edit_sessions.next_id();
         cx.resources_mut().edit_sessions.register(EditSession {
             phase: EditPhase::RemoteConflict,
+            session_epoch,
+            profile_id,
+            connection_key,
             remote_snapshot: RemoteSnapshot {
                 size: Some(10),
                 modified_at: Some(Timestamp::from_secs_since_epoch(100)),
@@ -5444,19 +5467,28 @@ fn saved_profile_host_change_does_not_hit_old_connections_edit(cx: &mut TestAppC
 #[gpui_kit::test]
 fn reconnect_same_target_reuses_edit_session_for_upload(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
-    connect_and_drain(&workspace, &mut cx, &channels);
+    let settings = test_settings();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        save_settings_fixture(cx, ProfileId(1), "Prod", &settings);
+        connect_right_with(workspace, settings.clone(), Some(ProfileId(1)), window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+    complete_connect(&workspace, &mut cx, &channels, SessionId(1), 1);
 
     let remote_path = RemotePath::new("/home/tester/notes.txt");
     let temp_path = LocalPath::new("/tmp/edits/notes.txt");
     std::fs::create_dir_all(std::path::Path::new(temp_path.as_str()).parent().unwrap()).unwrap();
     std::fs::write(temp_path.as_str(), b"edited").unwrap();
     let id = register_conflict_session(&workspace, &mut cx, remote_path.clone(), temp_path.clone());
+    let expected_key = workspace.read_with(&cx, |workspace, cx| {
+        tab_connection_key_in_cx(workspace, cx, DEFAULT_REMOTE_TAB_ID)
+    });
     while channels.command_rx.try_recv().is_ok() {}
 
-    // Reconnect without changing host/user/auth: the epoch bumps but the
-    // captured ConnectionKey is identical.
+    // Reconnect without changing host/user/auth: the epoch bumps and the
+    // saved profile's captured ConnectionKey is identical.
     workspace.update_in(&mut cx, |workspace, window, cx| {
-        connect_right_with(workspace, test_settings(), None, window, cx);
+        connect_right_with(workspace, settings.clone(), Some(ProfileId(1)), window, cx);
     });
     while channels.command_rx.try_recv().is_ok() {}
     complete_connect(&workspace, &mut cx, &channels, SessionId(2), 2);
@@ -5466,7 +5498,7 @@ fn reconnect_same_target_reuses_edit_session_for_upload(cx: &mut TestAppContext)
         let found = cx
             .resources()
             .edit_sessions
-            .find_active(&manual_connection_key(), &remote_path)
+            .find_active(&expected_key, &remote_path)
             .expect("same-target reconnect must keep the session findable");
         assert_eq!(found.id, id, "session survives the reconnect");
         assert_eq!(
@@ -5491,13 +5523,92 @@ fn reconnect_same_target_reuses_edit_session_for_upload(cx: &mut TestAppContext)
     assert_eq!(command.session_epoch, 2, "upload must carry the new epoch");
     assert_eq!(
         command.profile_id,
-        ProfileId(0),
-        "transfer routing keeps the manual ProfileId(0) placeholder"
+        ProfileId(1),
+        "transfer routing keeps the saved ProfileId"
     );
     assert_eq!(
         command.destination,
         TransferEndpoint::Remote(remote_path.clone())
     );
+}
+
+#[gpui_kit::test]
+fn resolve_edit_conflict_and_compare_refuse_wrong_server_connection(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let server_a = test_settings();
+    let mut server_b = test_settings();
+    server_b.host = "other.example.com".into();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        save_settings_fixture(cx, ProfileId(1), "Server A", &server_a);
+        save_settings_fixture(cx, ProfileId(2), "Server B", &server_b);
+        connect_right_with(workspace, server_a.clone(), Some(ProfileId(1)), window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+    complete_connect(&workspace, &mut cx, &channels, SessionId(1), 1);
+
+    let remote_path = RemotePath::new("/home/tester/config.toml");
+    let temp_path = LocalPath::new("/tmp/edits/cross-server-config.toml");
+    let id = register_conflict_session(&workspace, &mut cx, remote_path, temp_path);
+
+    // Switch the same tab to Server B.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, server_b.clone(), Some(ProfileId(2)), window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+    complete_connect(&workspace, &mut cx, &channels, SessionId(2), 2);
+
+    workspace.update(&mut cx, |workspace, cx| {
+        let session = cx
+            .resources()
+            .edit_sessions
+            .session(id)
+            .expect("session survives cross-server switch");
+        assert_eq!(
+            session.session_epoch, 1,
+            "session on Server A must not inherit Server B's session epoch"
+        );
+
+        workspace.resolve_edit_conflict(id, ConflictChoice::Overwrite, cx);
+        assert_eq!(
+            cx.resources()
+                .edit_sessions
+                .session(id)
+                .map(|s| s.phase.clone()),
+            Some(EditPhase::RemoteConflict),
+            "Overwrite against Server B must be refused"
+        );
+        assert_eq!(
+            workspace.status_message_for_test().as_deref(),
+            Some("Reconnect to the original server before uploading your changes.")
+        );
+
+        workspace.resolve_edit_conflict(id, ConflictChoice::DiscardLocal, cx);
+        assert_eq!(
+            cx.resources()
+                .edit_sessions
+                .session(id)
+                .map(|s| s.phase.clone()),
+            Some(EditPhase::RemoteConflict),
+            "DiscardLocal against Server B must be refused"
+        );
+
+        workspace.compare_edit_conflict(id, cx);
+        assert!(
+            !workspace.modal_inputs.conflict_compare_loading,
+            "Compare against Server B must not stay stuck loading"
+        );
+        assert!(
+            workspace.modal_inputs.conflict_compare_error.is_some(),
+            "Compare against Server B must surface an error"
+        );
+    });
+
+    while let Ok(command) = channels.command_rx.try_recv() {
+        assert!(
+            !matches!(command, AppCommand::StartTransfer(_)),
+            "no transfer may be dispatched against Server B: {command:?}"
+        );
+    }
 }
 
 #[gpui_kit::test]
@@ -12548,14 +12659,21 @@ fn retry_failed_transfers_dispatches_only_retryable_visible_jobs(cx: &mut TestAp
     while channels.command_rx.try_recv().is_ok() {}
 
     cx.update(|window, cx| {
-        workspace.update(cx, |workspace, cx| {
+        workspace.update(cx, |workspace, _cx| {
             workspace.transfer_drawer.open = true;
-            workspace.retry_failed_transfers(cx);
         });
         window.render_frame(cx);
         assert!(
             window.find("retry-failed-transfers").label().is_some(),
             "Retry Failed button must render when retryable failed jobs exist"
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.retry_failed_transfers(cx);
+        });
+        assert_eq!(
+            cx.transfers().find_job(TransferId(800)).map(|j| &j.state),
+            Some(&TransferState::Queued),
+            "retried job must transition out of Failed so subsequent Running events are accepted"
         );
     });
 
@@ -12570,6 +12688,108 @@ fn retry_failed_transfers_dispatches_only_retryable_visible_jobs(cx: &mut TestAp
         vec![TransferId(800)],
         "only retryable failed visible jobs should be retried"
     );
+}
+
+#[gpui_kit::test]
+fn retry_transfer_transitions_store_and_accepts_subsequent_running_and_completion(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let now = Timestamp::from_secs_since_epoch(600);
+    let plan_id = TransferPlanId(88);
+    let root_id = TransferId(900);
+    let child_id = TransferId(901);
+
+    let make_job = |id: TransferId, state: TransferState| TransferJob {
+        id,
+        direction: TransferDirection::Download,
+        source: TransferEndpoint::Remote(RemotePath::new("/srv/retry.bin")),
+        destination: TransferEndpoint::Local(LocalPath::new("/tmp/retry.bin")),
+        state,
+        metadata_policy: MetadataPolicy::default(),
+        conflict_policy: ConflictPolicy::Ask,
+        warnings: Vec::new(),
+        created_at: now,
+    };
+
+    cx.update(|_window, cx| {
+        cx.apply_transfer_event(
+            &TransferEvent::PlanStarted(Box::new(macsftp_core::TransferPlanSnapshot {
+                plan: macsftp_core::TransferPlan {
+                    id: plan_id,
+                    root_job_id: root_id,
+                    remote_connection_key: None,
+                    source_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
+                    destination_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
+                    state: TransferPlanState::Planning,
+                    planned_count: 0,
+                    total_bytes: None,
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::Ask,
+                },
+                root_job: make_job(root_id, TransferState::Planning),
+            })),
+            now,
+        );
+        cx.apply_transfer_event(
+            &TransferEvent::PlanProgress(macsftp_core::TransferPlanProgress {
+                plan_id,
+                planned_count: 1,
+                total_bytes: Some(100),
+                child_jobs: vec![make_job(child_id, TransferState::Queued)],
+            }),
+            now,
+        );
+        cx.apply_transfer_event(&TransferEvent::PlanCompleted { plan_id }, now);
+        cx.apply_transfer_event(
+            &TransferEvent::Failed(macsftp_core::TransferFailure {
+                transfer_id: child_id,
+                error: macsftp_core::UserFacingError::new(
+                    macsftp_core::ErrorCode::NetworkTimeout,
+                    "Timed out",
+                    "Try again.",
+                )
+                .with_retryable(true),
+            }),
+            now,
+        );
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.retry_transfer(child_id, cx);
+    });
+    assert!(matches!(
+        channels.command_rx.try_recv(),
+        Ok(AppCommand::RetryTransfer { transfer_id }) if transfer_id == child_id
+    ));
+
+    cx.update(|_window, cx| {
+        assert!(cx.apply_transfer_event(
+            &TransferEvent::Running(macsftp_core::TransferSnapshot {
+                job: make_job(
+                    child_id,
+                    TransferState::Running {
+                        bytes_done: 0,
+                        bytes_total: Some(100),
+                        started_at: now,
+                    },
+                ),
+            }),
+            now,
+        ));
+        assert!(cx.apply_transfer_event(
+            &TransferEvent::Completed {
+                transfer_id: child_id,
+            },
+            now,
+        ));
+        assert_eq!(
+            cx.transfers().find_plan(plan_id).map(|p| &p.state),
+            Some(&TransferPlanState::Completed)
+        );
+        assert_eq!(cx.transfers().just_finished_plan, Some(plan_id));
+    });
 }
 
 /// Finder's Cmd-C / Cmd-V for files: copy on one side, paste on the other, and

@@ -1506,13 +1506,15 @@ impl Workspace {
                     remote.restored_target = None;
                 }
                 remote.profile_id = profile_id;
-                remote.connection_key = Some(Box::new(connection_key));
+                remote.connection_key = Some(Box::new(connection_key.clone()));
                 remote.connection_settings = Some(Box::new(settings));
             }
         }
-        cx.resources_mut()
-            .edit_sessions
-            .update_epoch_for_tab(tab_id, next_epoch);
+        cx.resources_mut().edit_sessions.update_epoch_for_tab(
+            tab_id,
+            next_epoch,
+            Some(&connection_key),
+        );
         self.drain_expired_modals();
         cx.notify();
     }

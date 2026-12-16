@@ -187,6 +187,7 @@ pub trait ActiveTransfers {
     fn rates(&self) -> &crate::rate_sampler::TransferRateBook;
     fn apply_transfer_event(&mut self, event: &TransferEvent, now: Timestamp) -> bool;
     fn mark_transfer_cancelling(&mut self, transfer_id: TransferId) -> bool;
+    fn mark_transfer_retrying(&mut self, transfer_id: TransferId) -> bool;
     fn remove_transfer_conflict(&mut self, request_id: macsftp_core::ConflictRequestId) -> bool;
     fn clear_terminal_transfers(&mut self) -> bool;
     #[cfg(test)]
@@ -236,6 +237,17 @@ impl ActiveTransfers for App {
             .global_mut::<SharedTransfers>()
             .store
             .mark_cancelling(transfer_id);
+        if changed {
+            self.refresh_windows();
+        }
+        changed
+    }
+
+    fn mark_transfer_retrying(&mut self, transfer_id: TransferId) -> bool {
+        let changed = self
+            .global_mut::<SharedTransfers>()
+            .store
+            .mark_retrying(transfer_id);
         if changed {
             self.refresh_windows();
         }

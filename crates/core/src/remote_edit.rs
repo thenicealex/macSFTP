@@ -583,10 +583,16 @@ impl RemoteEditLifecycle {
 
     /// Resolve a `RemoteConflict` session. Double clicks are no-ops because the
     /// phase no longer matches after the first call.
+    ///
+    /// `current_connection_key` must match `session.connection_key` for server
+    /// actions (`Overwrite`, `DiscardLocal`) so a tab reconnected to a
+    /// different server can never overwrite or pull from the wrong host.
+    /// `Later` only dismisses the local conflict state and is always allowed.
     pub fn resolve_conflict(
         &mut self,
         id: EditSessionId,
         choice: ConflictChoice,
+        current_connection_key: Option<&ConnectionKey>,
     ) -> Vec<EditEffect> {
         let Some(session) = self.store.get(id) else {
             return Vec::new();
@@ -596,6 +602,12 @@ impl RemoteEditLifecycle {
         }
         match choice {
             ConflictChoice::Overwrite => {
+                if current_connection_key != Some(&session.connection_key) {
+                    return vec![EditEffect::Notice {
+                        tab_id: session.tab_id,
+                        notice: EditNotice::WrongConnection,
+                    }];
+                }
                 let command = build_edit_upload_command(
                     &session.local_temp_path,
                     &session.io_path,
@@ -616,6 +628,12 @@ impl RemoteEditLifecycle {
                 }]
             }
             ConflictChoice::DiscardLocal => {
+                if current_connection_key != Some(&session.connection_key) {
+                    return vec![EditEffect::Notice {
+                        tab_id: session.tab_id,
+                        notice: EditNotice::WrongConnection,
+                    }];
+                }
                 let fallback_snapshot = session.remote_snapshot;
                 let remote_path = session.remote_path.clone();
                 let io_path = session.io_path.clone();
@@ -663,13 +681,18 @@ impl RemoteEditLifecycle {
 
     /// Build the always-fresh comparison download for a conflict session.
     /// `profile_id` is the live tab's value, used for transfer metadata.
+    /// Returns `None` if `current_connection_key` does not match the session's
+    /// original server.
     pub fn plan_conflict_compare(
         &self,
         id: EditSessionId,
         profile_id: ProfileId,
+        current_connection_key: Option<&ConnectionKey>,
     ) -> Option<AppCommand> {
         let session = self.store.get(id)?;
-        if session.phase != EditPhase::RemoteConflict {
+        if session.phase != EditPhase::RemoteConflict
+            || current_connection_key != Some(&session.connection_key)
+        {
             return None;
         }
         Some(AppCommand::StartTransfer(StartTransferCommand {
@@ -771,10 +794,17 @@ impl RemoteEditLifecycle {
         }
     }
 
-    /// Refresh the epoch of every session on `tab_id`; a check in flight at
-    /// reconnect time can never complete, so it returns to `Editing`.
-    pub fn update_epoch_for_tab(&mut self, tab_id: TabId, session_epoch: u64) {
-        self.store.update_epoch_for_tab(tab_id, session_epoch);
+    /// Refresh the epoch of sessions on `tab_id` whose `connection_key` matches
+    /// `connection_key`; any check in flight at reconnect/disconnect time can
+    /// never complete, so it returns to `Editing`.
+    pub fn update_epoch_for_tab(
+        &mut self,
+        tab_id: TabId,
+        session_epoch: u64,
+        connection_key: Option<&ConnectionKey>,
+    ) {
+        self.store
+            .update_epoch_for_tab(tab_id, session_epoch, connection_key);
     }
 
     /// Remove every session on `tab_id`, returning the removed sessions so the
@@ -1710,7 +1740,8 @@ mod tests {
     fn overwriting_a_conflict_dispatches_the_upload() {
         let mut edits = lifecycle();
         let id = seed_session(&mut edits, EditPhase::RemoteConflict, 1);
-        let effects = edits.resolve_conflict(id, ConflictChoice::Overwrite);
+        let key = connection_key();
+        let effects = edits.resolve_conflict(id, ConflictChoice::Overwrite, Some(&key));
         let [
             EditEffect::Dispatch {
                 command, rollback, ..
@@ -1733,7 +1764,7 @@ mod tests {
         );
         assert!(
             edits
-                .resolve_conflict(id, ConflictChoice::Overwrite)
+                .resolve_conflict(id, ConflictChoice::Overwrite, Some(&key))
                 .is_empty(),
             "a second click is a no-op"
         );
@@ -1748,7 +1779,8 @@ mod tests {
             .expect("session is registered")
             .local_temp_path
             .clone();
-        let effects = edits.resolve_conflict(id, ConflictChoice::DiscardLocal);
+        let key = connection_key();
+        let effects = edits.resolve_conflict(id, ConflictChoice::DiscardLocal, Some(&key));
         let [
             EditEffect::DeleteTempDir { path },
             EditEffect::Dispatch {
@@ -1781,7 +1813,12 @@ mod tests {
     fn deferring_a_conflict_returns_to_editing() {
         let mut edits = lifecycle();
         let id = seed_session(&mut edits, EditPhase::RemoteConflict, 1);
-        assert!(edits.resolve_conflict(id, ConflictChoice::Later).is_empty());
+        let key = connection_key();
+        assert!(
+            edits
+                .resolve_conflict(id, ConflictChoice::Later, Some(&key))
+                .is_empty()
+        );
         assert_eq!(
             edits.session(id).expect("session is registered").phase,
             EditPhase::Editing
@@ -1792,9 +1829,10 @@ mod tests {
     fn conflict_choices_are_ignored_outside_the_conflict_phase() {
         let mut edits = lifecycle();
         let id = seed_session(&mut edits, EditPhase::Editing, 1);
+        let key = connection_key();
         assert!(
             edits
-                .resolve_conflict(id, ConflictChoice::Overwrite)
+                .resolve_conflict(id, ConflictChoice::Overwrite, Some(&key))
                 .is_empty()
         );
         assert_eq!(
@@ -1812,8 +1850,9 @@ mod tests {
             .expect("session is registered")
             .local_temp_path
             .clone();
+        let key = connection_key();
         let command = edits
-            .plan_conflict_compare(id, ProfileId(7))
+            .plan_conflict_compare(id, ProfileId(7), Some(&key))
             .expect("a conflict can be compared");
         let AppCommand::StartTransfer(compare) = command else {
             panic!("expected a transfer command");
@@ -1826,7 +1865,11 @@ mod tests {
         );
 
         let editing = seed_session(&mut edits, EditPhase::Editing, 1);
-        assert!(edits.plan_conflict_compare(editing, ProfileId(1)).is_none());
+        assert!(
+            edits
+                .plan_conflict_compare(editing, ProfileId(1), Some(&key))
+                .is_none()
+        );
     }
 
     #[test]
@@ -2059,7 +2102,7 @@ mod tests {
         let (checking, _) = start_check(&mut edits);
         let other_tab = seed_session(&mut edits, EditPhase::Editing, 2);
 
-        edits.update_epoch_for_tab(TabId(1), 9);
+        edits.update_epoch_for_tab(TabId(1), 9, Some(&connection_key()));
 
         let session = edits.session(checking).expect("session is registered");
         assert_eq!(session.phase, EditPhase::Editing);
@@ -2150,7 +2193,7 @@ mod tests {
         let mut edits_conflict = lifecycle();
         let conflict_session = seed_session(&mut edits_conflict, EditPhase::RemoteConflict, 1);
         let compare_command = edits_conflict
-            .plan_conflict_compare(conflict_session, ProfileId(5))
+            .plan_conflict_compare(conflict_session, ProfileId(5), Some(&expected_key))
             .expect("plan_conflict_compare must build download command");
         match compare_command {
             AppCommand::StartTransfer(command) => {
@@ -2163,8 +2206,11 @@ mod tests {
             other => panic!("expected StartTransfer from plan_conflict_compare, got {other:?}"),
         }
 
-        let overwrite_effects =
-            edits_conflict.resolve_conflict(conflict_session, ConflictChoice::Overwrite);
+        let overwrite_effects = edits_conflict.resolve_conflict(
+            conflict_session,
+            ConflictChoice::Overwrite,
+            Some(&expected_key),
+        );
         let overwrite_command = overwrite_effects
             .into_iter()
             .find_map(|effect| match effect {
@@ -2214,6 +2260,80 @@ mod tests {
                 temp_path,
             }],
             "OpenEditor effect must route to the acting sibling tab, not the original owner tab"
+        );
+    }
+
+    #[test]
+    fn resolve_conflict_and_compare_refuse_different_connection_key() {
+        let mut edits = lifecycle();
+        let id = seed_session(&mut edits, EditPhase::RemoteConflict, 1);
+        let other_key = ConnectionKey {
+            host: "other-server.example.com".into(),
+            port: 22,
+            username: "alex".into(),
+            identity: ConnectionPoolIdentity::Ephemeral(SessionId(99)),
+        };
+
+        // Overwrite against a different server must refuse and keep the conflict intact.
+        let overwrite_effects =
+            edits.resolve_conflict(id, ConflictChoice::Overwrite, Some(&other_key));
+        assert_eq!(
+            overwrite_effects,
+            vec![EditEffect::Notice {
+                tab_id: TabId(1),
+                notice: EditNotice::WrongConnection,
+            }]
+        );
+        assert_eq!(
+            edits.session(id).map(|s| s.phase.clone()),
+            Some(EditPhase::RemoteConflict)
+        );
+
+        // DiscardLocal against a different server must refuse and preserve the local edit.
+        let discard_effects =
+            edits.resolve_conflict(id, ConflictChoice::DiscardLocal, Some(&other_key));
+        assert_eq!(
+            discard_effects,
+            vec![EditEffect::Notice {
+                tab_id: TabId(1),
+                notice: EditNotice::WrongConnection,
+            }]
+        );
+        assert_eq!(
+            edits.session(id).map(|s| s.phase.clone()),
+            Some(EditPhase::RemoteConflict)
+        );
+
+        // Disconnected tab (None) must also refuse Overwrite.
+        assert_eq!(
+            edits.resolve_conflict(id, ConflictChoice::Overwrite, None),
+            vec![EditEffect::Notice {
+                tab_id: TabId(1),
+                notice: EditNotice::WrongConnection,
+            }]
+        );
+
+        // Compare download must refuse mismatched or missing connection key.
+        assert!(
+            edits
+                .plan_conflict_compare(id, ProfileId(1), Some(&other_key))
+                .is_none()
+        );
+        assert!(
+            edits
+                .plan_conflict_compare(id, ProfileId(1), None)
+                .is_none()
+        );
+
+        // Later does not touch the server and must still dismiss the conflict.
+        assert!(
+            edits
+                .resolve_conflict(id, ConflictChoice::Later, Some(&other_key))
+                .is_empty()
+        );
+        assert_eq!(
+            edits.session(id).map(|s| s.phase.clone()),
+            Some(EditPhase::Editing)
         );
     }
 }

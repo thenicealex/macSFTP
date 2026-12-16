@@ -1635,6 +1635,52 @@ impl TransferStore {
         }
     }
 
+    /// Transition a retryable failed job back to `Queued` so subsequent
+    /// `Running`, `Progress`, `Conflict`, and terminal events for the same
+    /// `TransferId` are accepted instead of dropped as late events.
+    ///
+    /// If the job belongs to a finalized `Failed` plan, re-open the plan (and
+    /// its `Failed` root job) to `Queued` so `finalize_plan_for_job` can
+    /// finalize the plan once the retried job finishes.
+    pub fn mark_retrying(&mut self, transfer_id: TransferId) -> bool {
+        let Some(job_index) = self.find_job_index(transfer_id) else {
+            return false;
+        };
+        if !matches!(
+            self.jobs[job_index].state,
+            TransferState::Failed {
+                retryable: true,
+                ..
+            }
+        ) {
+            return false;
+        }
+        self.jobs[job_index].state = TransferState::Queued;
+        if let Some(plan) = self
+            .plans
+            .iter_mut()
+            .find(|plan| plan_has_child(plan, transfer_id))
+        {
+            if matches!(plan.state, TransferPlanState::Failed { .. }) {
+                plan.state = TransferPlanState::Queued;
+                let root_job_id = plan.root_job_id;
+                if let Some(root_index) = self.find_job_index(root_job_id)
+                    && matches!(self.jobs[root_index].state, TransferState::Failed { .. })
+                {
+                    self.jobs[root_index].state = TransferState::Queued;
+                }
+            }
+        } else if let Some(plan) = self
+            .plans
+            .iter_mut()
+            .find(|plan| plan.root_job_id == transfer_id && plan.child_jobs.is_empty())
+            && matches!(plan.state, TransferPlanState::Failed { .. })
+        {
+            plan.state = TransferPlanState::Queued;
+        }
+        true
+    }
+
     pub fn remove_conflict(&mut self, request_id: ConflictRequestId) -> bool {
         let previous_len = self.pending_conflicts.len();
         self.pending_conflicts
@@ -2142,12 +2188,28 @@ impl TransferStore {
     }
 
     pub fn clear_terminal(&mut self) -> bool {
+        // Keep terminal child jobs belonging to non-terminal plans so
+        // `finalize_plan_for_job` can still account for every child and
+        // finalize the plan once its remaining children finish.
+        let active_plan_children: std::collections::HashSet<TransferId> = self
+            .plans
+            .iter()
+            .filter(|plan| {
+                !plan.child_jobs.is_empty()
+                    && matches!(
+                        plan.state,
+                        TransferPlanState::Planning | TransferPlanState::Queued
+                    )
+            })
+            .flat_map(|plan| plan.child_jobs.iter().copied())
+            .collect();
+
         let before = self.jobs.len();
         self.jobs.retain(|job| {
             !matches!(
                 job.state,
                 TransferState::Completed | TransferState::Skipped | TransferState::Failed { .. }
-            )
+            ) || active_plan_children.contains(&job.id)
         });
         let remaining_ids: std::collections::HashSet<TransferId> =
             self.jobs.iter().map(|job| job.id).collect();
@@ -4045,24 +4107,33 @@ impl EditSessionStore {
         removed
     }
 
-    /// Refresh the `session_epoch` of every edit session on `tab_id` to
-    /// `session_epoch`. A session captures the tab's epoch when it is created,
-    /// but a reconnect bumps the tab's epoch; without this the session's
-    /// next explicit upload would carry the stale epoch and be rejected by the
-    /// runtime. Called on every (re)connect after the tab's epoch is bumped.
-    pub fn update_epoch_for_tab(&mut self, tab_id: TabId, session_epoch: u64) {
+    /// Refresh the `session_epoch` of edit sessions on `tab_id` whose
+    /// `connection_key` matches `connection_key`. A session captures the tab's
+    /// epoch when it is created, and a reconnect to the same server bumps the
+    /// tab's epoch; sessions belonging to a *different* server must keep their
+    /// original epoch so a cross-server reconnect can never authorize writes
+    /// against the wrong host. Called on every (re)connect and disconnect.
+    pub fn update_epoch_for_tab(
+        &mut self,
+        tab_id: TabId,
+        session_epoch: u64,
+        connection_key: Option<&ConnectionKey>,
+    ) {
         for session in self.sessions.iter_mut().filter(|s| s.tab_id == tab_id) {
-            // A check in flight at reconnect time can never complete: the actor
-            // that owned it is gone. Reset to `Editing` and clear the pending
-            // check so the user can request a fresh authoritative check against
-            // the replacement session. `UploadingBack` is left untouched: that
-            // phase is owned by the transfer lifecycle.
+            // A check in flight at reconnect/disconnect time can never
+            // complete: the actor that owned it is gone. Reset to `Editing`
+            // and clear the pending check so the user can request a fresh
+            // authoritative check against the replacement session.
+            // `UploadingBack` is left untouched: that phase is owned by the
+            // transfer lifecycle.
             if session.phase == EditPhase::CheckingRemote {
                 session.phase = EditPhase::Editing;
                 session.pending_check_id = None;
                 session.checking_local_mtime = None;
             }
-            session.session_epoch = session_epoch;
+            if connection_key.is_some_and(|key| session.connection_key == *key) {
+                session.session_epoch = session_epoch;
+            }
         }
     }
 
@@ -6697,7 +6768,7 @@ mod tests {
         session.checking_local_mtime = Some(Timestamp::from_secs_since_epoch(200));
         store.register(session.clone());
 
-        store.update_epoch_for_tab(crate::TabId(1), 2);
+        store.update_epoch_for_tab(crate::TabId(1), 2, Some(&sample_connection_key()));
 
         let stored = store
             .find_active(&sample_connection_key(), &RemotePath::new("/srv/a.txt"))
@@ -6947,7 +7018,12 @@ mod tests {
         let a = store_session_on_tab(&mut store, 1, "/srv/a.txt", 1);
         let other = store_session_on_tab(&mut store, 2, "/srv/c.txt", 1);
 
-        store.update_epoch_for_tab(crate::TabId(1), 5);
+        let matching_key = store
+            .get(a)
+            .expect("session a exists")
+            .connection_key
+            .clone();
+        store.update_epoch_for_tab(crate::TabId(1), 5, Some(&matching_key));
 
         assert_eq!(
             store.get(a).expect("session a survives").session_epoch,
@@ -7066,8 +7142,11 @@ mod tests {
             pending_conflicts: Vec::new(),
         };
 
-        store.clear_terminal();
-        assert_eq!(store.jobs.len(), 1);
+        assert!(
+            !store.clear_terminal(),
+            "completed child of an active plan must not be cleared before the plan finalizes"
+        );
+        assert_eq!(store.jobs.len(), 2);
         assert_eq!(store.plans.len(), 1, "plan kept because job 2 still exists");
     }
 
@@ -7961,6 +8040,394 @@ mod tests {
             updated.warnings,
             vec![existing_warning],
             "Running snapshot must preserve warnings already recorded on the job"
+        );
+    }
+
+    #[test]
+    fn clear_terminal_does_not_wedge_active_multi_file_plan() {
+        use super::{TransferPlanProgress, TransferPlanSnapshot, TransferSnapshot};
+
+        let now = Timestamp::from_secs_since_epoch(300);
+        let mut store = TransferStore::default();
+        let plan_id = TransferPlanId(42);
+        let root_id = TransferId(100);
+        let child_1 = TransferId(101);
+        let child_2 = TransferId(102);
+        let standalone_done = TransferId(200);
+
+        let make_job = |id: TransferId, state: TransferState| TransferJob {
+            id,
+            direction: TransferDirection::Download,
+            source: TransferEndpoint::Remote(RemotePath::new(format!("/srv/{}.txt", id.0))),
+            destination: TransferEndpoint::Local(LocalPath::new(format!("/tmp/{}.txt", id.0))),
+            state,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::Ask,
+            warnings: Vec::new(),
+            created_at: now,
+        };
+
+        store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(TransferPlanSnapshot {
+                plan: TransferPlan {
+                    id: plan_id,
+                    root_job_id: root_id,
+                    remote_connection_key: None,
+                    source_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
+                    destination_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
+                    state: TransferPlanState::Planning,
+                    planned_count: 0,
+                    total_bytes: None,
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::Ask,
+                },
+                root_job: make_job(root_id, TransferState::Planning),
+            })),
+            now,
+        );
+        store.apply_event(
+            &TransferEvent::PlanProgress(TransferPlanProgress {
+                plan_id,
+                planned_count: 2,
+                total_bytes: Some(200),
+                child_jobs: vec![
+                    make_job(child_1, TransferState::Queued),
+                    make_job(child_2, TransferState::Queued),
+                ],
+            }),
+            now,
+        );
+        store.apply_event(&TransferEvent::PlanCompleted { plan_id }, now);
+        store.upsert_job(make_job(standalone_done, TransferState::Completed));
+
+        // Child 1 completes while child 2 is still running.
+        store.apply_event(
+            &TransferEvent::Completed {
+                transfer_id: child_1,
+            },
+            now,
+        );
+        store.apply_event(
+            &TransferEvent::Running(TransferSnapshot {
+                job: make_job(
+                    child_2,
+                    TransferState::Running {
+                        bytes_done: 50,
+                        bytes_total: Some(100),
+                        started_at: now,
+                    },
+                ),
+            }),
+            now,
+        );
+
+        // Clearing terminal jobs removes the unrelated standalone job, but must
+        // keep child_1 intact so the active plan can still finalize.
+        assert!(store.clear_terminal());
+        assert!(store.find_job(standalone_done).is_none());
+        assert!(
+            store.find_job(child_1).is_some(),
+            "terminal child of an active plan must be retained until the plan finalizes"
+        );
+
+        // When child 2 finishes, the plan must finalize to Completed and set just_finished_plan.
+        assert!(store.apply_event(
+            &TransferEvent::Completed {
+                transfer_id: child_2,
+            },
+            now,
+        ));
+        assert_eq!(
+            store.find_plan(plan_id).map(|p| &p.state),
+            Some(&TransferPlanState::Completed),
+            "active multi-file plan must finalize after clear_terminal"
+        );
+        assert_eq!(
+            store.find_job(root_id).map(|j| &j.state),
+            Some(&TransferState::Completed),
+            "root job must transition to Completed when plan finalizes"
+        );
+        assert_eq!(store.just_finished_plan, Some(plan_id));
+
+        // Once the plan is terminal, clear_terminal removes the plan and all its jobs.
+        assert!(store.clear_terminal());
+        assert!(store.jobs.is_empty());
+        assert!(store.plans.is_empty());
+    }
+
+    #[test]
+    fn retrying_failed_child_job_accepts_running_conflict_and_finalizes_plan() {
+        use super::{
+            ErrorCode, TransferConflictPrompt, TransferFailure, TransferPlanProgress,
+            TransferPlanSnapshot, TransferProgress, TransferSnapshot, UserFacingError,
+        };
+
+        let now = Timestamp::from_secs_since_epoch(400);
+        let mut store = TransferStore::default();
+        let plan_id = TransferPlanId(77);
+        let root_id = TransferId(300);
+        let child_1 = TransferId(301);
+        let child_2 = TransferId(302);
+
+        let make_job = |id: TransferId, state: TransferState| TransferJob {
+            id,
+            direction: TransferDirection::Download,
+            source: TransferEndpoint::Remote(RemotePath::new(format!("/srv/{}.txt", id.0))),
+            destination: TransferEndpoint::Local(LocalPath::new(format!("/tmp/{}.txt", id.0))),
+            state,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::Ask,
+            warnings: Vec::new(),
+            created_at: now,
+        };
+
+        store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(TransferPlanSnapshot {
+                plan: TransferPlan {
+                    id: plan_id,
+                    root_job_id: root_id,
+                    remote_connection_key: None,
+                    source_root: TransferEndpoint::Remote(RemotePath::new("/srv")),
+                    destination_root: TransferEndpoint::Local(LocalPath::new("/tmp")),
+                    state: TransferPlanState::Planning,
+                    planned_count: 0,
+                    total_bytes: None,
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::Ask,
+                },
+                root_job: make_job(root_id, TransferState::Planning),
+            })),
+            now,
+        );
+        store.apply_event(
+            &TransferEvent::PlanProgress(TransferPlanProgress {
+                plan_id,
+                planned_count: 2,
+                total_bytes: Some(200),
+                child_jobs: vec![
+                    make_job(child_1, TransferState::Queued),
+                    make_job(child_2, TransferState::Queued),
+                ],
+            }),
+            now,
+        );
+        store.apply_event(&TransferEvent::PlanCompleted { plan_id }, now);
+
+        store.apply_event(
+            &TransferEvent::Completed {
+                transfer_id: child_1,
+            },
+            now,
+        );
+        store.apply_event(
+            &TransferEvent::Failed(TransferFailure {
+                transfer_id: child_2,
+                error: UserFacingError::new(
+                    ErrorCode::NetworkTimeout,
+                    "Timed out",
+                    "Connection timed out.",
+                )
+                .with_retryable(true),
+            }),
+            now,
+        );
+        assert!(matches!(
+            store.find_plan(plan_id).map(|p| &p.state),
+            Some(TransferPlanState::Failed { .. })
+        ));
+        assert_eq!(store.just_finished_plan, Some(plan_id));
+
+        // Retry child_2: job and finalized Failed parent plan must re-open to Queued.
+        assert!(store.mark_retrying(child_2));
+        assert_eq!(
+            store.find_job(child_2).map(|j| &j.state),
+            Some(&TransferState::Queued)
+        );
+        assert_eq!(
+            store.find_plan(plan_id).map(|p| &p.state),
+            Some(&TransferPlanState::Queued)
+        );
+        assert_eq!(
+            store.find_job(root_id).map(|j| &j.state),
+            Some(&TransferState::Queued)
+        );
+
+        // Subsequent Running, Progress, Conflict, Running, and Completed events must all be accepted.
+        let running_job = make_job(
+            child_2,
+            TransferState::Running {
+                bytes_done: 0,
+                bytes_total: Some(100),
+                started_at: now,
+            },
+        );
+        assert!(store.apply_event(
+            &TransferEvent::Running(TransferSnapshot {
+                job: running_job.clone(),
+            }),
+            now,
+        ));
+        assert!(store.apply_event(
+            &TransferEvent::Progress(TransferProgress {
+                transfer_id: child_2,
+                bytes_done: 50,
+                bytes_total: Some(100),
+            }),
+            now,
+        ));
+        let conflict_id = ConflictRequestId(901);
+        assert!(store.apply_event(
+            &TransferEvent::Conflict(TransferConflictPrompt {
+                request_id: conflict_id,
+                plan_id,
+                transfer_id: child_2,
+                source: running_job.source.clone(),
+                destination: running_job.destination.clone(),
+                source_size: Some(100),
+                source_modified_at: Some(now),
+            }),
+            now,
+        ));
+        assert!(store.find_conflict(conflict_id).is_some());
+        assert!(store.apply_event(
+            &TransferEvent::Running(TransferSnapshot { job: running_job }),
+            now,
+        ));
+        assert!(store.apply_event(
+            &TransferEvent::Completed {
+                transfer_id: child_2,
+            },
+            now,
+        ));
+        assert_eq!(
+            store.find_job(child_2).map(|j| &j.state),
+            Some(&TransferState::Completed)
+        );
+        assert_eq!(
+            store.find_plan(plan_id).map(|p| &p.state),
+            Some(&TransferPlanState::Completed)
+        );
+        assert_eq!(
+            store.find_job(root_id).map(|j| &j.state),
+            Some(&TransferState::Completed)
+        );
+        assert_eq!(store.just_finished_plan, Some(plan_id));
+    }
+
+    #[test]
+    fn mark_retrying_rejects_non_retryable_failed_and_allows_cancel_after_retry() {
+        use super::{ErrorCode, TransferSnapshot, UserFacingError};
+
+        let now = Timestamp::from_secs_since_epoch(401);
+        let mut store = TransferStore::default();
+        let make_job = |id: TransferId, state: TransferState| TransferJob {
+            id,
+            direction: TransferDirection::Upload,
+            source: TransferEndpoint::Local(LocalPath::new("/tmp/x.txt")),
+            destination: TransferEndpoint::Remote(RemotePath::new("/srv/x.txt")),
+            state,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::Ask,
+            warnings: Vec::new(),
+            created_at: now,
+        };
+
+        let non_retryable = TransferId(401);
+        let retryable = TransferId(402);
+        store.upsert_job(make_job(
+            non_retryable,
+            TransferState::Failed {
+                retryable: false,
+                error: UserFacingError::new(ErrorCode::PermissionDenied, "Denied", "No access."),
+            },
+        ));
+        store.upsert_job(make_job(
+            retryable,
+            TransferState::Failed {
+                retryable: true,
+                error: UserFacingError::new(ErrorCode::NetworkTimeout, "Timeout", "Timed out.")
+                    .with_retryable(true),
+            },
+        ));
+
+        assert!(!store.mark_retrying(non_retryable));
+        assert!(store.mark_retrying(retryable));
+        assert!(store.apply_event(
+            &TransferEvent::Running(TransferSnapshot {
+                job: make_job(
+                    retryable,
+                    TransferState::Running {
+                        bytes_done: 10,
+                        bytes_total: Some(100),
+                        started_at: now,
+                    },
+                ),
+            }),
+            now,
+        ));
+        assert!(
+            store.mark_cancelling(retryable),
+            "retried job in Running state must be cancellable"
+        );
+        assert_eq!(
+            store.find_job(retryable).map(|j| &j.state),
+            Some(&TransferState::Cancelling)
+        );
+    }
+
+    #[test]
+    fn store_update_epoch_for_tab_skips_sessions_on_different_connection() {
+        let mut store = crate::EditSessionStore::new();
+        let key_a = crate::ConnectionKey {
+            host: "server-a.example.com".into(),
+            port: 22,
+            username: "alex".into(),
+            identity: crate::ConnectionPoolIdentity::Ephemeral(crate::SessionId(1)),
+        };
+        let key_b = crate::ConnectionKey {
+            host: "server-b.example.com".into(),
+            port: 22,
+            username: "alex".into(),
+            identity: crate::ConnectionPoolIdentity::Ephemeral(crate::SessionId(2)),
+        };
+
+        let id_a = store.next_id();
+        let mut session_a =
+            store_session(id_a.0, 1, "/srv/a.txt", crate::EditPhase::CheckingRemote);
+        session_a.id = id_a;
+        session_a.tab_id = crate::TabId(1);
+        session_a.session_epoch = 1;
+        session_a.connection_key = key_a.clone();
+        session_a.pending_check_id = Some(crate::EditCheckId(7));
+        store.register(session_a);
+
+        let id_b = store.next_id();
+        let mut session_b =
+            store_session(id_b.0, 1, "/srv/b.txt", crate::EditPhase::RemoteConflict);
+        session_b.id = id_b;
+        session_b.tab_id = crate::TabId(1);
+        session_b.session_epoch = 1;
+        session_b.connection_key = key_b.clone();
+        store.register(session_b);
+
+        store.update_epoch_for_tab(crate::TabId(1), 5, Some(&key_b));
+
+        let after_a = store.get(id_a).expect("session a survives");
+        assert_eq!(
+            after_a.session_epoch, 1,
+            "session on server A must NOT inherit server B's session epoch"
+        );
+        assert_eq!(
+            after_a.phase,
+            crate::EditPhase::Editing,
+            "in-flight check from replaced actor must still reset to Editing"
+        );
+        assert_eq!(after_a.pending_check_id, None);
+
+        let after_b = store.get(id_b).expect("session b survives");
+        assert_eq!(
+            after_b.session_epoch, 5,
+            "session on matching server B must receive the new epoch"
         );
     }
 }

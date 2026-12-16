@@ -114,9 +114,17 @@ impl crate::workspace::Workspace {
             }
             WindowEvent::TabDisconnected(scoped) => {
                 let tab_id = scoped.scope.tab_id;
-                cx.resources_mut()
-                    .edit_sessions
-                    .update_epoch_for_tab(tab_id, scoped.scope.session_epoch);
+                let disconnected_key = self
+                    .state
+                    .find_tab(tab_id)
+                    .and_then(|tab| tab.remote())
+                    .and_then(|remote| remote.connection_key.as_deref())
+                    .cloned();
+                cx.resources_mut().edit_sessions.update_epoch_for_tab(
+                    tab_id,
+                    scoped.scope.session_epoch,
+                    disconnected_key.as_ref(),
+                );
                 if let Some(tab) = self.state.find_tab_mut(tab_id) {
                     if let Some(remote) = tab.remote_mut() {
                         if let Some(remote_path) = remote.pane.path.take() {
