@@ -141,6 +141,10 @@ pub struct ClientHandler {
     /// host-key trust prompt, so the caller can stop counting that wait
     /// against `handshake_timeout`.
     pub trust_prompt_started: Arc<Notify>,
+    /// Cancelled when the leader tab that initiated this pooled handshake
+    /// closes or reconnects, so prompt waits abort with `LeaderCancelled`
+    /// even if cancellation happened before prompt registration.
+    pub leader_cancel: CancellationToken,
 }
 
 impl ClientHandler {
@@ -334,6 +338,10 @@ impl client::Handler for ClientHandler {
                 Ok::<bool, russh::Error>(false)
             }
             HostKeyCheckResult::NotFound => {
+                if self.leader_cancel.is_cancelled() {
+                    self.record_rejection(HostKeyRejection::LeaderCancelled);
+                    return Ok::<bool, russh::Error>(false);
+                }
                 info!(
                     target: "macsftp_sftp::connection",
                     host = self.host.as_str(),
@@ -372,8 +380,18 @@ impl client::Handler for ClientHandler {
                 // stop counting it against the handshake timeout.
                 self.trust_prompt_started.notify_one();
 
-                let decision =
-                    tokio::time::timeout(self.trust_config.trust_prompt_timeout, decision_rx).await;
+                let decision = tokio::select! {
+                    _ = self.leader_cancel.cancelled() => {
+                        self.trust_registry
+                            .resolve(self.trust_request_id, TrustDecision::RequestExpired);
+                        self.record_rejection(HostKeyRejection::LeaderCancelled);
+                        return Ok::<bool, russh::Error>(false);
+                    }
+                    decision = tokio::time::timeout(
+                        self.trust_config.trust_prompt_timeout,
+                        decision_rx,
+                    ) => decision,
+                };
                 match decision {
                     Ok(Ok(TrustResolution::Decision(TrustDecision::TrustAndSave))) => {
                         let persist_result = lock_store(&self.known_hosts).add_trusted(
@@ -923,6 +941,7 @@ async fn authenticate_keyboard_interactive(
     next_request_id: &AtomicU64,
     handshake_timeout: Duration,
     attempt_deadline: Option<&AttemptDeadline>,
+    leader_cancel: &CancellationToken,
 ) -> Result<client::AuthResult, ConnectFailure> {
     let mut result = bounded_handshake(
         handshake_timeout,
@@ -956,6 +975,9 @@ async fn authenticate_keyboard_interactive(
                 instructions,
                 prompts,
             } => {
+                if leader_cancel.is_cancelled() {
+                    return Err(ConnectFailure::LeaderCancelled);
+                }
                 let request_id =
                     KeyboardInteractiveRequestId(next_request_id.fetch_add(1, Ordering::Relaxed));
                 let prompt_count = prompts.len();
@@ -993,7 +1015,15 @@ async fn authenticate_keyboard_interactive(
                 if let Some(deadline) = attempt_deadline {
                     deadline.extend(Duration::from_secs(120));
                 }
-                let response = tokio::time::timeout(Duration::from_secs(120), response_rx).await;
+                let response = tokio::select! {
+                    _ = leader_cancel.cancelled() => {
+                        registry.cancel(request_id);
+                        return Err(ConnectFailure::LeaderCancelled);
+                    }
+                    response = tokio::time::timeout(Duration::from_secs(120), response_rx) => {
+                        response
+                    }
+                };
                 let mut response = match response {
                     Ok(Ok(KeyboardInteractiveResolution::Response(response))) => response,
                     Ok(Ok(KeyboardInteractiveResolution::OwnerCancelled)) => {
@@ -1195,6 +1225,7 @@ async fn authenticate(
     next_keyboard_interactive_id: &AtomicU64,
     handshake_timeout: Duration,
     attempt_deadline: Option<&AttemptDeadline>,
+    leader_cancel: &CancellationToken,
 ) -> Result<(), ConnectFailure> {
     let method = match &settings.auth {
         AuthCredential::Password { .. } => "password",
@@ -1285,6 +1316,7 @@ async fn authenticate(
                 next_keyboard_interactive_id,
                 handshake_timeout,
                 attempt_deadline,
+                leader_cancel,
             )
             .await?
         }
@@ -1310,6 +1342,7 @@ async fn authenticate(
                 next_keyboard_interactive_id,
                 handshake_timeout,
                 attempt_deadline,
+                leader_cancel,
             )
             .await?
         }
@@ -1530,6 +1563,7 @@ async fn establish_on_stream<R>(
     connection_lost: CancellationToken,
     disconnect_cause: Arc<Mutex<Option<PhysicalDisconnectCause>>>,
     attempt_deadline: Arc<AttemptDeadline>,
+    leader_cancel: CancellationToken,
 ) -> Result<client::Handle<ClientHandler>, ConnectFailure>
 where
     R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1552,6 +1586,7 @@ where
         connection_lost,
         disconnect_cause,
         trust_prompt_started: Arc::new(Notify::new()),
+        leader_cancel: leader_cancel.clone(),
     };
     let trust_prompt_started = Arc::clone(&handler.trust_prompt_started);
 
@@ -1631,6 +1666,7 @@ where
         &next_keyboard_interactive_id,
         handshake_timeout,
         Some(&attempt_deadline),
+        &leader_cancel,
     )
     .await?;
 
@@ -1692,6 +1728,7 @@ pub async fn establish_physical_connection(
     connection_lost: CancellationToken,
     disconnect_cause: Arc<Mutex<Option<PhysicalDisconnectCause>>>,
     attempt_deadline: Arc<AttemptDeadline>,
+    leader_cancel: CancellationToken,
 ) -> Result<client::Handle<ClientHandler>, ConnectFailure> {
     if settings.port == 0
         || settings.host.is_empty()
@@ -1742,6 +1779,7 @@ pub async fn establish_physical_connection(
                 connection_lost,
                 disconnect_cause,
                 attempt_deadline,
+                leader_cancel,
             )
             .await
         }
@@ -1761,6 +1799,7 @@ pub async fn establish_physical_connection(
                 connection_lost,
                 disconnect_cause,
                 attempt_deadline,
+                leader_cancel,
             )
             .await
         }
@@ -1790,6 +1829,7 @@ pub async fn establish_physical_connection(
                 connection_lost.clone(),
                 disconnect_cause.clone(),
                 attempt_deadline.clone(),
+                leader_cancel.clone(),
             )
             .await?;
             let channel = bounded_handshake(
@@ -1834,6 +1874,7 @@ pub async fn establish_physical_connection(
                 connection_lost,
                 disconnect_cause,
                 attempt_deadline,
+                leader_cancel,
             )
             .await
         }
@@ -2280,7 +2321,42 @@ mod tests {
             connection_lost: CancellationToken::new(),
             disconnect_cause: Arc::new(Mutex::new(None)),
             trust_prompt_started: Arc::new(tokio::sync::Notify::new()),
+            leader_cancel: CancellationToken::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn check_server_key_aborts_immediately_when_leader_cancelled_before_prompt() {
+        use russh::client::Handler;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+
+        let mut handler = test_handler();
+        let (event_tx, event_rx) = flume::bounded(8);
+        handler.event_tx = event_tx;
+        handler.leader_cancel.cancel();
+
+        let keypair = Ed25519Keypair::from_seed(&[42u8; 32]);
+        let server_key = russh::keys::PublicKey::from(keypair.public);
+
+        let accepted = handler
+            .check_server_key(&server_key)
+            .await
+            .expect("check_server_key should return Ok(false)");
+        assert!(
+            !accepted,
+            "cancelled leader must reject unknown host key immediately"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "cancelled leader must not emit HostKeyUnknown for a dead tab"
+        );
+        assert!(
+            matches!(
+                *handler.rejection.lock().expect("lock rejection"),
+                Some(super::HostKeyRejection::LeaderCancelled)
+            ),
+            "rejection must be recorded as LeaderCancelled for follower handoff"
+        );
     }
 
     #[tokio::test]

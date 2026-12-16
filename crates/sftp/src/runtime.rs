@@ -660,6 +660,7 @@ async fn command_dispatch_loop(
                             trust_config.clone(),
                             trust_registry.clone(),
                             event_tx.clone(),
+                            cancel.clone(),
                         );
 
                         let event_tx_clone = event_tx.clone();
@@ -706,11 +707,16 @@ async fn command_dispatch_loop(
                                             trust_config_clone.clone(),
                                             trust_registry_clone.clone(),
                                             event_tx_clone.clone(),
+                                            cancel_clone.clone(),
                                         );
                                     }
                                     other => break other,
                                 }
                             };
+                            // Release plaintext credentials (`AuthCredential` implements
+                            // `ZeroizeOnDrop`) before entering `actor.run(...)` so they
+                            // are not retained in this async task across the session lifetime.
+                            drop(settings_clone);
                             match connection_result {
                                 Ok(Ok(shared_connection)) => {
                                     let channel_result = tokio::select! {
@@ -3266,6 +3272,112 @@ mod tests {
             assert!(
                 extra.is_err(),
                 "explicit RejectHostKey must not trigger a second prompt: {extra:?}"
+            );
+        });
+
+        controller.shutdown();
+    }
+
+    #[test]
+    fn leader_close_before_prompt_registration_hands_off_immediately_to_follower() {
+        let Some(server) = macsftp_test_support::SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let known_hosts_path = server
+            .fixture_dir
+            .join("runtime-leader-early-close-known-hosts");
+        let mut trust_config = HostTrustConfig::new(known_hosts_path, None);
+        trust_config.trust_prompt_timeout = Duration::from_secs(30);
+        let mut controller = RuntimeController::start(RuntimeBridgeConfig::default(), trust_config);
+        let client = controller.client();
+        let mut events = controller
+            .take_event_receiver()
+            .expect("event receiver must be available");
+
+        let settings = ConnectionSettings {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            username: server.username.clone(),
+            auth: AuthCredential::PrivateKey {
+                key_path: server.client_key_path.display().to_string(),
+                passphrase: None,
+            },
+            route: macsftp_core::ResolvedConnectionRoute::Direct,
+        };
+        let shared_pool_identity = macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(88));
+
+        // Tab A (leader) connects, Tab B (follower) joins the same pooled attempt,
+        // and Tab A closes immediately BEFORE check_server_key registers its prompt.
+        client
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id: TabId(1),
+                session_id: SessionId(1),
+                session_epoch: 1,
+                profile_id: ProfileId(88),
+                pool_identity: shared_pool_identity.clone(),
+                settings: settings.clone(),
+            }))
+            .expect("connect tab A");
+        client
+            .try_send(AppCommand::ConnectTab(ConnectCommand {
+                tab_id: TabId(2),
+                session_id: SessionId(2),
+                session_epoch: 1,
+                profile_id: ProfileId(88),
+                pool_identity: shared_pool_identity,
+                settings,
+            }))
+            .expect("connect tab B");
+        client
+            .try_send(AppCommand::CloseTab { tab_id: TabId(1) })
+            .expect("close leader tab A before prompt registration");
+
+        controller.runtime().block_on(async {
+            // Follower Tab B must receive HostKeyUnknown quickly (well below the 30s
+            // trust_prompt_timeout) without stalling on Tab A's dead prompt wait.
+            let prompt_b = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match events.recv().await {
+                        Some(AppEvent::TabConnecting { .. }) => continue,
+                        Some(AppEvent::HostKeyUnknown(prompt)) if prompt.tab_id == TabId(2) => {
+                            return prompt;
+                        }
+                        Some(AppEvent::HostKeyUnknown(prompt)) => {
+                            panic!(
+                                "dead leader tab {} must not emit HostKeyUnknown after CloseTab",
+                                prompt.tab_id.0
+                            );
+                        }
+                        Some(other) => {
+                            panic!("expected handoff HostKeyUnknown for Tab B, got {other:?}");
+                        }
+                        None => panic!("event channel closed unexpectedly"),
+                    }
+                }
+            })
+            .await
+            .expect(
+                "follower Tab B must not stall waiting for closed leader's trust prompt timeout",
+            );
+
+            assert_eq!(prompt_b.tab_id, TabId(2));
+            assert_eq!(prompt_b.session_id, SessionId(2));
+            assert_eq!(prompt_b.session_epoch, 1);
+
+            client
+                .try_send(AppCommand::AcceptHostKey(HostKeyDecisionCommand {
+                    request_id: prompt_b.request_id,
+                }))
+                .expect("accept tab B host key");
+
+            let connected = match recv_timeout(&mut events, "Tab B connected").await {
+                AppEvent::TabConnected(connected) => connected,
+                other => panic!("expected TabConnected for Tab B, got {other:?}"),
+            };
+            assert_eq!(
+                connected.scope,
+                RemoteEventScope::new(TabId(2), SessionId(2), 1)
             );
         });
 

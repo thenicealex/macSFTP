@@ -646,6 +646,7 @@ impl ConnectionManager {
         trust_config: Arc<HostTrustConfig>,
         trust_registry: Arc<TrustRegistry>,
         event_tx: flume::Sender<AppEvent>,
+        leader_cancel: CancellationToken,
     ) -> broadcast::Receiver<Result<Arc<SharedConnection>, ConnectFailure>> {
         let key = ConnectionKey::new(settings, pool_identity.clone());
         let mut pool = self
@@ -777,6 +778,7 @@ impl ConnectionManager {
                     connection_lost.clone(),
                     disconnect_cause.clone(),
                     attempt_deadline_for_task,
+                    leader_cancel,
                 )
                 .await?;
 
@@ -1063,6 +1065,7 @@ mod tests {
         ResolvedConnectionRoute, SessionId, TabId,
     };
     use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
 
     use super::{ConnectionManager, PoolEntry, compute_attempt_peer_budget, is_current_attempt};
     use crate::known_hosts::KnownHostsStore;
@@ -1131,6 +1134,7 @@ mod tests {
             trust_config,
             std::sync::Arc::new(TrustRegistry::new()),
             event_tx,
+            CancellationToken::new(),
         );
 
         let result = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
@@ -1206,6 +1210,7 @@ mod tests {
             std::sync::Arc::new(trust_config),
             std::sync::Arc::new(TrustRegistry::new()),
             event_tx,
+            CancellationToken::new(),
         );
 
         let entry = manager
@@ -1451,6 +1456,7 @@ mod tests {
             trust_config,
             trust_registry,
             event_tx,
+            CancellationToken::new(),
         );
         let connection = rx
             .recv()
@@ -1670,6 +1676,7 @@ mod tests {
             trust_config,
             trust_registry,
             event_tx,
+            CancellationToken::new(),
         );
         let connection = rx
             .recv()

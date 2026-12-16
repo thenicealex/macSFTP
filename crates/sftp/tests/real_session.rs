@@ -99,6 +99,7 @@ fn spawn_actor_with_route(
         trust_config,
         trust_registry.clone(),
         event_tx.clone(),
+        cancel.clone(),
     );
 
     let actor_cancel = cancel.clone();
@@ -515,6 +516,7 @@ async fn slow_trust_prompt_outlives_handshake_timeout() {
         Arc::new(trust_config),
         trust_registry.clone(),
         event_tx,
+        CancellationToken::new(),
     );
 
     let responder = tokio::spawn(async move {
@@ -2516,17 +2518,14 @@ async fn runtime_handles_in_flight_transfer_cancellation_and_temp_cleanup() {
         }
     }
 
-    // Now wait for terminal cancellation events
+    // Now wait for terminal cancellation events (cancelling a child file job
+    // emits `TransferSkipped` + `ResidualTempCleared`, not `TransferPlanCancelled`).
     let mut saw_skipped = false;
-    let mut saw_plan_cancelled = false;
     let mut saw_temp_cleared = false;
-    while !saw_skipped || !saw_plan_cancelled || !saw_temp_cleared {
+    while !saw_skipped || !saw_temp_cleared {
         match next_runtime_event(&mut events, "post-cancel event").await {
             AppEvent::TransferSkipped { .. } => {
                 saw_skipped = true;
-            }
-            AppEvent::TransferPlanCancelled { .. } => {
-                saw_plan_cancelled = true;
             }
             AppEvent::ResidualTempCleared { .. } => {
                 saw_temp_cleared = true;

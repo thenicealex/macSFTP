@@ -74,7 +74,6 @@ impl KnownHostsStore {
                     if entry.marker() == Some(&Marker::CertAuthority) {
                         continue;
                     }
-                    found_host = true;
                     // Compare key material only: stored entries may carry
                     // a comment, wire keys never do, and `PublicKey`'s
                     // `PartialEq` would treat that as a different key.
@@ -82,8 +81,11 @@ impl KnownHostsStore {
                     if entry.marker() == Some(&Marker::Revoked) && key_matches {
                         return HostKeyCheckResult::Mismatch;
                     }
-                    if entry.marker().is_none() && key_matches {
-                        found_matching_key = true;
+                    if entry.marker().is_none() {
+                        found_host = true;
+                        if key_matches {
+                            found_matching_key = true;
+                        }
                     }
                 }
             }
@@ -815,5 +817,27 @@ mod tests {
                 "expected_fingerprint returned a @cert-authority key even though check() skips it"
             );
         }
+    }
+
+    #[test]
+    fn standalone_revoked_entry_allows_trust_prompt_for_different_key() {
+        let revoked_key = test_key(90);
+        let replacement_key = test_key(91);
+        let content = format!("@revoked example.com {}\n", revoked_key.to_string());
+        let path = write_temp_known_hosts("standalone_revoked_new_key", &content);
+        let store = KnownHostsStore::load(&path, None);
+
+        assert_eq!(
+            store.check("example.com", 22, &revoked_key),
+            HostKeyCheckResult::Mismatch,
+            "matching revoked key must still be blocked as Mismatch"
+        );
+        assert_eq!(
+            store.check("example.com", 22, &replacement_key),
+            HostKeyCheckResult::NotFound,
+            "a standalone @revoked entry must return NotFound for a different unrevoked key"
+        );
+
+        std::fs::remove_file(path).expect("remove standalone-revoked known_hosts fixture");
     }
 }

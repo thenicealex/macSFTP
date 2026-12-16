@@ -1140,6 +1140,7 @@ mod tests {
             trust_config,
             trust_registry,
             event_tx.clone(),
+            tokio_util::sync::CancellationToken::new(),
         );
         let shared = rx
             .recv()

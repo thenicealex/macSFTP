@@ -192,6 +192,12 @@ pub(crate) struct TransferManager {
     /// directory job that removes and recreates the destination, so it must
     /// finish before any child of that plan starts.
     plan_root_jobs: HashMap<TransferPlanId, TransferId>,
+    /// Synthetic planning root job ID emitted in `TransferPlanStarted` for each
+    /// plan. Kept separately from `plan_root_jobs` so a late cancel aimed at the
+    /// synthetic root during the planning->enqueue handoff still cancels the whole
+    /// plan, while cancelling the first child file job (`jobs[0].id`) only cancels
+    /// that single child.
+    plan_cancel_roots: HashMap<TransferPlanId, TransferId>,
     /// Plans whose non-root job has started at least once. A retried root must
     /// not clear the destination again after children wrote into it.
     plan_children_started: HashSet<TransferPlanId>,
@@ -232,6 +238,7 @@ impl TransferManager {
             running_tasks: tokio::task::JoinSet::new(),
             running_task_ids: HashMap::new(),
             plan_root_jobs: HashMap::new(),
+            plan_cancel_roots: HashMap::new(),
             plan_children_started: HashSet::new(),
             retry_routes: HashMap::new(),
             idle_sessions: HashMap::new(),
@@ -438,6 +445,7 @@ impl TransferManager {
                                 route.plan_id,
                                 vec![route.job],
                                 false,
+                                None,
                                 &HashSet::new(),
                             )
                             .await;
@@ -456,6 +464,7 @@ impl TransferManager {
                                     route.plan_id,
                                     vec![route.job],
                                     false,
+                                    None,
                                     &HashSet::new(),
                                 )
                                 .await;
@@ -504,6 +513,7 @@ impl TransferManager {
                                     route.plan_id,
                                     vec![route.job],
                                     false,
+                                    None,
                                     &HashSet::new(),
                                 )
                                 .await;
@@ -797,8 +807,15 @@ impl TransferManager {
                 if planning.cancel.is_cancelled() {
                     emit_plan_cancelled(&self.event_tx, plan_id).await;
                 } else {
-                    self.enqueue(target, plan_id, jobs, true, &planning.cancelled_children)
-                        .await;
+                    self.enqueue(
+                        target,
+                        plan_id,
+                        jobs,
+                        true,
+                        Some(planning.root_job_id),
+                        &planning.cancelled_children,
+                    )
+                    .await;
                 }
             }
         }
@@ -810,6 +827,7 @@ impl TransferManager {
         plan_id: TransferPlanId,
         jobs: Vec<TransferJob>,
         record_root: bool,
+        cancel_root_job_id: Option<TransferId>,
         cancelled_children: &HashSet<TransferId>,
     ) {
         if let Some(job) = jobs.first()
@@ -827,6 +845,13 @@ impl TransferManager {
                 let facts = self.plan_facts.entry(plan_id).or_default();
                 facts.set_destination_root(destination.clone());
             }
+        }
+        if let Some(cancel_root_job_id) = cancel_root_job_id
+            && !jobs.is_empty()
+        {
+            self.plan_cancel_roots
+                .entry(plan_id)
+                .or_insert(cancel_root_job_id);
         }
         let mut skipped = Vec::new();
         for job in jobs {
@@ -856,12 +881,15 @@ impl TransferManager {
         }
     }
 
-    /// The plan a job is the root of, if this manager already knows the plan.
+    /// The plan a synthetic planning root job belongs to, if this manager
+    /// already knows the plan.
     ///
-    /// A root only shows a cancel control while its plan row still reads
-    /// "Preparing…", so a cancel aimed at a root means "cancel the plan".
+    /// A synthetic root only shows a cancel control while its plan row still
+    /// reads "Preparing…", so a cancel aimed at it means "cancel the plan".
+    /// Child file jobs (including `jobs[0]`) are not in `plan_cancel_roots`,
+    /// so cancelling a single child only cancels that child.
     fn plan_of_root(&self, transfer_id: TransferId) -> Option<TransferPlanId> {
-        self.plan_root_jobs
+        self.plan_cancel_roots
             .iter()
             .find(|(_, root_id)| **root_id == transfer_id)
             .map(|(plan_id, _)| *plan_id)
@@ -913,6 +941,7 @@ impl TransferManager {
             warn!(error = %error, "plan cancellation event dropped");
         }
         self.plan_root_jobs.remove(&plan_id);
+        self.plan_cancel_roots.remove(&plan_id);
         self.plan_children_started.remove(&plan_id);
         self.plan_facts.remove(&plan_id);
         self.cleanup_plan_if_idle(plan_id);
@@ -1054,6 +1083,7 @@ impl TransferManager {
         }
         if !has_pending && !has_running && !has_retry {
             self.plan_root_jobs.remove(&plan_id);
+            self.plan_cancel_roots.remove(&plan_id);
             self.plan_children_started.remove(&plan_id);
             self.plan_facts.remove(&plan_id);
         }
@@ -2147,6 +2177,7 @@ mod tests {
                 plan_id,
                 jobs,
                 record_root,
+                None,
                 &HashSet::new(),
             )
             .await;
@@ -2191,6 +2222,7 @@ mod tests {
             trust_config,
             trust_registry,
             event_tx,
+            CancellationToken::new(),
         );
 
         match connect_rx
@@ -2640,8 +2672,13 @@ mod tests {
         assert_eq!(manager.pending.len(), 0);
         let event = event_rx
             .try_recv()
-            .expect("the cancelled plan must be reported");
-        assert_eq!(event, AppEvent::TransferPlanCancelled { plan_id: plan_1 });
+            .expect("the cancelled queued transfer must be reported");
+        assert_eq!(
+            event,
+            AppEvent::TransferSkipped {
+                transfer_id: TransferId(100)
+            }
+        );
         // Since plan has no pending, running or retry, policy is cleaned up
         assert!(
             !manager
@@ -4109,6 +4146,7 @@ mod tests {
                 TransferPlanId(50),
                 vec![job],
                 true,
+                None,
                 &HashSet::new(),
             )
             .await;
@@ -4603,5 +4641,132 @@ mod tests {
             event_rx.try_recv(),
             Ok(AppEvent::TransferFailed(failure)) if failure.transfer_id == transfer_id
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_synthetic_root_after_planning_handoff_cancels_whole_plan() {
+        let (event_tx, event_rx) = flume::bounded(64);
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
+
+        let plan_id = TransferPlanId(941);
+        let synthetic_root_id = TransferId(9410);
+        let child_1_id = TransferId(9411);
+        let child_2_id = TransferId(9412);
+
+        manager.planning_plans.insert(
+            plan_id,
+            PlanningPlan {
+                root_job_id: synthetic_root_id,
+                cancel: CancellationToken::new(),
+                cancelled_children: HashSet::new(),
+                retry_command: dummy_start_command(),
+            },
+        );
+
+        // Planning finishes and enqueues child jobs with distinct IDs, removing
+        // `plan_id` from `planning_plans`.
+        manager
+            .handle_planning_finished(PlanningFinished {
+                plan_id,
+                outcome: PlanningOutcome::Ready {
+                    target: TransferTarget::LocalOnly,
+                    jobs: vec![
+                        dummy_job(child_1_id.0, TransferDirection::LocalCopy),
+                        dummy_job(child_2_id.0, TransferDirection::LocalCopy),
+                    ],
+                },
+            })
+            .await;
+
+        assert!(!manager.planning_plans.contains_key(&plan_id));
+        assert_eq!(manager.pending.len(), 2);
+
+        // An in-flight cancel targeting the synthetic planning root arrives
+        // right after `handle_planning_finished`.
+        manager
+            .handle_test_request(TransferManagerRequest::Cancel {
+                transfer_id: synthetic_root_id,
+                plan_id: Some(plan_id),
+            })
+            .await;
+
+        assert!(
+            manager.pending.is_empty(),
+            "cancelling the synthetic planning root after handoff must cancel all enqueued children"
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            vec![AppEvent::TransferPlanCancelled { plan_id }],
+            "cancelling the synthetic root must emit TransferPlanCancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_first_child_job_of_multi_file_plan_only_cancels_that_child() {
+        let (event_tx, event_rx) = flume::bounded(64);
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, Arc::new(AtomicU64::new(1)), cm);
+
+        let plan_id = TransferPlanId(942);
+        let synthetic_root_id = TransferId(9420);
+        let child_1_id = TransferId(9421);
+        let child_2_id = TransferId(9422);
+
+        manager.planning_plans.insert(
+            plan_id,
+            PlanningPlan {
+                root_job_id: synthetic_root_id,
+                cancel: CancellationToken::new(),
+                cancelled_children: HashSet::new(),
+                retry_command: dummy_start_command(),
+            },
+        );
+
+        manager
+            .handle_planning_finished(PlanningFinished {
+                plan_id,
+                outcome: PlanningOutcome::Ready {
+                    target: TransferTarget::LocalOnly,
+                    jobs: vec![
+                        dummy_job(child_1_id.0, TransferDirection::LocalCopy),
+                        dummy_job(child_2_id.0, TransferDirection::LocalCopy),
+                    ],
+                },
+            })
+            .await;
+
+        assert_eq!(manager.pending.len(), 2);
+
+        // Cancelling the first child file job must cancel ONLY that child, not
+        // the entire multi-file plan.
+        manager
+            .handle_test_request(TransferManagerRequest::Cancel {
+                transfer_id: child_1_id,
+                plan_id: Some(plan_id),
+            })
+            .await;
+
+        assert_eq!(
+            manager.pending.len(),
+            1,
+            "sibling child job must remain queued when only the first child is cancelled"
+        );
+        assert_eq!(manager.pending[0].job.id, child_2_id);
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        assert_eq!(
+            events,
+            vec![AppEvent::TransferSkipped {
+                transfer_id: child_1_id
+            }],
+            "cancelling a single child must emit TransferSkipped, not TransferPlanCancelled"
+        );
     }
 }
