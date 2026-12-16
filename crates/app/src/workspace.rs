@@ -1756,6 +1756,11 @@ impl Workspace {
         };
         self.open_recent_connection_for_tab(target_tab_id, recent_id, window, cx);
     }
+
+    fn pane_input_blocked(&self, cx: &App) -> bool {
+        self.top_overlay(cx)
+            .is_some_and(modals::OverlayKind::blocks_pane_input)
+    }
 }
 
 fn local_tab_title(path: &LocalPath) -> String {
@@ -1850,19 +1855,13 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|workspace, _: &NewTab, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.open_new_tab(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &CloseTab, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 if let Some(active_tab_id) = workspace
@@ -1875,38 +1874,26 @@ impl Render for Workspace {
             }))
             .on_action(
                 cx.listener(|workspace, _: &MoveTabToOppositePane, window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.move_focused_tab_to_opposite_pane(window, cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &SwapActiveTabs, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.swap_active_tabs(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &ActivateNextTab, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.activate_tab_in_direction(1, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &ActivatePrevTab, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.activate_tab_in_direction(-1, window, cx);
@@ -1933,19 +1920,13 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|workspace, _: &FocusLeftPane, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.focus_pane(PaneSlot::Left, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &FocusRightPane, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.focus_pane(PaneSlot::Right, window, cx);
@@ -1957,10 +1938,7 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|workspace, _: &RefreshPane, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.refresh_focused_pane(window, cx);
@@ -1972,49 +1950,34 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, _: &TransferSelection, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.transfer_selection_to_opposite_pane(workspace.state.focused_slot, cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &UploadSelection, _window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.upload_selection(cx);
             }))
             .on_action(cx.listener(|workspace, _: &UploadEditedFile, _window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.upload_selected_edit(cx);
             }))
             .on_action(
                 cx.listener(|workspace, _: &DownloadSelection, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.download_selection(cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &ReconnectTab, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.request_connect(window, cx);
@@ -2028,32 +1991,56 @@ impl Render for Workspace {
                 workspace.cancel_active_modal(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectNextEntry, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.move_selection(workspace.state.focused_slot, 1, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectPrevEntry, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.move_selection(workspace.state.focused_slot, -1, cx);
             }))
             .on_action(
                 cx.listener(|workspace, _: &SelectNextEntryExtend, _window, cx| {
+                    if workspace.pane_input_blocked(cx) {
+                        return;
+                    }
                     workspace.move_selection_extend(workspace.state.focused_slot, 1, cx);
                 }),
             )
             .on_action(
                 cx.listener(|workspace, _: &SelectPrevEntryExtend, _window, cx| {
+                    if workspace.pane_input_blocked(cx) {
+                        return;
+                    }
                     workspace.move_selection_extend(workspace.state.focused_slot, -1, cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &PageDown, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.page_selection(workspace.state.focused_slot, 1, cx);
             }))
             .on_action(cx.listener(|workspace, _: &PageUp, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.page_selection(workspace.state.focused_slot, -1, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectFirstEntry, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 let slot = workspace.state.focused_slot;
                 workspace.select_index(slot, 0, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectLastEntry, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 let slot = workspace.state.focused_slot;
                 let n = workspace.entry_count(slot);
                 if n > 0 {
@@ -2061,28 +2048,31 @@ impl Render for Workspace {
                 }
             }))
             .on_action(cx.listener(|workspace, _: &SelectAllEntries, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.select_all_visible(workspace.state.focused_slot, cx);
             }))
             .on_action(cx.listener(|workspace, _: &OpenSelectedEntry, window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.open_selected_entry(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &ParentDirectory, window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.go_to_parent_directory(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &NavigateBack, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.navigate_focused(HistoryOp::Back, window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &NavigateForward, window, cx| {
-                if workspace
-                    .top_overlay(cx)
-                    .is_some_and(modals::OverlayKind::blocks_pane_input)
-                {
+                if workspace.pane_input_blocked(cx) {
                     return;
                 }
                 workspace.navigate_focused(HistoryOp::Forward, window, cx);
@@ -2094,23 +2084,32 @@ impl Render for Workspace {
                 workspace.open_filter_pane(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &CopyPath, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.copy_focused_path(cx);
             }))
             .on_action(cx.listener(|workspace, _: &CopyFiles, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.copy_files(cx);
             }))
             .on_action(cx.listener(|workspace, _: &PasteFiles, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.paste_files(cx);
             }))
             .on_action(cx.listener(|workspace, _: &ShowInFinder, _window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.reveal_local_selection(cx);
             }))
             .on_action(cx.listener(
                 |workspace, action: &OpenWithApplicationContextAction, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.open_local_path_with_application(
@@ -2122,10 +2121,7 @@ impl Render for Workspace {
             ))
             .on_action(cx.listener(
                 |workspace, action: &OpenWithOtherContextAction, window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.open_local_path_with_other(action.file_path.clone(), window, cx);
@@ -2148,10 +2144,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, action: &MoveTabContextAction, window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.move_tab_to_slot(
@@ -2164,10 +2157,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, action: &SwitchTabToLocalAction, window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     let tab_id = TabId(action.tab_id);
@@ -2184,10 +2174,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, action: &NewTabInSlotAction, window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.open_new_tab_in(action.slot, window, cx);
@@ -2195,30 +2182,33 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, action: &CloseTabContextAction, window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.close_tab_by_id(TabId(action.tab_id), window, cx);
                 }),
             )
             .on_action(cx.listener(|workspace, _: &DeleteSelection, window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.request_delete_selection(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &RenameEntry, window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.begin_rename_selection(window, cx);
             }))
             .on_action(cx.listener(|workspace, _: &NewFolder, window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
                 workspace.begin_new_folder(window, cx);
             }))
             .on_action(
                 cx.listener(|workspace, _: &ToggleHiddenFiles, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.toggle_hidden_files(cx);
@@ -2230,10 +2220,7 @@ impl Render for Workspace {
             // header is where the active sort shows (§12.2, §12.3).
             .on_action(
                 cx.listener(|workspace, _: &SortByNameAscending, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.set_sort(FileSortField::Name, SortDirection::Ascending, cx);
@@ -2241,10 +2228,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, _: &SortByNameDescending, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.set_sort(FileSortField::Name, SortDirection::Descending, cx);
@@ -2252,10 +2236,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, _: &SortBySizeAscending, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.set_sort(FileSortField::Size, SortDirection::Ascending, cx);
@@ -2263,10 +2244,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, _: &SortBySizeDescending, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.set_sort(FileSortField::Size, SortDirection::Descending, cx);
@@ -2274,10 +2252,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, _: &SortByDateModifiedAscending, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.set_sort(FileSortField::ModifiedAt, SortDirection::Ascending, cx);
@@ -2285,10 +2260,7 @@ impl Render for Workspace {
             )
             .on_action(
                 cx.listener(|workspace, _: &SortByDateModifiedDescending, _window, cx| {
-                    if workspace
-                        .top_overlay(cx)
-                        .is_some_and(modals::OverlayKind::blocks_pane_input)
-                    {
+                    if workspace.pane_input_blocked(cx) {
                         return;
                     }
                     workspace.set_sort(FileSortField::ModifiedAt, SortDirection::Descending, cx);

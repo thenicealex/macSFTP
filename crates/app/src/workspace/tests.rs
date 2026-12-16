@@ -16025,8 +16025,9 @@ fn overlay_precedence_matches_visual_z_order_for_modals_above_settings_and_conne
 #[gpui_kit::test]
 fn pane_shortcuts_are_blocked_when_overlay_blocks_pane_input(cx: &mut TestAppContext) {
     use crate::app_actions::{
-        DownloadSelection, NavigateForward, ReconnectTab, RefreshPane,
-        SortByDateModifiedDescending, SortByNameDescending, SortBySizeDescending,
+        CopyFiles, CopyPath, DeleteSelection, DownloadSelection, NavigateForward, NewFolder,
+        OpenSelectedEntry, ParentDirectory, PasteFiles, ReconnectTab, RefreshPane, RenameEntry,
+        SelectNextEntry, SortByDateModifiedDescending, SortByNameDescending, SortBySizeDescending,
         TransferSelection, UploadEditedFile, UploadSelection,
     };
 
@@ -16039,23 +16040,38 @@ fn pane_shortcuts_are_blocked_when_overlay_blocks_pane_input(cx: &mut TestAppCon
         std::env::temp_dir().join(format!("macsftp-shortcut-gate-b-{}", std::process::id()));
     std::fs::create_dir_all(&dir_a).expect("create dir_a");
     std::fs::create_dir_all(&dir_b).expect("create dir_b");
+    let sub_dir = dir_b.join("a-subdir");
+    std::fs::create_dir_all(&sub_dir).expect("create a-subdir");
     let file_b = dir_b.join("sample.txt");
     std::fs::write(&file_b, b"hello").expect("write sample.txt");
 
     let path_a = LocalPath::new(dir_a.to_string_lossy().as_ref());
     let path_b = LocalPath::new(dir_b.to_string_lossy().as_ref());
 
-    // Populate navigation history (dir_a -> dir_b), select an entry, and open SettingsSurface.
-    cx.update(|window, cx| {
+    // Populate navigation history (dir_a -> dir_b), disable confirm_delete so an
+    // unguarded DeleteSelection would immediately delete on disk, select the first
+    // entry (a-subdir), and open SettingsSurface.
+    let initial_selection = cx.update(|window, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "sentinel-clipboard".to_string(),
+        ));
         workspace.update(cx, |workspace, cx| {
+            workspace.set_confirm_delete_setting(false, cx);
             let tab_id = workspace.left_tab().expect("left tab").id;
             workspace.navigate_tab_local(tab_id, path_a.clone(), HistoryOp::Push, window, cx);
             workspace.navigate_tab_local(tab_id, path_b.clone(), HistoryOp::Push, window, cx);
             workspace.select_index(PaneSlot::Left, 0, cx);
+            let selected = workspace
+                .left_tab()
+                .expect("left tab")
+                .selection
+                .selected_paths
+                .clone();
             workspace.surface = WorkspaceSurface::Settings;
             workspace.workspace_focus.focus(window, cx);
             cx.notify();
-        });
+            selected
+        })
     });
     cx.run_until_parked();
 
@@ -16075,6 +16091,15 @@ fn pane_shortcuts_are_blocked_when_overlay_blocks_pane_input(cx: &mut TestAppCon
     cx.dispatch_action(SortByNameDescending);
     cx.dispatch_action(SortBySizeDescending);
     cx.dispatch_action(SortByDateModifiedDescending);
+    cx.dispatch_action(DeleteSelection);
+    cx.dispatch_action(RenameEntry);
+    cx.dispatch_action(NewFolder);
+    cx.dispatch_action(OpenSelectedEntry);
+    cx.dispatch_action(ParentDirectory);
+    cx.dispatch_action(CopyPath);
+    cx.dispatch_action(SelectNextEntry);
+    cx.dispatch_action(CopyFiles);
+    cx.dispatch_action(PasteFiles);
     cx.run_until_parked();
 
     workspace.read_with(&cx, |workspace, _cx| {
@@ -16096,13 +16121,54 @@ fn pane_shortcuts_are_blocked_when_overlay_blocks_pane_input(cx: &mut TestAppCon
         assert_eq!(
             tab.local().and_then(|local| local.path.as_ref()),
             Some(&path_b),
-            "NavigateBack / NavigateForward must be blocked behind SettingsSurface"
+            "NavigateBack / NavigateForward / OpenSelectedEntry / ParentDirectory must be blocked behind SettingsSurface"
+        );
+        assert_eq!(
+            tab.selection.selected_paths, initial_selection,
+            "SelectNextEntry must be blocked behind SettingsSurface"
+        );
+        assert!(
+            workspace.modal_inputs.inline_edit.is_none(),
+            "RenameEntry / NewFolder must not open hidden inline_edit behind SettingsSurface"
+        );
+        assert!(
+            workspace.modal_inputs.delete_confirm.is_none(),
+            "DeleteSelection must not open delete confirmation behind SettingsSurface"
+        );
+        assert!(
+            workspace.file_clipboard.is_empty(),
+            "CopyFiles must be blocked behind SettingsSurface"
         );
     });
+    assert!(
+        sub_dir.exists() && file_b.exists(),
+        "DeleteSelection must not delete files behind SettingsSurface even with confirm_delete == false"
+    );
+    let clipboard_text = cx.update(|_window, cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text().map(|s| s.to_string()))
+    });
+    assert_eq!(
+        clipboard_text.as_deref(),
+        Some("sentinel-clipboard"),
+        "CopyPath must not overwrite clipboard behind SettingsSurface"
+    );
     assert!(
         channels.command_rx.try_recv().is_err(),
         "pane shortcuts behind SettingsSurface must not emit runtime commands"
     );
+
+    // Escape (CancelActiveModal) must still close SettingsSurface because no hidden
+    // inline_edit was created to swallow it.
+    cx.dispatch_action(CancelActiveModal);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _cx| {
+        assert_eq!(
+            workspace.surface,
+            WorkspaceSurface::Files,
+            "CancelActiveModal must still close SettingsSurface"
+        );
+    });
 
     std::fs::remove_dir_all(&dir_a).expect("remove dir_a");
     std::fs::remove_dir_all(&dir_b).expect("remove dir_b");
