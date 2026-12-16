@@ -251,41 +251,56 @@ impl RemoteSessionActor {
                 next_transfer_id,
                 cancel,
                 responder,
-            } => match open_transfer_sftp(&self.shared_connection.handle).await {
-                Ok(planning_sftp) => {
-                    let event_tx = self.event_tx.clone();
-                    let source_connection_key = self.shared_connection.connection_key.clone();
-                    std::mem::drop(tokio::spawn(async move {
-                        let jobs = plan_remote_download(
-                            planning_sftp,
-                            *command,
-                            plan_id,
-                            created_at,
-                            next_transfer_id,
-                            event_tx,
-                            cancel,
-                            Some(source_connection_key),
-                        )
-                        .await;
-                        if responder.send(jobs).is_err() {
-                            warn!("remote transfer planning result was not received");
+            } => {
+                let shared_connection = self.shared_connection.clone();
+                let event_tx = self.event_tx.clone();
+                let (_active_at_start, channel_lease) =
+                    shared_connection.reserve_transfer_channel();
+                std::mem::drop(tokio::spawn(async move {
+                    let _channel_lease = channel_lease;
+                    let open_result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            if responder.send(None).is_err() {
+                                warn!("cancelled remote transfer planning result was not received");
+                            }
+                            return;
                         }
-                    }));
-                }
-                Err(error) => {
-                    if self
-                        .event_tx
-                        .send_async(AppEvent::TransferPlanFailed { plan_id, error })
-                        .await
-                        .is_err()
-                    {
-                        return;
+                        result = open_transfer_sftp(&shared_connection.handle) => result,
+                    };
+                    match open_result {
+                        Ok(planning_sftp) => {
+                            let source_connection_key = shared_connection.connection_key.clone();
+                            let jobs = plan_remote_download(
+                                planning_sftp,
+                                *command,
+                                plan_id,
+                                created_at,
+                                next_transfer_id,
+                                event_tx,
+                                cancel,
+                                Some(source_connection_key),
+                            )
+                            .await;
+                            if responder.send(jobs).is_err() {
+                                warn!("remote transfer planning result was not received");
+                            }
+                        }
+                        Err(error) => {
+                            if event_tx
+                                .send_async(AppEvent::TransferPlanFailed { plan_id, error })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            if responder.send(None).is_err() {
+                                warn!("remote download planning failure was not received");
+                            }
+                        }
                     }
-                    if responder.send(None).is_err() {
-                        warn!("remote download planning failure was not received");
-                    }
-                }
-            },
+                }));
+            }
             RemoteSessionRequest::RemoveRemoteTempFile { transfer_id, path } => {
                 if !macsftp_core::is_valid_residual_temp_path(path.as_str()) {
                     warn!(
@@ -1183,5 +1198,158 @@ mod tests {
             0,
             "aborting RemoteSessionActor::run must release browsing channel via RAII"
         );
+    }
+
+    #[tokio::test]
+    async fn plan_remote_download_accounts_channel_and_does_not_block_actor() {
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        let Some(server) = macsftp_test_support::SshTestServer::spawn() else {
+            eprintln!("skipping test: sshd not available");
+            return;
+        };
+        let remote_file = server.fixture_dir.join("m3-plan-test.txt");
+        std::fs::write(&remote_file, b"planning test").expect("write remote file");
+
+        let manager = Arc::new(crate::pool::ConnectionManager::new());
+        let known_hosts_path = server.fixture_dir.join("m3-plan-known-hosts");
+        std::fs::write(
+            &known_hosts_path,
+            format!("[127.0.0.1]:{} {}\n", server.port, server.host_public_key),
+        )
+        .expect("write known_hosts");
+        let known_hosts = Arc::new(Mutex::new(crate::known_hosts::KnownHostsStore::load(
+            &known_hosts_path,
+            None,
+        )));
+        let trust_config = Arc::new(HostTrustConfig::new(known_hosts_path, None));
+        let trust_registry = Arc::new(crate::trust::TrustRegistry::new());
+        // Capacity 1 so we can deterministically pause plan_remote_download while it holds its channel.
+        let (event_tx, event_rx) = flume::bounded(1);
+        let settings = macsftp_core::ConnectionSettings {
+            host: "127.0.0.1".to_string(),
+            port: server.port,
+            username: server.username.clone(),
+            auth: macsftp_core::AuthCredential::PrivateKey {
+                key_path: server.client_key_path.display().to_string(),
+                passphrase: None,
+            },
+            route: macsftp_core::ResolvedConnectionRoute::Direct,
+        };
+        let scope = RemoteEventScope::new(TabId(1), SessionId(1), 1);
+        let mut rx = manager.get_or_connect(
+            &settings,
+            &macsftp_core::ConnectionPoolIdentity::Ephemeral(SessionId(93)),
+            &scope,
+            known_hosts,
+            trust_config,
+            trust_registry,
+            event_tx.clone(),
+            CancellationToken::new(),
+        );
+        let shared = rx
+            .recv()
+            .await
+            .expect("broadcast")
+            .expect("connect to test sshd");
+        let sftp = open_transfer_sftp(&shared.handle)
+            .await
+            .expect("open browsing sftp");
+
+        let actor = RemoteSessionActor::new(
+            TabId(1),
+            SessionId(1),
+            1,
+            shared.clone(),
+            sftp,
+            event_tx.clone(),
+        );
+        let (req_tx, req_rx) = flume::bounded(8);
+        let cancel = CancellationToken::new();
+        let actor_handle = tokio::spawn(actor.run(cancel.clone(), req_rx));
+
+        // Drain TabConnected.
+        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv_async())
+            .await
+            .expect("actor should emit TabConnected")
+            .expect("event channel open");
+        assert!(matches!(event, AppEvent::TabConnected(_)));
+        assert_eq!(shared.active_transfer_channels(), 0);
+
+        // Fill the capacity-1 event channel so plan_remote_download blocks trying to emit discovery.
+        event_tx
+            .send_async(AppEvent::TransferSkipped {
+                transfer_id: macsftp_core::TransferId(9999),
+            })
+            .await
+            .expect("fill event channel");
+
+        let (plan_tx, plan_rx) = oneshot::channel();
+        let command = StartTransferCommand {
+            tab_id: TabId(1),
+            session_epoch: 1,
+            profile_id: macsftp_core::ProfileId(1),
+            remote_connection_key: None,
+            destination_remote: None,
+            direction: macsftp_core::TransferDirection::Download,
+            sources: vec![macsftp_core::TransferEndpoint::Remote(RemotePath::new(
+                remote_file.display().to_string(),
+            ))],
+            destination: macsftp_core::TransferEndpoint::Local(macsftp_core::LocalPath::new(
+                server.fixture_dir.display().to_string(),
+            )),
+            metadata_policy: macsftp_core::MetadataPolicy::default(),
+            conflict_policy: macsftp_core::ConflictPolicy::OverwriteAll,
+        };
+        req_tx
+            .send_async(RemoteSessionRequest::PlanRemoteDownload {
+                command: Box::new(command),
+                plan_id: TransferPlanId(77),
+                created_at: Timestamp::from_secs_since_epoch(1),
+                next_transfer_id: Arc::new(AtomicU64::new(10)),
+                cancel: CancellationToken::new(),
+                responder: plan_tx,
+            })
+            .await
+            .expect("send PlanRemoteDownload");
+
+        // Ensure the actor has processed PlanRemoteDownload and is still responsive.
+        let (conn_tx, conn_rx) = oneshot::channel();
+        req_tx
+            .send_async(RemoteSessionRequest::AcquireTransferConnection { responder: conn_tx })
+            .await
+            .expect("send AcquireTransferConnection");
+        let _conn = tokio::time::timeout(Duration::from_secs(5), conn_rx)
+            .await
+            .expect("actor should respond to AcquireTransferConnection")
+            .expect("responder ok");
+
+        assert_eq!(
+            shared.active_transfer_channels(),
+            1,
+            "planning channel must be accounted in SharedConnection::channels while planning is in flight"
+        );
+
+        // Drain events so planning completes.
+        let drain = tokio::spawn(async move { while event_rx.recv_async().await.is_ok() {} });
+        let planned = tokio::time::timeout(Duration::from_secs(5), plan_rx)
+            .await
+            .expect("planning should finish once events drain")
+            .expect("plan responder ok");
+        assert!(planned.is_some(), "planning should return jobs");
+
+        // Wait briefly for the spawned planning task to drop its channel lease.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while shared.active_transfer_channels() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("planning channel lease must be released when planning completes");
+
+        cancel.cancel();
+        let _ = actor_handle.await;
+        drain.abort();
     }
 }

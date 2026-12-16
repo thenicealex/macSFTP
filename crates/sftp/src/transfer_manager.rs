@@ -159,6 +159,10 @@ struct CompletedTransfer {
     /// Set when the job finished cleanly and its session(s) can serve later
     /// jobs of the same plan.
     reusable_sessions: Vec<PooledTransferSession>,
+    /// Set when a plan root directory conflict was resolved with `Rename`,
+    /// carrying `(old_root, new_root)` so queued children can be rewritten
+    /// before any of them start.
+    renamed_root: Option<(TransferEndpoint, TransferEndpoint)>,
 }
 
 struct RetryRoute {
@@ -382,6 +386,7 @@ impl TransferManager {
                     auto_requeue: None,
                     trimmed_channel_cap: None,
                     reusable_sessions: Vec::new(),
+                    renamed_root: None,
                 });
             }
         }
@@ -970,11 +975,34 @@ impl TransferManager {
         if let Some(queued) = completed.auto_requeue {
             self.push_pending(queued);
         }
+        if let (Some(plan_id), Some((old_root, new_root))) =
+            (completed_plan_id, completed.renamed_root)
+        {
+            self.rewrite_pending_plan_destinations(plan_id, &old_root, &new_root);
+        }
         if let Some(plan_id) = completed_plan_id {
             for session in completed.reusable_sessions {
                 self.return_idle_session(plan_id, session);
             }
             self.cleanup_plan_if_idle(plan_id);
+        }
+    }
+
+    fn rewrite_pending_plan_destinations(
+        &mut self,
+        plan_id: TransferPlanId,
+        old_root: &TransferEndpoint,
+        new_root: &TransferEndpoint,
+    ) {
+        for queued in &mut self.pending {
+            if queued.plan_id != plan_id {
+                continue;
+            }
+            if let Some(rewritten) =
+                rewrite_destination_prefix(&queued.job.destination, old_root, new_root)
+            {
+                queued.job.destination = rewritten;
+            }
         }
     }
 
@@ -1480,17 +1508,25 @@ impl TransferManager {
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
                                     reusable_sessions: Vec::new(),
+                                    renamed_root: None,
                                 }
                             }
-                            TransferJobOutcome::Completed | TransferJobOutcome::Skipped { .. } => {
-                                CompletedTransfer {
-                                    transfer_id,
-                                    retry_route: None,
-                                    auto_requeue: None,
-                                    trimmed_channel_cap: None,
-                                    reusable_sessions: Vec::new(),
-                                }
-                            }
+                            TransferJobOutcome::Completed { renamed_root } => CompletedTransfer {
+                                transfer_id,
+                                retry_route: None,
+                                auto_requeue: None,
+                                trimmed_channel_cap: None,
+                                reusable_sessions: Vec::new(),
+                                renamed_root,
+                            },
+                            TransferJobOutcome::Skipped { .. } => CompletedTransfer {
+                                transfer_id,
+                                retry_route: None,
+                                auto_requeue: None,
+                                trimmed_channel_cap: None,
+                                reusable_sessions: Vec::new(),
+                                renamed_root: None,
+                            },
                         }
                     });
                 }
@@ -1519,8 +1555,12 @@ impl TransferManager {
                         // a job.
                         let transfer_session = match idle_session {
                             Some(session) => session,
-                            None => match open_transfer_session(&connection.handle, job.direction)
-                                .await
+                            None => match open_transfer_session(
+                                &connection.handle,
+                                job.direction,
+                                &cancel,
+                            )
+                            .await
                             {
                                 Ok((session, single_channel_only)) => {
                                     if single_channel_only {
@@ -1529,6 +1569,26 @@ impl TransferManager {
                                         );
                                     }
                                     Arc::new(TransferSessionSlot::with_facts(session, facts))
+                                }
+                                Err(error) if error.code == ErrorCode::Cancelled => {
+                                    std::mem::drop(channel_lease);
+                                    if let Err(send_error) = event_tx
+                                        .send_async(AppEvent::TransferSkipped { transfer_id })
+                                        .await
+                                    {
+                                        warn!(
+                                            error = %send_error,
+                                            "cancelled transfer open event dropped"
+                                        );
+                                    }
+                                    return CompletedTransfer {
+                                        transfer_id,
+                                        retry_route: None,
+                                        auto_requeue: None,
+                                        trimmed_channel_cap: None,
+                                        reusable_sessions: Vec::new(),
+                                        renamed_root: None,
+                                    };
                                 }
                                 Err(error) => {
                                     std::mem::drop(channel_lease);
@@ -1573,7 +1633,7 @@ impl TransferManager {
                                 )
                                 .await
                             }
-                            TransferJobOutcome::Completed => {
+                            TransferJobOutcome::Completed { renamed_root } => {
                                 connection.record_transfer_success();
                                 let pooled = PooledTransferSession::new(
                                     transfer_session,
@@ -1585,6 +1645,7 @@ impl TransferManager {
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
                                     reusable_sessions: vec![pooled],
+                                    renamed_root,
                                 }
                             }
                             TransferJobOutcome::Skipped { reusable_session } => {
@@ -1604,6 +1665,7 @@ impl TransferManager {
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
                                     reusable_sessions,
+                                    renamed_root: None,
                                 }
                             }
                         }
@@ -1690,6 +1752,7 @@ impl TransferManager {
                             None => match open_transfer_session(
                                 &source.handle,
                                 TransferDirection::Download,
+                                &cancel,
                             )
                             .await
                             {
@@ -1703,6 +1766,28 @@ impl TransferManager {
                                         session,
                                         PlanTransferFacts::default(),
                                     ))
+                                }
+                                Err(error) if error.code == ErrorCode::Cancelled => {
+                                    std::mem::drop(idle_dest_slot);
+                                    std::mem::drop(source_lease);
+                                    std::mem::drop(dest_lease);
+                                    if let Err(send_error) = event_tx
+                                        .send_async(AppEvent::TransferSkipped { transfer_id })
+                                        .await
+                                    {
+                                        warn!(
+                                            error = %send_error,
+                                            "cancelled dual-remote source open event dropped"
+                                        );
+                                    }
+                                    return CompletedTransfer {
+                                        transfer_id,
+                                        retry_route: None,
+                                        auto_requeue: None,
+                                        trimmed_channel_cap: None,
+                                        reusable_sessions: Vec::new(),
+                                        renamed_root: None,
+                                    };
                                 }
                                 Err(error) => {
                                     std::mem::drop(idle_dest_slot);
@@ -1729,6 +1814,7 @@ impl TransferManager {
                             None => match open_transfer_session(
                                 &destination.handle,
                                 TransferDirection::Upload,
+                                &cancel,
                             )
                             .await
                             {
@@ -1739,6 +1825,28 @@ impl TransferManager {
                                         );
                                     }
                                     Arc::new(TransferSessionSlot::with_facts(session, facts))
+                                }
+                                Err(error) if error.code == ErrorCode::Cancelled => {
+                                    std::mem::drop(source_session);
+                                    std::mem::drop(source_lease);
+                                    std::mem::drop(dest_lease);
+                                    if let Err(send_error) = event_tx
+                                        .send_async(AppEvent::TransferSkipped { transfer_id })
+                                        .await
+                                    {
+                                        warn!(
+                                            error = %send_error,
+                                            "cancelled dual-remote destination open event dropped"
+                                        );
+                                    }
+                                    return CompletedTransfer {
+                                        transfer_id,
+                                        retry_route: None,
+                                        auto_requeue: None,
+                                        trimmed_channel_cap: None,
+                                        reusable_sessions: Vec::new(),
+                                        renamed_root: None,
+                                    };
                                 }
                                 Err(error) => {
                                     std::mem::drop(source_session);
@@ -1792,7 +1900,7 @@ impl TransferManager {
                                 )
                                 .await
                             }
-                            TransferJobOutcome::Completed => {
+                            TransferJobOutcome::Completed { renamed_root } => {
                                 source.record_transfer_success();
                                 if !same_connection {
                                     destination.record_transfer_success();
@@ -1812,6 +1920,7 @@ impl TransferManager {
                                             dest_lease.into_idle(),
                                         ),
                                     ],
+                                    renamed_root,
                                 }
                             }
                             TransferJobOutcome::Skipped { reusable_session } => {
@@ -1839,6 +1948,7 @@ impl TransferManager {
                                     auto_requeue: None,
                                     trimmed_channel_cap: None,
                                     reusable_sessions,
+                                    renamed_root: None,
                                 }
                             }
                         }
@@ -1846,6 +1956,52 @@ impl TransferManager {
                 }
             }
         }
+    }
+}
+
+fn rewrite_destination_prefix(
+    destination: &TransferEndpoint,
+    old_root: &TransferEndpoint,
+    new_root: &TransferEndpoint,
+) -> Option<TransferEndpoint> {
+    match (destination, old_root, new_root) {
+        (
+            TransferEndpoint::Local(dest),
+            TransferEndpoint::Local(old),
+            TransferEndpoint::Local(new),
+        ) => {
+            let relative = std::path::Path::new(dest.as_str())
+                .strip_prefix(std::path::Path::new(old.as_str()))
+                .ok()?;
+            let rewritten = if relative.as_os_str().is_empty() {
+                std::path::PathBuf::from(new.as_str())
+            } else {
+                std::path::Path::new(new.as_str()).join(relative)
+            };
+            Some(TransferEndpoint::Local(macsftp_core::LocalPath::new(
+                rewritten.to_string_lossy().into_owned(),
+            )))
+        }
+        (
+            TransferEndpoint::Remote(dest),
+            TransferEndpoint::Remote(old),
+            TransferEndpoint::Remote(new),
+        ) => {
+            let dest_str = dest.as_str().trim_end_matches('/');
+            let old_str = old.as_str().trim_end_matches('/');
+            let new_str = new.as_str().trim_end_matches('/');
+            if dest_str == old_str {
+                return Some(TransferEndpoint::Remote(new.clone()));
+            }
+            let suffix = dest_str.strip_prefix(old_str)?;
+            if !suffix.starts_with('/') {
+                return None;
+            }
+            Some(TransferEndpoint::Remote(macsftp_core::RemotePath::new(
+                format!("{new_str}{suffix}"),
+            )))
+        }
+        _ => None,
     }
 }
 
@@ -1900,6 +2056,7 @@ async fn finish_failed_transfer(
             }),
             trimmed_channel_cap: reduced.or(Some(current_cap)),
             reusable_sessions: Vec::new(),
+            renamed_root: None,
         };
     }
 
@@ -1927,6 +2084,7 @@ async fn finish_failed_transfer(
         auto_requeue: None,
         trimmed_channel_cap: reduced,
         reusable_sessions: Vec::new(),
+        renamed_root: None,
     }
 }
 
@@ -2008,6 +2166,7 @@ async fn finish_failed_dual_transfer(
             }),
             trimmed_channel_cap: reduced.or(Some(source_cap.min(dest_cap))),
             reusable_sessions: Vec::new(),
+            renamed_root: None,
         };
     }
 
@@ -2037,6 +2196,7 @@ async fn finish_failed_dual_transfer(
         auto_requeue: None,
         trimmed_channel_cap: reduced,
         reusable_sessions: Vec::new(),
+        renamed_root: None,
     }
 }
 
@@ -2480,6 +2640,7 @@ mod tests {
             auto_requeue: None,
             trimmed_channel_cap: None,
             reusable_sessions: Vec::new(),
+            renamed_root: None,
         });
 
         assert!(!manager.running.contains_key(&TransferId(1)));
@@ -2500,6 +2661,7 @@ mod tests {
             auto_requeue: None,
             trimmed_channel_cap: None,
             reusable_sessions: Vec::new(),
+            renamed_root: None,
         });
 
         assert!(!manager.running.contains_key(&TransferId(2)));
@@ -2559,6 +2721,7 @@ mod tests {
             auto_requeue: None,
             trimmed_channel_cap: None,
             reusable_sessions: Vec::new(),
+            renamed_root: None,
         });
 
         assert!(!manager.running.contains_key(&TransferId(1)));
@@ -3002,9 +3165,13 @@ mod tests {
         let cm = Arc::new(ConnectionManager::new());
         let mut manager = TransferManager::new_for_test(event_tx, next_conflict_id, cm);
 
-        let (upload, _) = open_transfer_session(&connection.handle, TransferDirection::Upload)
-            .await
-            .expect("upload session should open against the test server");
+        let (upload, _) = open_transfer_session(
+            &connection.handle,
+            TransferDirection::Upload,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("upload session should open against the test server");
         let slot = Arc::new(TransferSessionSlot::new(upload));
         let (_, lease) = connection.reserve_transfer_channel();
         let session = PooledTransferSession::new(slot.clone(), lease.into_idle());
@@ -3290,17 +3457,25 @@ mod tests {
 
         // Idle sessions for the plan are cleared when channel cap is reduced.
         let s1_slot = Arc::new(TransferSessionSlot::new(
-            open_transfer_session(&connection.handle, TransferDirection::Upload)
-                .await
-                .expect("open s1")
-                .0,
+            open_transfer_session(
+                &connection.handle,
+                TransferDirection::Upload,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("open s1")
+            .0,
         ));
         let (_, s1_lease) = connection.reserve_transfer_channel();
         let s2_slot = Arc::new(TransferSessionSlot::new(
-            open_transfer_session(&connection.handle, TransferDirection::Upload)
-                .await
-                .expect("open s2")
-                .0,
+            open_transfer_session(
+                &connection.handle,
+                TransferDirection::Upload,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("open s2")
+            .0,
         ));
         let (_, s2_lease) = connection.reserve_transfer_channel();
         manager.return_idle_session(
@@ -3335,6 +3510,7 @@ mod tests {
             auto_requeue: None,
             trimmed_channel_cap: Some(1),
             reusable_sessions: Vec::new(),
+            renamed_root: None,
         });
         assert_eq!(
             manager
@@ -4247,9 +4423,13 @@ mod tests {
         let plan_b = TransferPlanId(102);
 
         // Plan A caches 1 idle upload session (browsing=1 + idle=1 == ceiling=2).
-        let (upload, _) = open_transfer_session(&connection.handle, TransferDirection::Upload)
-            .await
-            .expect("open upload session");
+        let (upload, _) = open_transfer_session(
+            &connection.handle,
+            TransferDirection::Upload,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("open upload session");
         let (_, lease) = connection.reserve_transfer_channel();
         manager.return_idle_session(
             plan_a,
@@ -4311,9 +4491,13 @@ mod tests {
         );
 
         // A plan with only a retry_route (no pending/running) must release its idle sessions.
-        let (upload2, _) = open_transfer_session(&connection.handle, TransferDirection::Upload)
-            .await
-            .expect("open second upload session");
+        let (upload2, _) = open_transfer_session(
+            &connection.handle,
+            TransferDirection::Upload,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("open second upload session");
         let (_, lease2) = connection.reserve_transfer_channel();
         manager.return_idle_session(
             plan_a,
@@ -4767,6 +4951,160 @@ mod tests {
                 transfer_id: child_1_id
             }],
             "cancelling a single child must emit TransferSkipped, not TransferPlanCancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn renaming_conflicting_local_copy_root_updates_facts_and_rewrites_children() {
+        let unique = std::env::temp_dir().join(format!(
+            "macsftp-m5-root-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let src_dir = unique.join("src").join("project");
+        let src_sub = src_dir.join("sub");
+        std::fs::create_dir_all(&src_sub).expect("create source tree");
+        std::fs::write(src_dir.join("child.txt"), b"hello child").expect("write child.txt");
+        std::fs::write(src_sub.join("nested.txt"), b"hello nested").expect("write nested.txt");
+
+        let dest_parent = unique.join("dest");
+        std::fs::create_dir_all(&dest_parent).expect("create dest parent");
+        // Conflicting regular file at the root directory destination so directories_can_merge is false.
+        let dest_root = dest_parent.join("project");
+        std::fs::write(&dest_root, b"existing file").expect("write conflicting file");
+
+        let (event_tx, event_rx) = flume::bounded(64);
+        let next_conflict_id = Arc::new(AtomicU64::new(1));
+        let cm = Arc::new(ConnectionManager::new());
+        let mut manager = TransferManager::new_for_test(event_tx, next_conflict_id, cm);
+
+        let plan_id = TransferPlanId(505);
+        let make_local_job = |id: u64, src: &std::path::Path, dst: &std::path::Path| TransferJob {
+            id: TransferId(id),
+            direction: TransferDirection::LocalCopy,
+            source: TransferEndpoint::Local(LocalPath::new(src.display().to_string())),
+            destination: TransferEndpoint::Local(LocalPath::new(dst.display().to_string())),
+            state: TransferState::Queued,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::RenameAll(
+                macsftp_core::RenameStrategy::AppendCopySuffix,
+            ),
+            warnings: Vec::new(),
+            created_at: Timestamp::from_secs_since_epoch(1),
+        };
+
+        let jobs = vec![
+            make_local_job(1, &src_dir, &dest_root),
+            make_local_job(2, &src_dir.join("child.txt"), &dest_root.join("child.txt")),
+            make_local_job(3, &src_sub, &dest_root.join("sub")),
+            make_local_job(
+                4,
+                &src_sub.join("nested.txt"),
+                &dest_root.join("sub").join("nested.txt"),
+            ),
+        ];
+
+        manager
+            .enqueue(
+                TransferTarget::LocalOnly,
+                plan_id,
+                jobs,
+                true,
+                None,
+                &HashSet::new(),
+            )
+            .await;
+        manager.start_queued().await;
+
+        let (req_tx, req_rx) = flume::bounded(8);
+        let manager_task = tokio::spawn(manager.run(req_rx));
+
+        // Wait for all 4 jobs to reach a terminal event.
+        let mut completed = 0usize;
+        let mut failed = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while completed + failed.len() < 4 {
+                match event_rx.recv_async().await.expect("event channel open") {
+                    AppEvent::TransferCompleted { .. } => completed += 1,
+                    AppEvent::TransferFailed(failure) => failed.push(failure),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("all 4 jobs should reach terminal state");
+
+        std::mem::drop(req_tx);
+        let _ = manager_task.await;
+
+        assert!(
+            failed.is_empty(),
+            "no job in renamed root plan should fail: {failed:?}"
+        );
+        assert_eq!(completed, 4, "all 4 jobs should complete");
+        assert_eq!(
+            std::fs::read(&dest_root).expect("original conflicting file preserved"),
+            b"existing file"
+        );
+        let renamed_root = dest_parent.join("project (copy)");
+        assert_eq!(
+            std::fs::read(renamed_root.join("child.txt")).expect("renamed child.txt"),
+            b"hello child"
+        );
+        assert_eq!(
+            std::fs::read(renamed_root.join("sub").join("nested.txt")).expect("renamed nested.txt"),
+            b"hello nested"
+        );
+
+        let _ = std::fs::remove_dir_all(&unique);
+    }
+
+    #[test]
+    fn rewrite_destination_prefix_is_component_aware() {
+        let old_local = TransferEndpoint::Local(LocalPath::new("/tmp/dest/project"));
+        let new_local = TransferEndpoint::Local(LocalPath::new("/tmp/dest/project (copy)"));
+        assert_eq!(
+            rewrite_destination_prefix(
+                &TransferEndpoint::Local(LocalPath::new("/tmp/dest/project/a/b.txt")),
+                &old_local,
+                &new_local,
+            ),
+            Some(TransferEndpoint::Local(LocalPath::new(
+                "/tmp/dest/project (copy)/a/b.txt"
+            )))
+        );
+        assert_eq!(
+            rewrite_destination_prefix(
+                &TransferEndpoint::Local(LocalPath::new("/tmp/dest/project2/a.txt")),
+                &old_local,
+                &new_local,
+            ),
+            None,
+            "sibling path sharing string prefix must not be rewritten"
+        );
+
+        let old_remote = TransferEndpoint::Remote(RemotePath::new("/srv/project"));
+        let new_remote = TransferEndpoint::Remote(RemotePath::new("/srv/project (copy)"));
+        assert_eq!(
+            rewrite_destination_prefix(
+                &TransferEndpoint::Remote(RemotePath::new("/srv/project/sub/c.txt")),
+                &old_remote,
+                &new_remote,
+            ),
+            Some(TransferEndpoint::Remote(RemotePath::new(
+                "/srv/project (copy)/sub/c.txt"
+            )))
+        );
+        assert_eq!(
+            rewrite_destination_prefix(
+                &TransferEndpoint::Remote(RemotePath::new("/srv/project2/c.txt")),
+                &old_remote,
+                &new_remote,
+            ),
+            None
         );
     }
 }

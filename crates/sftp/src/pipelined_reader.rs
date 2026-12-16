@@ -17,7 +17,8 @@ pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 /// handle length + handle, offset, data length) so payload chunks stay under
 /// the server's `max_packet_len` even when `max_write_len` is close to it.
 const SFTP_PACKET_OVERHEAD_RESERVE: u64 = 512;
-const TRANSFER_CHANNEL_SETUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const TRANSFER_CHANNEL_SETUP_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15);
 
 fn negotiated_chunk_size(
     direction: TransferDirection,
@@ -129,14 +130,31 @@ fn requires_single_transfer_channel(max_packet_len: u64, max_write_len: u64) -> 
 pub(crate) async fn open_raw_sftp_session(
     channel: russh::Channel<russh::client::Msg>,
     direction: TransferDirection,
+    cancel: &CancellationToken,
 ) -> Result<(Arc<RawSftpSession>, u32, bool), UserFacingError> {
+    open_raw_sftp_session_from_stream(channel.into_stream(), direction, cancel).await
+}
+
+pub(crate) async fn open_raw_sftp_session_from_stream<S>(
+    stream: S,
+    direction: TransferDirection,
+    cancel: &CancellationToken,
+) -> Result<(Arc<RawSftpSession>, u32, bool), UserFacingError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let sftp_config = russh_sftp::client::Config {
         max_packet_len: 262144 + 1024,
         max_concurrent_writes: 128,
         request_timeout_secs: 30,
     };
-    let mut raw = RawSftpSession::new_with_config(channel.into_stream(), sftp_config);
-    let version = raw.init().await.map_err(|_| {
+    let mut raw = RawSftpSession::new_with_config(stream, sftp_config);
+    let version = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+        result = raw.init() => result,
+    }
+    .map_err(|_| {
         warn!(
             target: "macsftp_sftp::transfer",
             "failed to initialize raw SFTP session"
@@ -155,7 +173,12 @@ pub(crate) async fn open_raw_sftp_session(
         .get("limits@openssh.com")
         .is_some_and(|v| v == "1")
     {
-        let extension = raw.limits().await.map_err(|_| {
+        let extension = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+            result = raw.limits() => result,
+        }
+        .map_err(|_| {
             warn!(
                 target: "macsftp_sftp::transfer",
                 "failed to negotiate SFTP limits"
@@ -183,39 +206,46 @@ pub(crate) async fn open_raw_sftp_session(
 pub(crate) async fn open_transfer_raw_sftp(
     handle: &russh::client::Handle<crate::physical_connection::ClientHandler>,
     direction: TransferDirection,
+    cancel: &CancellationToken,
 ) -> Result<(Arc<RawSftpSession>, u32, bool), UserFacingError> {
-    let channel = tokio::time::timeout(TRANSFER_CHANNEL_SETUP_TIMEOUT, handle.channel_open_session())
-        .await
-        .map_err(|_| {
-            warn!(
-                target: "macsftp_sftp::transfer",
-                "timed out opening SSH session channel for raw transfer"
-            );
-            transfer_error(
-                ErrorCode::ChannelClosed,
-                "Transfer Couldn’t Start",
-                "Opening the transfer connection timed out. Reconnect and try again.",
-                "Timed out opening the SSH session channel.",
-            )
-        })?
-        .map_err(|error| {
-            warn!(
-                target: "macsftp_sftp::transfer",
-                failure = crate::physical_connection::TransportFailureKind::from_russh_error(&error).as_str(),
-                "failed to open SSH session channel for raw transfer; technical detail redacted"
-            );
-            transfer_error(
-                ErrorCode::ChannelClosed,
-                "Transfer Couldn’t Start",
-                "The transfer connection couldn’t open. Reconnect and try again.",
-                "The SSH session channel could not be opened.",
-            )
-        })?;
-    tokio::time::timeout(
-        TRANSFER_CHANNEL_SETUP_TIMEOUT,
-        channel.request_subsystem(true, "sftp"),
-    )
-    .await
+    let channel = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+        result = tokio::time::timeout(TRANSFER_CHANNEL_SETUP_TIMEOUT, handle.channel_open_session()) => result,
+    }
+    .map_err(|_| {
+        warn!(
+            target: "macsftp_sftp::transfer",
+            "timed out opening SSH session channel for raw transfer"
+        );
+        transfer_error(
+            ErrorCode::ChannelClosed,
+            "Transfer Couldn’t Start",
+            "Opening the transfer connection timed out. Reconnect and try again.",
+            "Timed out opening the SSH session channel.",
+        )
+    })?
+    .map_err(|error| {
+        warn!(
+            target: "macsftp_sftp::transfer",
+            failure = crate::physical_connection::TransportFailureKind::from_russh_error(&error).as_str(),
+            "failed to open SSH session channel for raw transfer; technical detail redacted"
+        );
+        transfer_error(
+            ErrorCode::ChannelClosed,
+            "Transfer Couldn’t Start",
+            "The transfer connection couldn’t open. Reconnect and try again.",
+            "The SSH session channel could not be opened.",
+        )
+    })?;
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
+        result = tokio::time::timeout(
+            TRANSFER_CHANNEL_SETUP_TIMEOUT,
+            channel.request_subsystem(true, "sftp"),
+        ) => result,
+    }
     .map_err(|_| {
         warn!(
             target: "macsftp_sftp::transfer",
@@ -241,7 +271,7 @@ pub(crate) async fn open_transfer_raw_sftp(
             "The server rejected the SFTP subsystem.",
         )
     })?;
-    open_raw_sftp_session(channel, direction).await
+    open_raw_sftp_session(channel, direction, cancel).await
 }
 
 struct ReadChunkResult {
@@ -1045,5 +1075,28 @@ mod tests {
         assert!(requires_single_transfer_channel(262_161, 262_144));
         assert!(!requires_single_transfer_channel(262_144 + 1024, 262_144));
         assert!(!requires_single_transfer_channel(0, 262_144));
+    }
+
+    #[tokio::test]
+    async fn open_raw_sftp_session_cancels_during_unresponsive_init() {
+        let (client_io, _server_io) = tokio::io::duplex(16 * 1024);
+        // Keep _server_io alive without responding so raw.init() hangs until cancelled.
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            cancel_trigger.cancel();
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            open_raw_sftp_session_from_stream(client_io, TransferDirection::Download, &cancel),
+        )
+        .await
+        .expect("open_raw_sftp_session_from_stream must respond promptly to cancellation");
+        let Err(error) = result else {
+            panic!("cancelled init must return an error");
+        };
+        assert_eq!(error.code, ErrorCode::Cancelled);
     }
 }

@@ -73,7 +73,24 @@ fn resolve_waiters_for_plan(
 pub(crate) async fn open_transfer_sftp(
     handle: &client::Handle<crate::physical_connection::ClientHandler>,
 ) -> Result<SftpSession, UserFacingError> {
-    let channel = handle.channel_open_session().await.map_err(|error| {
+    let channel = tokio::time::timeout(
+        crate::pipelined_reader::TRANSFER_CHANNEL_SETUP_TIMEOUT,
+        handle.channel_open_session(),
+    )
+    .await
+    .map_err(|_| {
+        warn!(
+            target: "macsftp_sftp::transfer",
+            "timed out opening SSH session channel for transfer"
+        );
+        transfer_error(
+            ErrorCode::ChannelClosed,
+            "Transfer Couldn’t Start",
+            "Opening the transfer connection timed out. Reconnect and try again.",
+            "Timed out opening the SSH session channel.",
+        )
+    })?
+    .map_err(|error| {
         warn!(
             target: "macsftp_sftp::transfer",
             failure = crate::physical_connection::TransportFailureKind::from_russh_error(&error).as_str(),
@@ -86,7 +103,24 @@ pub(crate) async fn open_transfer_sftp(
             "The SSH session channel could not be opened.",
         )
     })?;
-    channel.request_subsystem(true, "sftp").await.map_err(|error| {
+    tokio::time::timeout(
+        crate::pipelined_reader::TRANSFER_CHANNEL_SETUP_TIMEOUT,
+        channel.request_subsystem(true, "sftp"),
+    )
+    .await
+    .map_err(|_| {
+        warn!(
+            target: "macsftp_sftp::transfer",
+            "timed out requesting SFTP subsystem for transfer"
+        );
+        transfer_error(
+            ErrorCode::ChannelClosed,
+            "Transfer Couldn’t Start",
+            "Starting the SFTP transfer session timed out. Reconnect and try again.",
+            "Timed out requesting the SFTP subsystem.",
+        )
+    })?
+    .map_err(|error| {
         warn!(
             target: "macsftp_sftp::transfer",
             failure = crate::physical_connection::TransportFailureKind::from_russh_error(&error).as_str(),
@@ -172,6 +206,14 @@ impl PlanTransferFacts {
         if guard.is_none() {
             *guard = Some(root);
         }
+    }
+
+    pub(crate) fn replace_destination_root(&self, root: LocalPath) {
+        let mut guard = self
+            .destination_root
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(root);
     }
 }
 
@@ -268,13 +310,6 @@ impl TransferSession {
         }
     }
 
-    pub(crate) async fn metadata(&self, path: &str) -> Result<FileAttributes, SftpError> {
-        match self {
-            Self::Standard(sftp) => sftp.metadata(path).await,
-            Self::Raw { session, .. } => session.stat(path).await.map(|attrs| attrs.attrs),
-        }
-    }
-
     pub(crate) async fn read_link(&self, path: &str) -> Result<String, SftpError> {
         match self {
             Self::Standard(sftp) => sftp.read_link(path).await,
@@ -292,9 +327,10 @@ impl TransferSession {
 pub(crate) async fn open_transfer_session(
     handle: &client::Handle<crate::physical_connection::ClientHandler>,
     direction: macsftp_core::TransferDirection,
+    cancel: &CancellationToken,
 ) -> Result<(TransferSession, bool), UserFacingError> {
     let (raw, chunk_size, single_channel_only) =
-        crate::pipelined_reader::open_transfer_raw_sftp(handle, direction).await?;
+        crate::pipelined_reader::open_transfer_raw_sftp(handle, direction, cancel).await?;
     Ok((
         TransferSession::Raw {
             session: raw,
@@ -803,9 +839,15 @@ pub(crate) fn is_same_or_descendant_remote_path(
 }
 
 pub(crate) enum TransferJobOutcome {
-    Completed,
-    Skipped { reusable_session: bool },
-    Failed { error: UserFacingError },
+    Completed {
+        renamed_root: Option<(TransferEndpoint, TransferEndpoint)>,
+    },
+    Skipped {
+        reusable_session: bool,
+    },
+    Failed {
+        error: UserFacingError,
+    },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -822,6 +864,8 @@ pub(crate) async fn run_transfer_job(
     // Conflict prompt details for downloads perform a best-effort remote stat;
     // its errors are not propagated, so only upload sessions are known clean.
     let mut skipped_during_conflict = false;
+    let original_destination = job.destination.clone();
+    let mut renamed_root = None;
     let conflict_sessions = match job.direction {
         TransferDirection::Upload => ConflictSessions {
             source: None,
@@ -857,7 +901,10 @@ pub(crate) async fn run_transfer_job(
             {
                 transfer_session
                     .facts
-                    .set_destination_root(destination.clone());
+                    .replace_destination_root(destination.clone());
+            }
+            if may_clear_destination && job.destination != original_destination {
+                renamed_root = Some((original_destination, job.destination.clone()));
             }
             match (job.direction, transfer_session.session()) {
                 (
@@ -949,7 +996,7 @@ pub(crate) async fn run_transfer_job(
             Some(AppEvent::TransferCompleted {
                 transfer_id: job.id,
             }),
-            TransferJobOutcome::Completed,
+            TransferJobOutcome::Completed { renamed_root },
         ),
         // A skipped special file never opened a handle, so the session stays
         // clean and the rest of the plan can keep using it.
@@ -990,6 +1037,8 @@ pub(crate) async fn run_local_copy_job(
     facts: PlanTransferFacts,
     may_clear_destination: bool,
 ) -> TransferJobOutcome {
+    let original_destination = job.destination.clone();
+    let mut renamed_root = None;
     let result = match resolve_transfer_conflict(
         ConflictSessions {
             source: None,
@@ -1006,7 +1055,10 @@ pub(crate) async fn run_local_copy_job(
         Ok(()) => {
             if may_clear_destination && let TransferEndpoint::Local(destination) = &job.destination
             {
-                facts.set_destination_root(destination.clone());
+                facts.replace_destination_root(destination.clone());
+            }
+            if may_clear_destination && job.destination != original_destination {
+                renamed_root = Some((original_destination, job.destination.clone()));
             }
             local_copy_transfer(&facts, &job, &event_tx, &cancel, may_clear_destination).await
         }
@@ -1018,7 +1070,7 @@ pub(crate) async fn run_local_copy_job(
             Some(AppEvent::TransferCompleted {
                 transfer_id: job.id,
             }),
-            TransferJobOutcome::Completed,
+            TransferJobOutcome::Completed { renamed_root },
         ),
         Err(error) if error.code == ErrorCode::UnsupportedFileType => (
             Some(AppEvent::TransferSkipped {
@@ -1097,7 +1149,7 @@ pub(crate) async fn run_remote_relay_job(
             Some(AppEvent::TransferCompleted {
                 transfer_id: job.id,
             }),
-            TransferJobOutcome::Completed,
+            TransferJobOutcome::Completed { renamed_root: None },
         ),
         Err(error) if error.code == ErrorCode::UnsupportedFileType => (
             Some(AppEvent::TransferSkipped {
@@ -1437,7 +1489,7 @@ async fn destination_exists(
                     "The transfer session is unavailable. Reconnect and try again.",
                 ));
             };
-            match session.metadata(destination.as_str()).await {
+            match session.symlink_metadata(destination.as_str()).await {
                 Ok(_) => Ok(true),
                 Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
                     Ok(false)
@@ -1643,12 +1695,29 @@ async fn upload_transfer(
             .rsplit_once('/')
             .map(|(parent, _)| parent)
             .unwrap_or("");
-        if !transfer_session.hardlink_commit_confirmed(commit_directory)
-            && verify_remote_hardlink(sftp, &temporary_destination, event_tx, job.id).await?
-        {
-            transfer_session.confirm_hardlink_commit(commit_directory.to_string());
+        if !transfer_session.hardlink_commit_confirmed(commit_directory) {
+            match verify_remote_hardlink(sftp, &temporary_destination, event_tx, job.id).await {
+                Ok(true) => {
+                    transfer_session.confirm_hardlink_commit(commit_directory.to_string());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    cleanup_remote_temp(
+                        sftp,
+                        &temporary_destination,
+                        event_tx,
+                        job.id,
+                        Some(job.id),
+                    )
+                    .await;
+                    return Err(error);
+                }
+            }
         }
-        remove_remote_destination(sftp, destination).await?;
+        if let Err(error) = remove_remote_destination(sftp, destination).await {
+            cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id)).await;
+            return Err(error);
+        }
     }
     let commit_method = match commit_remote_temp(sftp, &temporary_destination, destination).await {
         Ok(method) => method,
@@ -2216,6 +2285,42 @@ async fn verify_remote_hardlink_raw(
     }
 }
 
+async fn prepare_remote_overwrite_raw(
+    transfer_session: &TransferSessionSlot,
+    raw: &RawSftpSession,
+    job: &TransferJob,
+    destination: &RemotePath,
+    temporary_destination: &RemotePath,
+    event_tx: &flume::Sender<AppEvent>,
+) -> Result<(), UserFacingError> {
+    if !matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
+        return Ok(());
+    }
+    let commit_directory = destination
+        .as_str()
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
+    if !transfer_session.hardlink_commit_confirmed(commit_directory) {
+        match verify_remote_hardlink_raw(raw, temporary_destination, event_tx, job.id).await {
+            Ok(true) => {
+                transfer_session.confirm_hardlink_commit(commit_directory.to_string());
+            }
+            Ok(false) => {}
+            Err(error) => {
+                cleanup_remote_temp_raw(raw, temporary_destination, event_tx, job.id, Some(job.id))
+                    .await;
+                return Err(error);
+            }
+        }
+    }
+    if let Err(error) = remove_remote_destination_raw(raw, destination).await {
+        cleanup_remote_temp_raw(raw, temporary_destination, event_tx, job.id, Some(job.id)).await;
+        return Err(error);
+    }
+    Ok(())
+}
+
 async fn remove_remote_destination_raw(
     raw: &RawSftpSession,
     destination: &RemotePath,
@@ -2419,19 +2524,15 @@ async fn upload_single_file_pipelined(
         cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id)).await;
         return Err(error);
     }
-    if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
-        let commit_directory = destination
-            .as_str()
-            .rsplit_once('/')
-            .map(|(parent, _)| parent)
-            .unwrap_or("");
-        if !transfer_session.hardlink_commit_confirmed(commit_directory)
-            && verify_remote_hardlink_raw(raw, &temporary_destination, event_tx, job.id).await?
-        {
-            transfer_session.confirm_hardlink_commit(commit_directory.to_string());
-        }
-        remove_remote_destination_raw(raw, destination).await?;
-    }
+    prepare_remote_overwrite_raw(
+        transfer_session,
+        raw,
+        job,
+        destination,
+        &temporary_destination,
+        event_tx,
+    )
+    .await?;
     let commit_method = match commit_remote_temp_raw(raw, &temporary_destination, destination).await
     {
         Ok(method) => method,
@@ -2742,20 +2843,15 @@ async fn remote_relay_transfer(
         return Err(error);
     }
 
-    if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
-        let commit_directory = destination
-            .as_str()
-            .rsplit_once('/')
-            .map(|(parent, _)| parent)
-            .unwrap_or("");
-        if !dest_session.hardlink_commit_confirmed(commit_directory)
-            && verify_remote_hardlink_raw(dest_raw, &temporary_destination, event_tx, job.id)
-                .await?
-        {
-            dest_session.confirm_hardlink_commit(commit_directory.to_string());
-        }
-        remove_remote_destination_raw(dest_raw, destination).await?;
-    }
+    prepare_remote_overwrite_raw(
+        dest_session,
+        dest_raw,
+        job,
+        destination,
+        &temporary_destination,
+        event_tx,
+    )
+    .await?;
     let commit_method =
         match commit_remote_temp_raw(dest_raw, &temporary_destination, destination).await {
             Ok(method) => method,
@@ -6087,6 +6183,547 @@ mod tests {
             );
 
             let _ = std::fs::remove_dir_all(&unique);
+        }
+
+        #[tokio::test]
+        async fn overwrite_all_cleans_up_remote_temp_on_remove_failure() {
+            use russh_sftp::protocol::{
+                Attrs, Data, FileAttributes, Handle, OpenFlags, Status, StatusCode, Version,
+            };
+            use russh_sftp::server::{self, Handler, StatusReply};
+            use std::collections::{HashMap, HashSet};
+            use std::sync::{Arc, Mutex};
+
+            #[derive(Clone, Default)]
+            struct MockOverwriteState {
+                files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+                handles: Arc<Mutex<HashMap<String, String>>>,
+                next_handle: Arc<std::sync::atomic::AtomicU64>,
+                deny_remove_path: String,
+                removed_paths: Arc<Mutex<HashSet<String>>>,
+            }
+
+            #[derive(Debug)]
+            enum MockErr {
+                NoSuchFile,
+                PermissionDenied,
+                OpUnsupported,
+                Eof,
+            }
+
+            impl From<MockErr> for StatusReply {
+                fn from(err: MockErr) -> Self {
+                    match err {
+                        MockErr::NoSuchFile => StatusReply::new(StatusCode::NoSuchFile),
+                        MockErr::PermissionDenied => StatusReply::new(StatusCode::PermissionDenied),
+                        MockErr::OpUnsupported => StatusReply::new(StatusCode::OpUnsupported),
+                        MockErr::Eof => StatusReply::new(StatusCode::Eof),
+                    }
+                }
+            }
+
+            impl Handler for MockOverwriteState {
+                type Error = MockErr;
+
+                fn unimplemented(&self) -> Self::Error {
+                    MockErr::OpUnsupported
+                }
+
+                async fn init(
+                    &mut self,
+                    _version: u32,
+                    _extensions: HashMap<String, String>,
+                ) -> Result<Version, Self::Error> {
+                    Ok(Version::new())
+                }
+
+                async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                    if path == "/remote" || path == "/src" {
+                        let mut attrs = FileAttributes::empty();
+                        attrs.permissions = Some(0o040755);
+                        return Ok(Attrs { id, attrs });
+                    }
+                    let files = self.files.lock().expect("lock files");
+                    let Some(data) = files.get(&path) else {
+                        return Err(MockErr::NoSuchFile);
+                    };
+                    let mut attrs = FileAttributes::empty();
+                    attrs.size = Some(data.len() as u64);
+                    attrs.permissions = Some(0o100644);
+                    Ok(Attrs { id, attrs })
+                }
+
+                async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                    self.stat(id, path).await
+                }
+
+                async fn open(
+                    &mut self,
+                    id: u32,
+                    filename: String,
+                    pflags: OpenFlags,
+                    _attrs: FileAttributes,
+                ) -> Result<Handle, Self::Error> {
+                    if pflags.contains(OpenFlags::CREATE) {
+                        self.files
+                            .lock()
+                            .expect("lock files")
+                            .entry(filename.clone())
+                            .or_default();
+                    } else if !self
+                        .files
+                        .lock()
+                        .expect("lock files")
+                        .contains_key(&filename)
+                    {
+                        return Err(MockErr::NoSuchFile);
+                    }
+                    let hid = format!(
+                        "h-{}",
+                        self.next_handle
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    );
+                    self.handles
+                        .lock()
+                        .expect("lock handles")
+                        .insert(hid.clone(), filename);
+                    Ok(Handle { id, handle: hid })
+                }
+
+                async fn read(
+                    &mut self,
+                    id: u32,
+                    handle: String,
+                    offset: u64,
+                    len: u32,
+                ) -> Result<Data, Self::Error> {
+                    let path = self
+                        .handles
+                        .lock()
+                        .expect("lock handles")
+                        .get(&handle)
+                        .cloned()
+                        .ok_or(MockErr::NoSuchFile)?;
+                    let files = self.files.lock().expect("lock files");
+                    let data = files.get(&path).ok_or(MockErr::NoSuchFile)?;
+                    let start = offset as usize;
+                    if start >= data.len() {
+                        return Err(MockErr::Eof);
+                    }
+                    let end = (start + len as usize).min(data.len());
+                    Ok(Data {
+                        id,
+                        data: data[start..end].to_vec(),
+                    })
+                }
+
+                async fn write(
+                    &mut self,
+                    id: u32,
+                    handle: String,
+                    offset: u64,
+                    data: Vec<u8>,
+                ) -> Result<Status, Self::Error> {
+                    let path = self
+                        .handles
+                        .lock()
+                        .expect("lock handles")
+                        .get(&handle)
+                        .cloned()
+                        .ok_or(MockErr::NoSuchFile)?;
+                    let mut files = self.files.lock().expect("lock files");
+                    let entry = files.entry(path).or_default();
+                    let end = offset as usize + data.len();
+                    if entry.len() < end {
+                        entry.resize(end, 0);
+                    }
+                    entry[offset as usize..end].copy_from_slice(&data);
+                    Ok(Status {
+                        id,
+                        status_code: StatusCode::Ok,
+                        error_message: String::new(),
+                        language_tag: String::new(),
+                    })
+                }
+
+                async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+                    self.handles.lock().expect("lock handles").remove(&handle);
+                    Ok(Status {
+                        id,
+                        status_code: StatusCode::Ok,
+                        error_message: String::new(),
+                        language_tag: String::new(),
+                    })
+                }
+
+                async fn remove(
+                    &mut self,
+                    id: u32,
+                    filename: String,
+                ) -> Result<Status, Self::Error> {
+                    if filename == self.deny_remove_path {
+                        return Err(MockErr::PermissionDenied);
+                    }
+                    let removed = self
+                        .files
+                        .lock()
+                        .expect("lock files")
+                        .remove(&filename)
+                        .is_some();
+                    if !removed {
+                        return Err(MockErr::NoSuchFile);
+                    }
+                    self.removed_paths
+                        .lock()
+                        .expect("lock removed")
+                        .insert(filename);
+                    Ok(Status {
+                        id,
+                        status_code: StatusCode::Ok,
+                        error_message: String::new(),
+                        language_tag: String::new(),
+                    })
+                }
+
+                async fn extended(
+                    &mut self,
+                    _id: u32,
+                    _request: String,
+                    _data: Vec<u8>,
+                ) -> Result<russh_sftp::protocol::Packet, Self::Error> {
+                    Err(MockErr::OpUnsupported)
+                }
+            }
+
+            let unique = std::env::temp_dir().join(format!(
+                "macsftp-m1-overwrite-cleanup-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_nanos())
+                    .unwrap_or(0)
+            ));
+            std::fs::create_dir_all(&unique).expect("create temp dir");
+            let local_src = unique.join("payload.bin");
+            std::fs::write(&local_src, b"hello overwrite cleanup").expect("write source");
+
+            let dest_path = "/remote/target.bin";
+
+            // 1. Standard SFTP upload_transfer
+            {
+                let state = MockOverwriteState {
+                    deny_remove_path: dest_path.to_string(),
+                    ..Default::default()
+                };
+                state
+                    .files
+                    .lock()
+                    .expect("lock files")
+                    .insert(dest_path.to_string(), b"existing".to_vec());
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let server_state = state.clone();
+                tokio::spawn(async move {
+                    server::run(server_io, server_state).await;
+                });
+                let sftp = russh_sftp::client::SftpSession::new(client_io)
+                    .await
+                    .expect("init standard sftp");
+                let slot = crate::transfer_job::TransferSessionSlot::new(
+                    crate::transfer_job::TransferSession::Standard(sftp),
+                );
+                let (event_tx, _event_rx) = flume::bounded(32);
+                let job = TransferJob {
+                    id: TransferId(901),
+                    direction: TransferDirection::Upload,
+                    source: TransferEndpoint::Local(LocalPath::new(
+                        local_src.display().to_string(),
+                    )),
+                    destination: TransferEndpoint::Remote(RemotePath::new(dest_path)),
+                    state: TransferState::Queued,
+                    metadata_policy: MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::OverwriteAll,
+                    warnings: Vec::new(),
+                    created_at: Timestamp::from_secs_since_epoch(1),
+                };
+                let crate::transfer_job::TransferSession::Standard(sftp_ref) = slot.session()
+                else {
+                    panic!("expected standard session");
+                };
+                let result = crate::transfer_job::upload_transfer(
+                    &slot,
+                    sftp_ref,
+                    &job,
+                    &event_tx,
+                    &CancellationToken::new(),
+                    "test:22",
+                )
+                .await;
+                let err = result.expect_err("remove failure should fail upload_transfer");
+                assert_eq!(err.title, "Server File Replacement Failed");
+                let temp_path =
+                    crate::transfer_job::remote_temporary_path(&RemotePath::new(dest_path), job.id);
+                assert!(
+                    !state
+                        .files
+                        .lock()
+                        .expect("lock files")
+                        .contains_key(temp_path.as_str()),
+                    "upload_transfer must clean up remote temp file when remove_remote_destination fails"
+                );
+            }
+
+            // 2. Raw SFTP upload_single_file_pipelined
+            {
+                let state = MockOverwriteState {
+                    deny_remove_path: dest_path.to_string(),
+                    ..Default::default()
+                };
+                state
+                    .files
+                    .lock()
+                    .expect("lock files")
+                    .insert(dest_path.to_string(), b"existing".to_vec());
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let server_state = state.clone();
+                tokio::spawn(async move {
+                    server::run(server_io, server_state).await;
+                });
+                let raw = russh_sftp::client::RawSftpSession::new(client_io);
+                raw.init().await.expect("init raw sftp");
+                let raw = Arc::new(raw);
+                let slot = crate::transfer_job::TransferSessionSlot::new(
+                    crate::transfer_job::TransferSession::Raw {
+                        session: raw.clone(),
+                        chunk_size: 16384,
+                        direction: TransferDirection::Upload,
+                    },
+                );
+                let (event_tx, _event_rx) = flume::bounded(32);
+                let job = TransferJob {
+                    id: TransferId(902),
+                    direction: TransferDirection::Upload,
+                    source: TransferEndpoint::Local(LocalPath::new(
+                        local_src.display().to_string(),
+                    )),
+                    destination: TransferEndpoint::Remote(RemotePath::new(dest_path)),
+                    state: TransferState::Queued,
+                    metadata_policy: MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::OverwriteAll,
+                    warnings: Vec::new(),
+                    created_at: Timestamp::from_secs_since_epoch(1),
+                };
+                let result = crate::transfer_job::upload_single_file_pipelined(
+                    &slot,
+                    &raw,
+                    16384,
+                    &job,
+                    &event_tx,
+                    &CancellationToken::new(),
+                    "test:22",
+                )
+                .await;
+                let err =
+                    result.expect_err("remove failure should fail upload_single_file_pipelined");
+                assert_eq!(err.title, "Server File Replacement Failed");
+                let temp_path =
+                    crate::transfer_job::remote_temporary_path(&RemotePath::new(dest_path), job.id);
+                assert!(
+                    !state
+                        .files
+                        .lock()
+                        .expect("lock files")
+                        .contains_key(temp_path.as_str()),
+                    "upload_single_file_pipelined must clean up remote temp file when remove_remote_destination_raw fails"
+                );
+            }
+
+            // 3. Raw SFTP remote_relay_transfer
+            {
+                let src_state = MockOverwriteState::default();
+                src_state
+                    .files
+                    .lock()
+                    .expect("lock files")
+                    .insert("/src/file.bin".to_string(), b"relay payload".to_vec());
+                let (src_client, src_server) = tokio::io::duplex(64 * 1024);
+                let src_server_state = src_state.clone();
+                tokio::spawn(async move {
+                    server::run(src_server, src_server_state).await;
+                });
+                let src_raw = russh_sftp::client::RawSftpSession::new(src_client);
+                src_raw.init().await.expect("init src raw");
+                let src_slot = crate::transfer_job::TransferSessionSlot::new(
+                    crate::transfer_job::TransferSession::Raw {
+                        session: Arc::new(src_raw),
+                        chunk_size: 16384,
+                        direction: TransferDirection::Download,
+                    },
+                );
+
+                let dst_state = MockOverwriteState {
+                    deny_remove_path: dest_path.to_string(),
+                    ..Default::default()
+                };
+                dst_state
+                    .files
+                    .lock()
+                    .expect("lock files")
+                    .insert(dest_path.to_string(), b"existing".to_vec());
+                let (dst_client, dst_server) = tokio::io::duplex(64 * 1024);
+                let dst_server_state = dst_state.clone();
+                tokio::spawn(async move {
+                    server::run(dst_server, dst_server_state).await;
+                });
+                let dst_raw = russh_sftp::client::RawSftpSession::new(dst_client);
+                dst_raw.init().await.expect("init dst raw");
+                let dst_slot = crate::transfer_job::TransferSessionSlot::new(
+                    crate::transfer_job::TransferSession::Raw {
+                        session: Arc::new(dst_raw),
+                        chunk_size: 16384,
+                        direction: TransferDirection::Upload,
+                    },
+                );
+
+                let (event_tx, _event_rx) = flume::bounded(32);
+                let job = TransferJob {
+                    id: TransferId(903),
+                    direction: TransferDirection::RemoteTransfer,
+                    source: TransferEndpoint::Remote(RemotePath::new("/src/file.bin")),
+                    destination: TransferEndpoint::Remote(RemotePath::new(dest_path)),
+                    state: TransferState::Queued,
+                    metadata_policy: MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::OverwriteAll,
+                    warnings: Vec::new(),
+                    created_at: Timestamp::from_secs_since_epoch(1),
+                };
+                let result = crate::transfer_job::remote_relay_transfer(
+                    &src_slot,
+                    &dst_slot,
+                    &job,
+                    &event_tx,
+                    &CancellationToken::new(),
+                    "dest:22",
+                    false,
+                )
+                .await;
+                let err = result.expect_err("remove failure should fail remote_relay_transfer");
+                assert_eq!(err.title, "Server File Replacement Failed");
+                let temp_path =
+                    crate::transfer_job::remote_temporary_path(&RemotePath::new(dest_path), job.id);
+                assert!(
+                    !dst_state
+                        .files
+                        .lock()
+                        .expect("lock files")
+                        .contains_key(temp_path.as_str()),
+                    "remote_relay_transfer must clean up remote temp file when remove_remote_destination_raw fails"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&unique);
+        }
+
+        #[tokio::test]
+        async fn destination_exists_detects_broken_remote_symlink_via_lstat() {
+            use russh_sftp::protocol::{Attrs, FileAttributes, StatusCode, Version};
+            use russh_sftp::server::{self, Handler, StatusReply};
+            use std::collections::HashMap;
+            use std::sync::Arc;
+
+            struct BrokenSymlinkHandler;
+
+            #[derive(Debug)]
+            enum MockErr {
+                NoSuchFile,
+                Unsupported,
+            }
+
+            impl From<MockErr> for StatusReply {
+                fn from(err: MockErr) -> Self {
+                    match err {
+                        MockErr::NoSuchFile => StatusReply::new(StatusCode::NoSuchFile),
+                        MockErr::Unsupported => StatusReply::new(StatusCode::OpUnsupported),
+                    }
+                }
+            }
+
+            impl Handler for BrokenSymlinkHandler {
+                type Error = MockErr;
+
+                fn unimplemented(&self) -> Self::Error {
+                    MockErr::Unsupported
+                }
+
+                async fn init(
+                    &mut self,
+                    _version: u32,
+                    _extensions: HashMap<String, String>,
+                ) -> Result<Version, Self::Error> {
+                    Ok(Version::new())
+                }
+
+                async fn stat(&mut self, _id: u32, _path: String) -> Result<Attrs, Self::Error> {
+                    // STAT follows symlinks and returns NoSuchFile for a dangling symlink.
+                    Err(MockErr::NoSuchFile)
+                }
+
+                async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+                    if path == "/remote/broken-link" {
+                        let mut attrs = FileAttributes::empty();
+                        attrs.permissions = Some(0o120777);
+                        Ok(Attrs { id, attrs })
+                    } else {
+                        Err(MockErr::NoSuchFile)
+                    }
+                }
+            }
+
+            let job = TransferJob {
+                id: TransferId(910),
+                direction: TransferDirection::Upload,
+                source: TransferEndpoint::Local(LocalPath::new("/tmp/src.txt")),
+                destination: TransferEndpoint::Remote(RemotePath::new("/remote/broken-link")),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::Ask,
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            };
+
+            // Standard SFTP session
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            tokio::spawn(async move {
+                server::run(server_io, BrokenSymlinkHandler).await;
+            });
+            let sftp = russh_sftp::client::SftpSession::new(client_io)
+                .await
+                .expect("init standard sftp");
+            let standard_session = crate::transfer_job::TransferSession::Standard(sftp);
+            assert!(
+                crate::transfer_job::destination_exists(Some(&standard_session), &job)
+                    .await
+                    .expect("destination_exists standard should succeed"),
+                "destination_exists must detect broken remote symlink via LSTAT (Standard)"
+            );
+
+            // Raw SFTP session
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            tokio::spawn(async move {
+                server::run(server_io, BrokenSymlinkHandler).await;
+            });
+            let raw = russh_sftp::client::RawSftpSession::new(client_io);
+            raw.init().await.expect("init raw sftp");
+            let raw_session = crate::transfer_job::TransferSession::Raw {
+                session: Arc::new(raw),
+                chunk_size: 16384,
+                direction: TransferDirection::Upload,
+            };
+            assert!(
+                crate::transfer_job::destination_exists(Some(&raw_session), &job)
+                    .await
+                    .expect("destination_exists raw should succeed"),
+                "destination_exists must detect broken remote symlink via LSTAT (Raw)"
+            );
         }
     }
 }
