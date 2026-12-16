@@ -113,6 +113,14 @@ fn sanitize_pane_group(pane: &mut SessionPaneGroupSnapshot) {
                 .filter(|c| !is_bidi_or_control(*c))
                 .collect();
         }
+        if let Some(path) = &mut tab.path
+            && path.chars().any(is_bidi_or_control)
+        {
+            *path = path.chars().filter(|c| !is_bidi_or_control(*c)).collect();
+        }
+        if tab.path.as_ref().is_some_and(String::is_empty) {
+            tab.path = None;
+        }
     }
 }
 
@@ -680,5 +688,75 @@ mod tests {
         assert_eq!(window.right_pane.tabs[0].title, "eviltab");
         assert_eq!(window.right_pane.tabs[0].host, "example.com");
         assert_eq!(window.right_pane.tabs[0].username, "user");
+    }
+
+    #[test]
+    fn session_sanitize_strips_bidi_and_control_chars_from_tab_paths() {
+        let mut session = SessionFile {
+            version: SessionFile::CURRENT_VERSION,
+            active_window_index: 0,
+            windows: vec![SessionWindowSnapshot {
+                id: WindowSessionId(1),
+                pane_split_ratio: None,
+                transfer_drawer_height: None,
+                left_pane: SessionPaneGroupSnapshot {
+                    active_tab_index: 0,
+                    tabs: vec![
+                        SessionTabSnapshot {
+                            kind: SessionTabKind::Local,
+                            title: "Local".into(),
+                            profile_id: None,
+                            host: String::new(),
+                            port: 0,
+                            username: String::new(),
+                            path: Some("/Users/alex/pro\u{202E}ject\0\n".into()),
+                            sort: FileSort::default(),
+                            show_hidden: false,
+                        },
+                        SessionTabSnapshot {
+                            kind: SessionTabKind::Local,
+                            title: "OnlyBidi".into(),
+                            profile_id: None,
+                            host: String::new(),
+                            port: 0,
+                            username: String::new(),
+                            path: Some("\u{202E}\0".into()),
+                            sort: FileSort::default(),
+                            show_hidden: false,
+                        },
+                    ],
+                },
+                right_pane: SessionPaneGroupSnapshot {
+                    active_tab_index: 0,
+                    tabs: vec![SessionTabSnapshot {
+                        kind: SessionTabKind::Remote,
+                        title: "Remote".into(),
+                        profile_id: None,
+                        host: "example.com".into(),
+                        port: 22,
+                        username: "alex".into(),
+                        path: Some("/srv/\u{2066}deploy\u{2069}/current".into()),
+                        sort: FileSort::default(),
+                        show_hidden: false,
+                    }],
+                },
+            }],
+        };
+
+        session.sanitize();
+
+        let window = &session.windows[0];
+        assert_eq!(
+            window.left_pane.tabs[0].path.as_deref(),
+            Some("/Users/alex/project")
+        );
+        assert_eq!(
+            window.left_pane.tabs[1].path, None,
+            "path containing only bidi/control characters must sanitize to None"
+        );
+        assert_eq!(
+            window.right_pane.tabs[0].path.as_deref(),
+            Some("/srv/deploy/current")
+        );
     }
 }

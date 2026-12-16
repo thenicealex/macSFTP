@@ -230,8 +230,8 @@ impl RecentsStore {
         // Reload under the lock so entries another app instance wrote since
         // our last sync are merged into our view instead of being clobbered
         // by this full-file rewrite.
-        self.file = RecentsFile::load(&self.path)?;
-        self.reconcile_next_id();
+        let mut staged = RecentsFile::load(&self.path)?;
+        let mut next_id = Self::reconciled_next_id(self.next_id, &staged);
         let endpoint = RecentEndpoint {
             host: entry.host.clone(),
             port: entry.port,
@@ -239,21 +239,20 @@ impl RecentsStore {
             profile_id: entry.profile_id,
         };
 
-        if let Some(index) = self
-            .file
+        if let Some(index) = staged
             .entries
             .iter()
             .position(|existing| existing.matches_endpoint(&endpoint))
         {
-            let mut updated = self.file.entries.remove(index);
+            let mut updated = staged.entries.remove(index);
             updated.display_name = entry.display_name;
             updated.last_remote_path = entry.last_remote_path;
             updated.last_connected_at = entry.last_connected_at;
-            self.file.entries.insert(0, updated);
+            staged.entries.insert(0, updated);
         } else {
-            let id = self.next_id;
-            self.next_id = self.next_id.saturating_add(1);
-            self.file.entries.insert(
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            staged.entries.insert(
                 0,
                 RecentEntry {
                     id,
@@ -268,11 +267,14 @@ impl RecentsStore {
             );
         }
 
-        if self.file.entries.len() > Self::MAX_ENTRIES {
-            self.file.entries.truncate(Self::MAX_ENTRIES);
+        if staged.entries.len() > Self::MAX_ENTRIES {
+            staged.entries.truncate(Self::MAX_ENTRIES);
         }
 
-        self.save()
+        staged.save(&self.path)?;
+        self.file = staged;
+        self.next_id = next_id;
+        Ok(())
     }
 
     /// Update `last_remote_path` for an existing recent entry matching
@@ -300,20 +302,25 @@ impl RecentsStore {
         }
 
         let _lock = self.acquire_write_lock()?;
-        self.file = RecentsFile::load(&self.path)?;
-        let Some(existing) = self
-            .file
+        let mut staged = RecentsFile::load(&self.path)?;
+        let Some(existing) = staged
             .entries
             .iter_mut()
             .find(|existing| existing.matches_endpoint(endpoint))
         else {
+            self.next_id = Self::reconciled_next_id(self.next_id, &staged);
+            self.file = staged;
             return Ok(false);
         };
         if existing.last_remote_path.as_deref() == Some(remote_path) {
+            self.next_id = Self::reconciled_next_id(self.next_id, &staged);
+            self.file = staged;
             return Ok(false);
         }
         existing.last_remote_path = Some(remote_path.to_string());
-        self.save()?;
+        staged.save(&self.path)?;
+        self.next_id = Self::reconciled_next_id(self.next_id, &staged);
+        self.file = staged;
         Ok(true)
     }
 
@@ -335,16 +342,12 @@ impl RecentsStore {
 
     /// Another instance may have inserted entries while our snapshot was
     /// stale; never hand out an id that collides with anything on disk.
-    fn reconcile_next_id(&mut self) {
-        let highest_on_disk = self
-            .file
-            .entries
-            .iter()
-            .map(|entry| entry.id)
-            .max()
-            .unwrap_or(0);
-        if self.next_id <= highest_on_disk {
-            self.next_id = highest_on_disk.saturating_add(1);
+    fn reconciled_next_id(current_next_id: u64, file: &RecentsFile) -> u64 {
+        let highest_on_disk = file.entries.iter().map(|entry| entry.id).max().unwrap_or(0);
+        if current_next_id <= highest_on_disk {
+            highest_on_disk.saturating_add(1)
+        } else {
+            current_next_id
         }
     }
 
@@ -355,13 +358,15 @@ impl RecentsStore {
     /// disk is only rewritten when it was.
     pub fn forget(&mut self, id: u64) -> Result<bool, StorageError> {
         let _lock = self.acquire_write_lock()?;
-        self.file = RecentsFile::load(&self.path)?;
-        let before = self.file.entries.len();
-        self.file.entries.retain(|entry| entry.id != id);
-        let removed = self.file.entries.len() != before;
+        let mut staged = RecentsFile::load(&self.path)?;
+        let before = staged.entries.len();
+        staged.entries.retain(|entry| entry.id != id);
+        let removed = staged.entries.len() != before;
         if removed {
-            self.save()?;
+            staged.save(&self.path)?;
         }
+        self.next_id = Self::reconciled_next_id(self.next_id, &staged);
+        self.file = staged;
         Ok(removed)
     }
 
@@ -374,17 +379,36 @@ impl RecentsStore {
     /// changed.
     pub fn forget_profile(&mut self, profile_id: u64) -> Result<usize, StorageError> {
         let _lock = self.acquire_write_lock()?;
-        self.file = RecentsFile::load(&self.path)?;
+        let mut staged = RecentsFile::load(&self.path)?;
         let mut decoupled = 0;
-        for entry in &mut self.file.entries {
+        for entry in &mut staged.entries {
             if entry.profile_id == Some(profile_id) {
                 entry.profile_id = None;
                 decoupled += 1;
             }
         }
         if decoupled > 0 {
-            self.save()?;
+            let mut seen_endpoints: Vec<RecentEndpoint> = Vec::with_capacity(staged.entries.len());
+            staged.entries.retain(|entry| {
+                if seen_endpoints
+                    .iter()
+                    .any(|endpoint| entry.matches_endpoint(endpoint))
+                {
+                    false
+                } else {
+                    seen_endpoints.push(RecentEndpoint {
+                        host: entry.host.clone(),
+                        port: entry.port,
+                        username: entry.username.clone(),
+                        profile_id: entry.profile_id,
+                    });
+                    true
+                }
+            });
+            staged.save(&self.path)?;
         }
+        self.next_id = Self::reconciled_next_id(self.next_id, &staged);
+        self.file = staged;
         Ok(decoupled)
     }
 }
@@ -778,5 +802,175 @@ mod tests {
             reloaded.entries()[1].last_remote_path.as_deref(),
             Some("/srv/app")
         );
+    }
+
+    #[test]
+    fn forget_profile_deduplicates_matching_manual_endpoint_keeping_most_recent() {
+        // Case 1: Profile-linked entry is more recent than an existing manual entry.
+        let path_profile_newer = temp_path("forget-profile-dedupe-newer");
+        let mut store = RecentsStore::open_or_empty(path_profile_newer.clone());
+        store
+            .upsert(RecentEntryInput {
+                host: "dup.example".into(),
+                port: 22,
+                username: "alex".into(),
+                profile_id: None,
+                display_name: Some("Manual Older".into()),
+                last_remote_path: Some("/old".into()),
+                last_connected_at: 100,
+            })
+            .expect("seed older manual entry");
+        store
+            .upsert(RecentEntryInput {
+                host: "dup.example".into(),
+                port: 22,
+                username: "alex".into(),
+                profile_id: Some(7),
+                display_name: Some("Profile Newer".into()),
+                last_remote_path: Some("/new".into()),
+                last_connected_at: 200,
+            })
+            .expect("seed newer profile entry");
+        assert_eq!(store.entries().len(), 2);
+
+        let decoupled = store.forget_profile(7).expect("forget profile 7");
+        assert_eq!(decoupled, 1);
+        assert_eq!(
+            store.entries().len(),
+            1,
+            "decoupling profile_id must deduplicate against existing manual entry"
+        );
+        assert_eq!(store.entries()[0].profile_id, None);
+        assert_eq!(store.entries()[0].last_connected_at, 200);
+        assert_eq!(
+            store.entries()[0].display_name.as_deref(),
+            Some("Profile Newer")
+        );
+
+        let reloaded = RecentsStore::open(path_profile_newer).expect("reload deduped recents");
+        assert_eq!(reloaded.entries().len(), 1);
+        assert_eq!(reloaded.entries()[0].last_connected_at, 200);
+
+        // Case 2: Manual entry is more recent than the profile-linked entry.
+        let path_manual_newer = temp_path("forget-profile-dedupe-older");
+        let mut store = RecentsStore::open_or_empty(path_manual_newer);
+        store
+            .upsert(RecentEntryInput {
+                host: "dup.example".into(),
+                port: 22,
+                username: "alex".into(),
+                profile_id: Some(7),
+                display_name: Some("Profile Older".into()),
+                last_remote_path: Some("/old".into()),
+                last_connected_at: 100,
+            })
+            .expect("seed older profile entry");
+        store
+            .upsert(RecentEntryInput {
+                host: "dup.example".into(),
+                port: 22,
+                username: "alex".into(),
+                profile_id: None,
+                display_name: Some("Manual Newer".into()),
+                last_remote_path: Some("/new".into()),
+                last_connected_at: 300,
+            })
+            .expect("seed newer manual entry");
+        assert_eq!(store.entries().len(), 2);
+
+        let decoupled = store.forget_profile(7).expect("forget profile 7");
+        assert_eq!(decoupled, 1);
+        assert_eq!(store.entries().len(), 1);
+        assert_eq!(store.entries()[0].last_connected_at, 300);
+        assert_eq!(
+            store.entries()[0].display_name.as_deref(),
+            Some("Manual Newer")
+        );
+    }
+
+    #[test]
+    fn failed_save_keeps_recents_in_memory_state_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = format!("{}.dir", temp_path("failed-save-atomic").as_str());
+        std::fs::create_dir_all(&directory).expect("create protected recents directory");
+        let path = LocalPath::new(format!("{directory}/recents.json"));
+        let mut store = RecentsStore::open_or_empty(path);
+        store
+            .upsert(RecentEntryInput {
+                host: "seeded.example".into(),
+                port: 22,
+                username: "alex".into(),
+                profile_id: Some(7),
+                display_name: Some("Seeded".into()),
+                last_remote_path: Some("/home/alex".into()),
+                last_connected_at: 100,
+            })
+            .expect("seed initial entry and lock file");
+        let before = store.entries().to_vec();
+        let seeded_id = before[0].id;
+        let seeded_endpoint = RecentEndpoint {
+            host: "seeded.example".into(),
+            port: 22,
+            username: "alex".into(),
+            profile_id: Some(7),
+        };
+
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500))
+            .expect("make recents directory read-only so atomic save fails");
+
+        assert!(
+            store.upsert(sample_input("unsaved.example", 200)).is_err(),
+            "upsert must fail when directory is read-only"
+        );
+        assert_eq!(
+            store.entries(),
+            before.as_slice(),
+            "failed upsert must not mutate in-memory entries"
+        );
+
+        assert!(
+            store
+                .update_last_remote_path(&seeded_endpoint, "/srv/unsaved")
+                .is_err(),
+            "update_last_remote_path must fail when directory is read-only"
+        );
+        assert_eq!(
+            store.entries(),
+            before.as_slice(),
+            "failed update_last_remote_path must not mutate in-memory entries"
+        );
+
+        assert!(
+            store.forget(seeded_id).is_err(),
+            "forget must fail when directory is read-only"
+        );
+        assert_eq!(
+            store.entries(),
+            before.as_slice(),
+            "failed forget must not mutate in-memory entries"
+        );
+
+        assert!(
+            store.forget_profile(7).is_err(),
+            "forget_profile must fail when directory is read-only"
+        );
+        assert_eq!(
+            store.entries(),
+            before.as_slice(),
+            "failed forget_profile must not mutate in-memory entries"
+        );
+
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .expect("restore recents directory permissions");
+        store
+            .upsert(sample_input("after-restore.example", 300))
+            .expect("upsert succeeds once directory is writable again");
+        assert_eq!(
+            store.entries()[0].id,
+            seeded_id + 1,
+            "failed upsert must not advance next_id"
+        );
+        std::fs::remove_dir_all(&directory).expect("clean up protected recents directory");
     }
 }

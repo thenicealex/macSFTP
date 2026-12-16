@@ -1505,6 +1505,8 @@ impl TransferStore {
                 // planning is closed.
                 if let Some(child_id) = first_child_id {
                     changed |= self.finalize_plan_for_job(child_id);
+                } else if changed {
+                    self.just_finished_plan = Some(*plan_id);
                 }
                 changed
             }
@@ -8500,5 +8502,66 @@ mod tests {
             after_b.session_epoch, 5,
             "session on matching server B must receive the new epoch"
         );
+    }
+
+    #[test]
+    fn empty_plan_completed_sets_just_finished_plan() {
+        use super::TransferPlanSnapshot;
+
+        let now = Timestamp::from_secs_since_epoch(500);
+        let mut store = TransferStore::default();
+        let plan_id = TransferPlanId(91);
+        let root_id = TransferId(901);
+
+        let root_job = TransferJob {
+            id: root_id,
+            direction: TransferDirection::Upload,
+            source: TransferEndpoint::Local(LocalPath::new("/tmp/empty_dir")),
+            destination: TransferEndpoint::Remote(RemotePath::new("/srv/empty_dir")),
+            state: TransferState::Planning,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::Ask,
+            warnings: Vec::new(),
+            created_at: now,
+        };
+
+        assert!(store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(TransferPlanSnapshot {
+                plan: TransferPlan {
+                    id: plan_id,
+                    root_job_id: root_id,
+                    remote_connection_key: None,
+                    source_root: root_job.source.clone(),
+                    destination_root: root_job.destination.clone(),
+                    state: TransferPlanState::Planning,
+                    planned_count: 0,
+                    total_bytes: Some(0),
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::Ask,
+                },
+                root_job,
+            })),
+            now,
+        ));
+        assert_eq!(store.just_finished_plan, None);
+
+        assert!(store.apply_event(&TransferEvent::PlanCompleted { plan_id }, now));
+        assert_eq!(
+            store.find_plan(plan_id).map(|plan| &plan.state),
+            Some(&TransferPlanState::Completed)
+        );
+        assert_eq!(
+            store.find_job(root_id).map(|job| &job.state),
+            Some(&TransferState::Completed)
+        );
+        assert_eq!(
+            store.just_finished_plan,
+            Some(plan_id),
+            "completing a 0-child plan must record just_finished_plan so panes refresh"
+        );
+
+        // A duplicate PlanCompleted on an already-completed empty plan is a no-op.
+        assert!(!store.apply_event(&TransferEvent::PlanCompleted { plan_id }, now));
+        assert_eq!(store.just_finished_plan, None);
     }
 }

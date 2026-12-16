@@ -160,6 +160,25 @@ impl ResidualTempStore {
         })
     }
 
+    fn insert_record(records: &mut Vec<ResidualTempRecord>, record: ResidualTempRecord) {
+        if !records
+            .iter()
+            .any(|r| r.transfer_id == record.transfer_id && r.path == record.path)
+        {
+            records.push(record);
+        }
+    }
+
+    fn remove_record(
+        records: &mut Vec<ResidualTempRecord>,
+        transfer_id: macsftp_core::TransferId,
+        path: &str,
+    ) -> bool {
+        let before = records.len();
+        records.retain(|record| record.transfer_id != transfer_id || record.path != path);
+        records.len() != before
+    }
+
     /// Append a freshly created residual temp record.
     ///
     /// In-memory only; pair with [`Self::save`] or prefer
@@ -167,13 +186,7 @@ impl ResidualTempStore {
     pub fn add(&mut self, record: ResidualTempRecord) {
         // De-dupe by full identity; a re-created temp for the same
         // transfer+path just refreshes the existing record.
-        if !self
-            .records
-            .iter()
-            .any(|r| r.transfer_id == record.transfer_id && r.path == record.path)
-        {
-            self.records.push(record);
-        }
+        Self::insert_record(&mut self.records, record);
     }
 
     /// Remove the record matching `(transfer_id, path)`.
@@ -181,10 +194,7 @@ impl ResidualTempStore {
     /// In-memory only; pair with [`Self::save`] or prefer
     /// [`Self::remove_and_save`]. Returns true if a record was removed.
     pub fn remove(&mut self, transfer_id: macsftp_core::TransferId, path: &str) -> bool {
-        let before = self.records.len();
-        self.records
-            .retain(|record| record.transfer_id != transfer_id || record.path != path);
-        self.records.len() != before
+        Self::remove_record(&mut self.records, transfer_id, path)
     }
 
     /// Flush the in-memory records to disk atomically.
@@ -206,7 +216,7 @@ impl ResidualTempStore {
     /// wrote, apply, save. Losing a registration would leave a
     /// `.macsftp-part` file that launch cleanup can never identify.
     pub fn add_and_save(&mut self, record: ResidualTempRecord) -> Result<(), StorageError> {
-        self.modify(|store| store.add(record))
+        self.modify(|records| Self::insert_record(records, record))
     }
 
     /// Drop a registration and persist under the advisory lock. Returns
@@ -217,11 +227,14 @@ impl ResidualTempStore {
         path: &str,
     ) -> Result<bool, StorageError> {
         let mut removed = false;
-        self.modify(|store| removed = store.remove(transfer_id, path))?;
+        self.modify(|records| removed = Self::remove_record(records, transfer_id, path))?;
         Ok(removed)
     }
 
-    fn modify(&mut self, apply: impl FnOnce(&mut Self)) -> Result<(), StorageError> {
+    fn modify(
+        &mut self,
+        apply: impl FnOnce(&mut Vec<ResidualTempRecord>),
+    ) -> Result<(), StorageError> {
         if self.initial_error.is_some() {
             return Err(StorageError::RecoveryRequired {
                 path: self.path.as_str().to_string(),
@@ -234,9 +247,11 @@ impl ResidualTempStore {
             })?;
         // Reload so registrations another instance made since our last sync
         // survive this write instead of being clobbered by a stale snapshot.
-        self.records = ResidualTempFile::load(&self.path)?.records;
-        apply(self);
-        self.save()
+        let mut staged = ResidualTempFile::load(&self.path)?;
+        apply(&mut staged.records);
+        staged.save(&self.path)?;
+        self.records = staged.records;
+        Ok(())
     }
 }
 
@@ -497,5 +512,50 @@ mod tests {
         assert_eq!(store.local_records().count(), 0);
         assert_eq!(store.remote_records_for("dest.example:22").count(), 1);
         assert_eq!(store.remote_records_for("other.example:22").count(), 0);
+    }
+
+    #[test]
+    fn failed_save_keeps_residual_records_in_memory_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = format!("{}.dir", temp_path().as_str());
+        std::fs::create_dir_all(&directory).expect("create protected residual directory");
+        let path = LocalPath::new(format!("{directory}/residual_temp.json"));
+        let mut store = ResidualTempStore::open_or_empty(path);
+        store
+            .add_and_save(sample(true, 1, "/srv/.a.txt.macsftp-part-1"))
+            .expect("seed initial residual record and lock file");
+        let before = store.records().to_vec();
+
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500))
+            .expect("make residual directory read-only so atomic save fails");
+
+        assert!(
+            store
+                .add_and_save(sample(false, 2, "/tmp/.b.txt.macsftp-part-2"))
+                .is_err(),
+            "add_and_save must fail when directory is read-only"
+        );
+        assert_eq!(
+            store.records(),
+            before.as_slice(),
+            "failed add_and_save must not mutate in-memory records"
+        );
+
+        assert!(
+            store
+                .remove_and_save(TransferId(1), "/srv/.a.txt.macsftp-part-1")
+                .is_err(),
+            "remove_and_save must fail when directory is read-only"
+        );
+        assert_eq!(
+            store.records(),
+            before.as_slice(),
+            "failed remove_and_save must not mutate in-memory records"
+        );
+
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+            .expect("restore residual directory permissions");
+        std::fs::remove_dir_all(&directory).expect("clean up protected residual directory");
     }
 }
