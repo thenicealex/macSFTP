@@ -99,7 +99,7 @@ GREEN 证据：
 | M6 Escape / About / LargeEdit | `edit_conflict_is_top_overlay_blocks_pane_input_and_escape_returns_to_editing` 在 baseline 通过；`about_action_opens_and_escape_closes_overlay` 与 `opening_large_remote_file_focuses_confirmation_modal` 先前也在 baseline 通过。它们是行为保护，不是有效 baseline RED。 | 当前专项测试通过。 |
 | M7 单源目录上传 | baseline `upload_pasted_directory_after_source_pane_navigates_uses_directory_root`：1 passed。首次失败为夹具错误（误读 `ConnectTab`），不计产品 RED。 | 当前实现与测试保留；本轮未重复运行当前版该测试。 |
 | M8 transfer conflict | baseline `new_transfer_conflict_resets_apply_to_all`：1 passed；因此本测试不能证明 baseline RED。 | 当前实现与测试保留；本轮未重复运行当前版该测试。 |
-| M9 Recent context action | baseline 源码中 Recent row 未停止冒泡/聚焦 clicked pane，`ConnectRecent` 未带 slot，listener 走当前 `focused_slot`；这是源码对照，不是可运行的 baseline RED。当前新增 action-level 测试调用 slot 路由入口，在焦点变化后仍断言 recent 表单、`target_tab_id`、路径和 focused slot 指向 clicked pane，且另一 pane 未被改写。 | `connect_recent_action_routes_to_captured_pane_slot`：1 passed；右键 UI 测试仍通过。 |
+| M9 Recent context action | baseline 源码中 Recent row 未停止冒泡/聚焦 clicked pane，`ConnectRecent` 未带 slot，listener 走当前 `focused_slot`；这是源码对照，不是可运行的 baseline RED。当前新增 action-dispatch 测试先将焦点切到 Right，再通过 `cx.dispatch_action(ConnectRecent { id, slot: PaneSlot::Left })` 分发 action，实际经过 workspace 注册的 listener；断言 recent 表单、`target_tab_id`、路径和 focused slot 指向 Left，且 Right pane 未被改写。该测试验证当前 action/listener wiring 与 slot 路由，但没有可运行的 baseline RED。 | `connect_recent_action_routes_to_captured_pane_slot`：1 passed；右键 UI 测试仍通过。 |
 | M10 picker / Palette 焦点 | 使用真实鼠标点击 picker trigger、确认 Palette input 已 mounted/focused 后再次 prepare 的测试，在 baseline 和当前均通过；该 harness 时序未复现审计所述抢焦点行为，不计为 RED。 | 保留 guard 与专项保护测试。 |
 
 本轮命令与结果：

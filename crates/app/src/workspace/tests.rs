@@ -38,10 +38,11 @@ use super::{
     STATUS_BUSY_TRY_AGAIN, STATUS_CONNECTION_SERVICE_UNAVAILABLE, Workspace, WorkspaceSurface,
 };
 use crate::app_actions::{
-    self, ActivateNextTab, ActivatePrevTab, CancelActiveModal, CloseTab, CopyPath, FilterPane,
-    GoToPath, NavigateBack, NewTab, OpenProfiles, OpenSettings, PageDown, SelectAllEntries,
-    SelectNextEntry, SelectNextEntryExtend, SelectPrevEntry, ShowAbout, ShowTransferDrawer,
-    SortByNameAscending, SortBySizeAscending, SortBySizeDescending, ToggleHiddenFiles,
+    self, ActivateNextTab, ActivatePrevTab, CancelActiveModal, CloseTab, ConnectRecent, CopyPath,
+    FilterPane, GoToPath, NavigateBack, NewTab, OpenProfiles, OpenSettings, PageDown,
+    SelectAllEntries, SelectNextEntry, SelectNextEntryExtend, SelectPrevEntry, ShowAbout,
+    ShowTransferDrawer, SortByNameAscending, SortBySizeAscending, SortBySizeDescending,
+    ToggleHiddenFiles,
 };
 use crate::resources::{ActiveResources, ActiveTransfers};
 use crate::session_coordinator::SessionCoordinator;
@@ -3874,14 +3875,18 @@ fn connect_recent_action_routes_to_captured_pane_slot(cx: &mut TestAppContext) {
         cx.resources().recents.entries()[0].id
     });
 
-    workspace.update_in(&mut cx, |workspace, window, cx| {
+    let (left_tab_id, right_tab_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
         let left_tab_id = workspace.left_tab().expect("left tab").id;
         let right_tab_id = workspace.right_tab().expect("right tab").id;
-        workspace.open_recent_connection_in_slot(recent_id, PaneSlot::Left, window, cx);
-        // The menu action must keep targeting the clicked slot if focus changes
-        // before GPUI dispatches the native menu command.
         workspace.focus_pane(PaneSlot::Right, window, cx);
-        workspace.open_recent_connection_in_slot(recent_id, PaneSlot::Left, window, cx);
+        (left_tab_id, right_tab_id)
+    });
+
+    cx.dispatch_action(ConnectRecent {
+        id: recent_id,
+        slot: PaneSlot::Left,
+    });
+    workspace.read_with(&cx, |workspace, _| {
         assert_eq!(workspace.left_tab().expect("left tab").id, left_tab_id);
         assert_eq!(workspace.right_tab().expect("right tab").id, right_tab_id);
     });
