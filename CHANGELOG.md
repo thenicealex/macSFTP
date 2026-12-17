@@ -5,6 +5,11 @@ based on Keep a Changelog, and releases use semantic versioning.
 
 ## [Unreleased]
 
+### Added
+
+- **Finder External Drag & Drop**:
+  - Added support for dragging files and folders from Finder or other macOS apps directly onto a connected remote pane to start an upload plan, or onto a local pane to start an offline local copy, with non-shifting drag-over highlight, path sanitization, and clear status prompts when dropped onto an empty or disconnected pane.
+
 ## [0.9.0] - 2026-12-15
 
 ### Added

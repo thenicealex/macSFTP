@@ -1,12 +1,33 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use gpui_kit::Context;
 use macsftp_core::{
-    AppCommand, EntryPath, FileKind, FsSide, LocalPath, PaneSlot, RemotePath, TabId,
-    TransferEndpoint,
+    AppCommand, EntryPath, FileKind, FsSide, LocalPath, PaneSlot, PaneTarget, RemotePath, TabId,
+    TransferEndpoint, is_bidi_or_control,
 };
 use tracing::warn;
 
 use crate::resources::{ActiveResources, ActiveTransfers};
+use crate::workspace::WorkspaceSurface;
 use crate::workspace::helpers::*;
+
+fn sanitize_external_drop_paths(paths: &[PathBuf]) -> Vec<LocalPath> {
+    let mut seen = HashSet::new();
+    let mut sanitized = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        if path_str.is_empty() || path_str.chars().any(is_bidi_or_control) {
+            continue;
+        }
+        if seen.insert(path_str) {
+            sanitized.push(LocalPath::new(path_str));
+        }
+    }
+    sanitized
+}
 
 impl crate::workspace::Workspace {
     /// Whether the two active panes currently form a transferable pair
@@ -133,6 +154,64 @@ impl crate::workspace::Workspace {
         }
     }
 
+    /// Whether dropping external macOS files onto `slot` can start a transfer.
+    pub(crate) fn pane_accepts_external_drop(&self, slot: PaneSlot, cx: &gpui_kit::App) -> bool {
+        if self.surface != WorkspaceSurface::Files || self.top_overlay(cx).is_some() {
+            return false;
+        }
+        let Some(tab) = self.active_tab(slot) else {
+            return false;
+        };
+        match &tab.target {
+            PaneTarget::Local(local) => local.path.is_some(),
+            PaneTarget::Remote(remote) => {
+                connected_transfer_session(tab).is_some() && remote.pane.path.is_some()
+            }
+            PaneTarget::Empty => false,
+        }
+    }
+
+    /// Handle files or folders dragged from Finder or another macOS app onto `slot`.
+    pub(crate) fn begin_external_drop(
+        &mut self,
+        slot: PaneSlot,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) {
+        if self.surface != WorkspaceSurface::Files || self.top_overlay(cx).is_some() {
+            return;
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let Some(target_tab) = self.active_tab(slot) else {
+            return;
+        };
+        let target_tab_id = target_tab.id;
+        let target_side = target_tab.fs_side();
+        let sources = sanitize_external_drop_paths(paths);
+        if sources.is_empty() {
+            self.show_status("Dropped items have no usable paths.".into(), cx);
+            cx.notify();
+            return;
+        }
+        match target_side {
+            Some(FsSide::Remote) => {
+                self.begin_upload_to_tab(target_tab_id, None, sources, cx);
+            }
+            Some(FsSide::Local) => {
+                self.begin_local_copy_to_tab(target_tab_id, None, sources, cx);
+            }
+            None => {
+                self.show_status(
+                    "Open a local folder or connect to a server before dropping files here.".into(),
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn begin_local_copy_between(
         &mut self,
         source_tab_id: TabId,
@@ -140,8 +219,24 @@ impl crate::workspace::Workspace {
         sources: Vec<LocalPath>,
         cx: &mut Context<Self>,
     ) {
-        let Some(source_tab) = self.state.find_tab(source_tab_id) else {
-            return;
+        self.begin_local_copy_to_tab(target_tab_id, Some(source_tab_id), sources, cx);
+    }
+
+    fn begin_local_copy_to_tab(
+        &mut self,
+        target_tab_id: TabId,
+        source_tab_id: Option<TabId>,
+        sources: Vec<LocalPath>,
+        cx: &mut Context<Self>,
+    ) {
+        let source_tab = match source_tab_id {
+            Some(tab_id) => {
+                let Some(tab) = self.state.find_tab(tab_id) else {
+                    return;
+                };
+                Some(tab)
+            }
+            None => None,
         };
         let Some(target_tab) = self.state.find_tab(target_tab_id) else {
             return;
@@ -158,7 +253,7 @@ impl crate::workspace::Workspace {
         }
 
         let source_is_dir = sources.len() == 1
-            && (source_tab.local().is_some_and(|local| {
+            && (source_tab.and_then(|tab| tab.local()).is_some_and(|local| {
                 local
                     .entries
                     .iter()
@@ -179,7 +274,7 @@ impl crate::workspace::Workspace {
         };
         let metadata_policy = cx.resources().config.config().metadata_policy.clone();
         let command = AppCommand::StartTransfer(macsftp_core::StartTransferCommand {
-            tab_id: source_tab_id,
+            tab_id: source_tab_id.unwrap_or(target_tab_id),
             session_epoch: 0,
             profile_id: macsftp_core::ProfileId::default(),
             remote_connection_key: None,
@@ -204,8 +299,24 @@ impl crate::workspace::Workspace {
         sources: Vec<LocalPath>,
         cx: &mut Context<Self>,
     ) {
-        let Some(local_tab) = self.state.find_tab(local_tab_id) else {
-            return;
+        self.begin_upload_to_tab(remote_tab_id, Some(local_tab_id), sources, cx);
+    }
+
+    fn begin_upload_to_tab(
+        &mut self,
+        remote_tab_id: TabId,
+        local_tab_id: Option<TabId>,
+        sources: Vec<LocalPath>,
+        cx: &mut Context<Self>,
+    ) {
+        let local_tab = match local_tab_id {
+            Some(tab_id) => {
+                let Some(tab) = self.state.find_tab(tab_id) else {
+                    return;
+                };
+                Some(tab)
+            }
+            None => None,
         };
         let Some(remote_tab) = self.state.find_tab(remote_tab_id) else {
             return;
@@ -233,7 +344,7 @@ impl crate::workspace::Workspace {
 
         let source_is_dir = sources.len() == 1
             && local_tab
-                .local()
+                .and_then(|tab| tab.local())
                 .and_then(|local| local.entries.iter().find(|entry| entry.path == sources[0]))
                 .map(|entry| entry.kind == FileKind::Directory)
                 .or_else(|| {
@@ -246,8 +357,7 @@ impl crate::workspace::Workspace {
             match append_remote_name(&remote_directory, &sources[0]) {
                 Some(path) => path,
                 None => {
-                    self.status_message =
-                        Some("The selected upload item has no usable name.".into());
+                    self.show_status("The selected upload item has no usable name.".into(), cx);
                     cx.notify();
                     return;
                 }

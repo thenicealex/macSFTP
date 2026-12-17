@@ -1741,6 +1741,8 @@ impl crate::workspace::Workspace {
             PaneSlot::Right => TextInputTarget::RightFilter,
         };
         let viewport_selector = format!("{list_container_id}-viewport");
+        let accepts_external_drop = self.pane_accepts_external_drop(slot, cx);
+        let external_drop_background = theme.colors.element_selected;
 
         // The panes share the content area by flex weight, so the divider's
         // ratio decides how much each slot gets (see `pane_split`).
@@ -1779,6 +1781,18 @@ impl crate::workspace::Workspace {
                     },
                 ),
             )
+            .drag_over::<gpui_kit::ExternalPaths>(move |style, _payload, _window, _cx| {
+                if accepts_external_drop {
+                    style.bg(external_drop_background)
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(
+                move |workspace, payload: &gpui_kit::ExternalPaths, _window, cx| {
+                    workspace.begin_external_drop(slot, payload.paths(), cx);
+                },
+            ))
             .on_drop(cx.listener(move |workspace, payload: &DragPayload, _window, cx| {
                 if payload.source_slot == slot {
                     return;

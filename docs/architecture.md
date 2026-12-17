@@ -261,6 +261,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - 只在内容溢出时显示 track/thumb，thumb 必须可拖动、track 点击按 viewport 翻页、滚轮与键盘滚动后位置同步；隐藏原生滚动条避免双滚动条。
 - 窄 pane、短窗口和动态内容变化后，thumb 大小与位置必须重新反映真实 viewport，不能遮挡主要操作或造成列表宽度跳变。
 - 跨 pane 拖拽携带 `source_tab_id`、`source_slot` 与整个选区，而不是被抓住的那一行：拖拽 payload 在抓取行属于当前选区时展开为分区的全部选中路径，否则只携带该行。同槽位释放直接忽略；拖到对侧 pane 时按两侧活动 tab 的实际端类型分派（支持任意左右方向的 `Local ↔ Remote`、`Local ↔ Local` 与双侧已连接 `Remote ↔ Remote`），搬走全部路径。上传与本地复制把整组交给同一个 plan（本地遍历不需要远端连接）；下载与远端中转因为远端 planner 每次解析一棵远端树，必须**每个源各发一个单源 plan**，目标为「目标目录/源名」。
+- 从 Finder 或其他 macOS 应用拖入外部文件/目录（`gpui_kit::ExternalPaths`）：拖到已连接 `Remote` pane 直接发起标准 `Upload` plan，拖到 `Local` pane 发起离线 `LocalCopy` plan，拖到 `Empty` 或未连接远端 pane 时不发 command 并给出清晰状态栏提示；过滤非 UTF-8、空路径及含控制/Bidi 字符的路径并去重；在 `Settings` 或任意阻塞浮层（`top_overlay()`）激活期间忽略外部投放。
 
 ### 12.4 安全决策显式
 

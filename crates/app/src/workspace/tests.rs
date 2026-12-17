@@ -16522,3 +16522,277 @@ fn pane_shortcuts_are_blocked_when_overlay_blocks_pane_input(cx: &mut TestAppCon
     std::fs::remove_dir_all(&dir_a).expect("remove dir_a");
     std::fs::remove_dir_all(&dir_b).expect("remove dir_b");
 }
+
+#[gpui_kit::test]
+fn external_drop_onto_connected_remote_pane_uploads_files_and_directories(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+    });
+    let _ = channels.command_rx.try_recv();
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope,
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. Single external file targets `<remote_root>/<filename>`.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(
+            workspace.pane_accepts_external_drop(PaneSlot::Right, cx),
+            "connected remote pane with path must accept external drops"
+        );
+        workspace.begin_external_drop(
+            PaneSlot::Right,
+            &[std::path::PathBuf::from("/tmp/external-report.txt")],
+            cx,
+        );
+        assert!(
+            workspace.transfer_drawer.open,
+            "external upload must open transfer drawer"
+        );
+    });
+    let command = channels
+        .command_rx
+        .try_recv()
+        .expect("single external file drop must emit StartTransfer");
+    match command {
+        AppCommand::StartTransfer(transfer) => {
+            assert_eq!(transfer.direction, TransferDirection::Upload);
+            assert_eq!(
+                transfer.sources,
+                vec![TransferEndpoint::Local(LocalPath::new(
+                    "/tmp/external-report.txt"
+                ))]
+            );
+            assert_eq!(
+                transfer.destination,
+                TransferEndpoint::Remote(RemotePath::new(format!(
+                    "{TEST_REMOTE_ROOT}/external-report.txt"
+                )))
+            );
+        }
+        other => panic!("expected StartTransfer, got {other:?}"),
+    }
+
+    // 2. Single external directory targets `<remote_root>` directly.
+    let drop_dir =
+        std::env::temp_dir().join(format!("macsftp-external-drop-dir-{}", std::process::id()));
+    std::fs::create_dir_all(&drop_dir).expect("create temp drop directory");
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.begin_external_drop(PaneSlot::Right, std::slice::from_ref(&drop_dir), cx);
+    });
+    let command = channels
+        .command_rx
+        .try_recv()
+        .expect("directory external drop must emit StartTransfer");
+    match command {
+        AppCommand::StartTransfer(transfer) => {
+            assert_eq!(transfer.direction, TransferDirection::Upload);
+            assert_eq!(
+                transfer.destination,
+                TransferEndpoint::Remote(RemotePath::new(TEST_REMOTE_ROOT))
+            );
+        }
+        other => panic!("expected StartTransfer, got {other:?}"),
+    }
+    std::fs::remove_dir_all(&drop_dir).expect("remove temp drop directory");
+
+    // 3. Multiple external files deduplicate identical paths and target `<remote_root>`.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.begin_external_drop(
+            PaneSlot::Right,
+            &[
+                std::path::PathBuf::from("/tmp/one.txt"),
+                std::path::PathBuf::from("/tmp/two.txt"),
+                std::path::PathBuf::from("/tmp/one.txt"),
+            ],
+            cx,
+        );
+    });
+    let command = channels
+        .command_rx
+        .try_recv()
+        .expect("multi-file external drop must emit StartTransfer");
+    match command {
+        AppCommand::StartTransfer(transfer) => {
+            assert_eq!(transfer.direction, TransferDirection::Upload);
+            assert_eq!(
+                transfer.sources,
+                vec![
+                    TransferEndpoint::Local(LocalPath::new("/tmp/one.txt")),
+                    TransferEndpoint::Local(LocalPath::new("/tmp/two.txt")),
+                ]
+            );
+            assert_eq!(
+                transfer.destination,
+                TransferEndpoint::Remote(RemotePath::new(TEST_REMOTE_ROOT))
+            );
+        }
+        other => panic!("expected StartTransfer, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn external_drop_onto_local_pane_starts_local_copy(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let expected_local_dir = workspace.read_with(&cx, |workspace, cx| {
+        assert!(
+            workspace.pane_accepts_external_drop(PaneSlot::Left, cx),
+            "left local pane with path must accept external drops"
+        );
+        workspace
+            .left_tab()
+            .and_then(|tab| tab.local())
+            .and_then(|local| local.path.clone())
+            .expect("left tab has default local path")
+    });
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.begin_external_drop(
+            PaneSlot::Left,
+            &[std::path::PathBuf::from("/tmp/finder-notes.md")],
+            cx,
+        );
+        assert!(workspace.transfer_drawer.open);
+    });
+
+    let command = channels
+        .command_rx
+        .try_recv()
+        .expect("external drop onto local pane must emit LocalCopy StartTransfer");
+    match command {
+        AppCommand::StartTransfer(transfer) => {
+            assert_eq!(transfer.direction, TransferDirection::LocalCopy);
+            assert_eq!(
+                transfer.sources,
+                vec![TransferEndpoint::Local(LocalPath::new(
+                    "/tmp/finder-notes.md"
+                ))]
+            );
+            assert_eq!(
+                transfer.destination,
+                TransferEndpoint::Local(LocalPath::new(
+                    std::path::Path::new(expected_local_dir.as_str())
+                        .join("finder-notes.md")
+                        .display()
+                        .to_string()
+                ))
+            );
+        }
+        other => panic!("expected LocalCopy StartTransfer, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn external_drop_onto_empty_or_disconnected_pane_shows_status_without_command(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+
+    // 1. Default right pane is Empty.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(!workspace.pane_accepts_external_drop(PaneSlot::Right, cx));
+        workspace.begin_external_drop(
+            PaneSlot::Right,
+            &[std::path::PathBuf::from("/tmp/dropped.txt")],
+            cx,
+        );
+        assert!(
+            workspace
+                .status_message
+                .as_ref()
+                .is_some_and(|line| line.message.contains("before dropping files")),
+            "dropping onto Empty pane must explain how to prepare the pane"
+        );
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "dropping onto Empty pane must not emit a command"
+    );
+
+    // 2. Disconnected remote tab on the right pane.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(!workspace.pane_accepts_external_drop(PaneSlot::Right, cx));
+        workspace.begin_external_drop(
+            PaneSlot::Right,
+            &[std::path::PathBuf::from("/tmp/dropped.txt")],
+            cx,
+        );
+        assert!(
+            workspace.status_message.as_ref().is_some_and(|line| line
+                .message
+                .contains("Connect to the server before uploading")),
+            "dropping onto disconnected remote pane must prompt to connect"
+        );
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "dropping onto disconnected remote pane must not emit a command"
+    );
+}
+
+#[gpui_kit::test]
+fn external_drop_filters_unsafe_paths_and_respects_overlays_and_settings(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+
+    // 1. Unsafe bidi / control paths are rejected without emitting a transfer.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.begin_external_drop(
+            PaneSlot::Left,
+            &[
+                std::path::PathBuf::from("/tmp/bad\u{202E}name.txt"),
+                std::path::PathBuf::from("/tmp/bad\nname.txt"),
+            ],
+            cx,
+        );
+        assert!(
+            workspace
+                .status_message
+                .as_ref()
+                .is_some_and(|line| line.message.contains("no usable paths")),
+            "all-unsafe external paths must surface a clear status message"
+        );
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+
+    // 2. Settings surface blocks external drops.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.surface = WorkspaceSurface::Settings;
+        assert!(!workspace.pane_accepts_external_drop(PaneSlot::Left, cx));
+        workspace.begin_external_drop(
+            PaneSlot::Left,
+            &[std::path::PathBuf::from("/tmp/valid.txt")],
+            cx,
+        );
+        workspace.surface = WorkspaceSurface::Files;
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+
+    // 3. Blocking overlay (About) blocks external drops.
+    cx.dispatch_action(ShowAbout);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(workspace.top_overlay(cx).is_some());
+        assert!(!workspace.pane_accepts_external_drop(PaneSlot::Left, cx));
+        workspace.begin_external_drop(
+            PaneSlot::Left,
+            &[std::path::PathBuf::from("/tmp/valid.txt")],
+            cx,
+        );
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+}
