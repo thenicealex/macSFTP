@@ -19,8 +19,8 @@ use crate::app_actions::{
     CopyPath, CopyRecentEndpoint, DeleteSelection, DownloadSelection, ForgetRecent,
     MoveTabContextAction, NewFolder, NewTabInSlotAction, OpenSelectedEntry,
     OpenWithApplicationContextAction, OpenWithOtherContextAction, PasteFiles, QuickLookSelection,
-    RefreshPane, RenameEntry, ShowInFinder, SwitchTabToLocalAction, ToggleHiddenFiles,
-    TransferSelection, UploadSelection,
+    RefreshPane, RenameEntry, SearchDirectory, ShowInFinder, SwitchTabToLocalAction,
+    ToggleHiddenFiles, TransferSelection, UploadSelection,
 };
 use crate::workspace::Workspace;
 use crate::workspace::helpers::connected_transfer_session;
@@ -128,6 +128,7 @@ pub(crate) fn file_context_menu(
             let enabled = side == FsSide::Local || self_connected;
             RichMenu::new()
                 .action_with_options("New Folder…", !enabled, None, Box::new(NewFolder))
+                .action_with_options("Search Folder…", !enabled, None, Box::new(SearchDirectory))
                 .separator()
                 .action_with_options("Refresh", !enabled, None, Box::new(RefreshPane))
                 .separator()
@@ -1174,6 +1175,7 @@ mod tests {
             rich_layout(&menu.items),
             vec![
                 (Some("New Folder…"), false),
+                (Some("Search Folder…"), false),
                 (None, false),
                 (Some("Refresh"), false),
                 (None, false),
@@ -1181,6 +1183,7 @@ mod tests {
             ]
         );
         assert_rich_action::<NewFolder>(&menu, "New Folder…");
+        assert_rich_action::<SearchDirectory>(&menu, "Search Folder…");
         assert_rich_action::<RefreshPane>(&menu, "Refresh");
         assert_rich_action::<ToggleHiddenFiles>(&menu, "Show Hidden Files");
 
@@ -1199,6 +1202,7 @@ mod tests {
             rich_layout(&offline.items),
             vec![
                 (Some("New Folder…"), true),
+                (Some("Search Folder…"), true),
                 (None, false),
                 (Some("Refresh"), true),
                 (None, false),

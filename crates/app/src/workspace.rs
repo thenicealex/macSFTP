@@ -190,12 +190,12 @@ use crate::app_actions::{
     NewTabInSlotAction, OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry,
     OpenSettings, OpenWithApplicationContextAction, OpenWithOtherContextAction, PageDown, PageUp,
     ParentDirectory, PasteFiles, QuickLookSelection, ReconnectTab, RefreshPane, RenameEntry,
-    SelectAllEntries, SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend,
-    SelectPrevEntry, SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
-    SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
-    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
-    SwitchTabToLocalAction, TabSwitcherNext, TabSwitcherPrev, ToggleHiddenFiles, TransferSelection,
-    UploadEditedFile, UploadSelection, ZoomWindow,
+    SearchDirectory, SelectAllEntries, SelectFirstEntry, SelectLastEntry, SelectNextEntry,
+    SelectNextEntryExtend, SelectPrevEntry, SelectPrevEntryExtend, ShowAbout, ShowInFinder,
+    ShowTransferDrawer, SortByDateModifiedAscending, SortByDateModifiedDescending,
+    SortByNameAscending, SortByNameDescending, SortBySizeAscending, SortBySizeDescending,
+    SwapActiveTabs, SwitchTabToLocalAction, TabSwitcherNext, TabSwitcherPrev, ToggleHiddenFiles,
+    TransferSelection, UploadEditedFile, UploadSelection, ZoomWindow,
 };
 use crate::resources::ActiveResources;
 use crate::session_coordinator::SessionCoordinator;
@@ -256,6 +256,11 @@ pub struct Workspace {
     context_menu_request_id: u64,
     /// The link resolution whose “Checking the link…” line is still showing.
     pending_link_check: Option<PendingLinkCheck>,
+    /// Monotonically incremented id for recursive directory search requests.
+    next_search_id: u64,
+    /// One-shot entry to highlight and scroll into view after a search hit
+    /// navigates a tab into its parent directory.
+    pending_reveal_paths: std::collections::HashMap<TabId, EntryPath>,
     config_error: Option<SharedString>,
     log_file: LocalPath,
     connect_form_ui: view_state::ConnectFormUi,
@@ -368,6 +373,8 @@ impl Workspace {
             status_generation: 0,
             context_menu_request_id: 0,
             pending_link_check: None,
+            next_search_id: 1,
+            pending_reveal_paths: std::collections::HashMap::new(),
             config_error,
             log_file,
             connect_form_ui: view_state::ConnectFormUi::new(cx.focus_handle()),
@@ -847,6 +854,19 @@ impl Workspace {
             self.text_inputs.remove(&TextInputTarget::ChmodOctal);
             cleared = true;
         }
+        if self
+            .modal_inputs
+            .directory_search
+            .as_ref()
+            .is_some_and(|state| state.scope.tab_id() == tab_id)
+        {
+            self.abort_in_flight_directory_search(cx);
+            self.modal_inputs.directory_search = None;
+            self.text_inputs
+                .remove(&TextInputTarget::DirectorySearchQuery);
+            cleared = true;
+        }
+        self.pending_reveal_paths.remove(&tab_id);
         if self
             .modal_inputs
             .inline_edit
@@ -2259,6 +2279,12 @@ impl Render for Workspace {
                 }
                 workspace.open_chmod_modal(window, cx);
             }))
+            .on_action(cx.listener(|workspace, _: &SearchDirectory, window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
+                workspace.open_directory_search_modal(window, cx);
+            }))
             .on_action(
                 cx.listener(|workspace, _: &ToggleHiddenFiles, _window, cx| {
                     if workspace.pane_input_blocked(cx) {
@@ -2370,6 +2396,7 @@ impl Render for Workspace {
             .children(self.render_keyboard_interactive_modal(window, cx))
             .children(self.render_host_key_modal(window, cx))
             .children(self.render_transfer_conflict_modal(window, cx))
+            .children(self.render_directory_search_modal(window, cx))
             .children(self.render_chmod_modal(window, cx))
             .children(self.render_delete_confirm_modal(window, cx))
             .children(self.render_profile_delete_confirm_modal(window, cx))
@@ -2388,6 +2415,7 @@ mod command_palette;
 mod connect_form;
 mod connection_fields;
 mod context_menu;
+mod directory_search;
 mod drawer_height;
 mod event_handling;
 mod file_ops;

@@ -4257,3 +4257,158 @@ async fn runtime_remote_chmod_handles_single_recursive_symlinks_and_root_guard()
     let _ = std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o700));
     shutdown_transfer_runtime(controller);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_remote_directory_search_matches_skips_symlink_loops_truncates_and_cancels() {
+    let Some(server) = SshTestServer::spawn() else {
+        return;
+    };
+    let (controller, mut events) = connected_transfer_runtime(&server).await;
+
+    let search_root = server.fixture_dir.join("search-tree");
+    std::fs::create_dir_all(search_root.join("app/logs")).expect("create app/logs");
+    std::fs::create_dir_all(search_root.join(".secret")).expect("create .secret");
+    std::fs::write(search_root.join("root.log"), b"root").expect("write root.log");
+    std::fs::write(search_root.join("app/logs/Error.LOG"), b"err").expect("write Error.LOG");
+    std::fs::write(search_root.join(".secret/hidden.log"), b"hid").expect("write hidden.log");
+    // Symlink cycle back to root must be skipped without looping.
+    std::os::unix::fs::symlink(&search_root, search_root.join("app/cycle-link"))
+        .expect("create symlink cycle");
+
+    // 1. Case-insensitive wildcard search excluding hidden directories.
+    let first_id = macsftp_core::DirectorySearchId(1);
+    controller
+        .client()
+        .try_send(AppCommand::SearchRemoteDir(
+            macsftp_core::SearchRemoteDirCommand {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+                search_id: first_id,
+                root: RemotePath::new(search_root.display().to_string()),
+                pattern: "*.log".to_string(),
+                case_sensitive: false,
+                include_hidden: false,
+                max_depth: 8,
+                max_results: 50,
+                max_dirs: 200,
+            },
+        ))
+        .expect("send first remote search");
+
+    let mut hits = Vec::new();
+    let summary = loop {
+        match next_runtime_event(&mut events, "first remote search event").await {
+            AppEvent::RemoteSearchBatch(scoped) => {
+                assert_eq!(scoped.scope.tab_id, TAB);
+                assert_eq!(scoped.payload.search_id, first_id);
+                hits.extend(scoped.payload.hits);
+            }
+            AppEvent::RemoteSearchCompleted(scoped) => {
+                assert_eq!(scoped.payload.search_id, first_id);
+                break scoped.payload;
+            }
+            other => panic!("unexpected event during first remote search: {other:?}"),
+        }
+    };
+    let mut matched_pairs: Vec<(String, String)> = hits
+        .iter()
+        .map(|hit| (hit.entry.name.clone(), hit.relative_parent.clone()))
+        .collect();
+    matched_pairs.sort();
+    assert_eq!(
+        matched_pairs,
+        vec![
+            ("Error.LOG".to_string(), "app/logs".to_string()),
+            ("root.log".to_string(), String::new()),
+        ]
+    );
+    assert_eq!(summary.matched_count, 2);
+    assert!(!summary.truncated);
+
+    // 2. Include hidden + case-sensitive + max_results=1 truncation.
+    let second_id = macsftp_core::DirectorySearchId(2);
+    controller
+        .client()
+        .try_send(AppCommand::SearchRemoteDir(
+            macsftp_core::SearchRemoteDirCommand {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+                search_id: second_id,
+                root: RemotePath::new(search_root.display().to_string()),
+                pattern: "*.log".to_string(),
+                case_sensitive: true,
+                include_hidden: true,
+                max_depth: 8,
+                max_results: 1,
+                max_dirs: 200,
+            },
+        ))
+        .expect("send second remote search");
+
+    let mut second_hits = Vec::new();
+    let second_summary = loop {
+        match next_runtime_event(&mut events, "second remote search event").await {
+            AppEvent::RemoteSearchBatch(scoped) => {
+                assert_eq!(scoped.payload.search_id, second_id);
+                second_hits.extend(scoped.payload.hits);
+            }
+            AppEvent::RemoteSearchCompleted(scoped) => {
+                assert_eq!(scoped.payload.search_id, second_id);
+                break scoped.payload;
+            }
+            other => panic!("unexpected event during second remote search: {other:?}"),
+        }
+    };
+    assert_eq!(second_hits.len(), 1);
+    assert!(second_summary.truncated);
+
+    // 3. CancelRemoteSearch aborts cleanly and browsing remains responsive.
+    let third_id = macsftp_core::DirectorySearchId(3);
+    controller
+        .client()
+        .try_send(AppCommand::SearchRemoteDir(
+            macsftp_core::SearchRemoteDirCommand {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+                search_id: third_id,
+                root: RemotePath::new(search_root.display().to_string()),
+                pattern: "*".to_string(),
+                case_sensitive: false,
+                include_hidden: true,
+                max_depth: 8,
+                max_results: 50,
+                max_dirs: 200,
+            },
+        ))
+        .expect("send third remote search");
+    controller
+        .client()
+        .try_send(AppCommand::CancelRemoteSearch {
+            tab_id: TAB,
+            search_id: third_id,
+        })
+        .expect("send cancel remote search");
+
+    // Verify main browsing actor still responds immediately with ReadRemoteDir.
+    controller
+        .client()
+        .try_send(AppCommand::ReadRemoteDir {
+            tab_id: TAB,
+            path: RemotePath::new(search_root.display().to_string()),
+        })
+        .expect("send ReadRemoteDir after search");
+    loop {
+        match next_runtime_event(&mut events, "ReadRemoteDir after search").await {
+            AppEvent::RemoteSearchBatch(_) | AppEvent::RemoteSearchCompleted(_) => continue,
+            AppEvent::RemoteDirLoading(_) => continue,
+            AppEvent::RemoteDirLoaded(scoped) => {
+                assert_eq!(scoped.scope.tab_id, TAB);
+                break;
+            }
+            other => panic!("unexpected event waiting for ReadRemoteDir: {other:?}"),
+        }
+    }
+
+    shutdown_transfer_runtime(controller);
+}

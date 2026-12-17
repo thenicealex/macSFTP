@@ -754,6 +754,9 @@ impl crate::workspace::Workspace {
                 {
                     workspace.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
                 }
+                if !preserve_view {
+                    workspace.apply_pending_reveal(tab_id, cx);
+                }
                 cx.notify();
             });
         })

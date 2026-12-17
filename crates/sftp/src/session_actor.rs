@@ -126,6 +126,12 @@ pub enum RemoteSessionRequest {
         check_id: EditCheckId,
         path: RemotePath,
     },
+    /// Recursively search a remote directory on a dedicated SFTP channel so
+    /// interactive browsing stays responsive.
+    SearchRemoteDir {
+        command: macsftp_core::SearchRemoteDirCommand,
+        cancel: CancellationToken,
+    },
 }
 
 /// Upper bound when chasing a remote symlink chain at open time. Servers cap
@@ -430,6 +436,47 @@ impl RemoteSessionActor {
                     }
                 }
             }
+            RemoteSessionRequest::SearchRemoteDir { command, cancel } => {
+                let shared_connection = self.shared_connection.clone();
+                let event_tx = self.event_tx.clone();
+                let scope = scope.clone();
+                let (_active_at_start, channel_lease) =
+                    shared_connection.reserve_transfer_channel();
+                std::mem::drop(tokio::spawn(async move {
+                    let _channel_lease = channel_lease;
+                    let connection_lost = shared_connection.connection_lost.clone();
+                    let open_result = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = connection_lost.cancelled() => return,
+                        result = open_transfer_sftp(&shared_connection.handle) => result,
+                    };
+                    match open_result {
+                        Ok(search_sftp) => {
+                            run_remote_directory_search(
+                                search_sftp,
+                                scope,
+                                command,
+                                event_tx,
+                                cancel,
+                                connection_lost,
+                            )
+                            .await;
+                        }
+                        Err(error) => {
+                            let _ = event_tx
+                                .send_async(AppEvent::RemoteSearchFailed(RemoteScoped::new(
+                                    scope,
+                                    macsftp_core::RemoteSearchFailed {
+                                        search_id: command.search_id,
+                                        error,
+                                    },
+                                )))
+                                .await;
+                        }
+                    }
+                }));
+            }
         }
     }
 
@@ -719,6 +766,171 @@ async fn set_remote_permissions_recursive(
         set_remote_permissions_single(sftp, &dir, bits).await?;
     }
     Ok(())
+}
+
+/// Iterative BFS recursive directory search on an independent SFTP channel.
+/// Skips symbolic-link directories so search never loops or escapes the tree.
+async fn run_remote_directory_search(
+    sftp: SftpSession,
+    scope: RemoteEventScope,
+    command: macsftp_core::SearchRemoteDirCommand,
+    event_tx: flume::Sender<AppEvent>,
+    cancel: CancellationToken,
+    connection_lost: CancellationToken,
+) {
+    const BATCH_FLUSH_SIZE: usize = 25;
+
+    let raw_root = command.root.as_str();
+    if raw_root.is_empty() || raw_root.contains('\0') || raw_root.chars().any(is_bidi_or_control) {
+        let _ = event_tx
+            .send_async(AppEvent::RemoteSearchFailed(RemoteScoped::new(
+                scope,
+                macsftp_core::RemoteSearchFailed {
+                    search_id: command.search_id,
+                    error: UserFacingError::new(
+                        ErrorCode::Unknown,
+                        "Invalid Folder Path",
+                        "The selected remote folder cannot be searched.",
+                    ),
+                },
+            )))
+            .await;
+        return;
+    }
+
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((command.root.clone(), 0usize));
+    let mut batch: Vec<macsftp_core::RemoteSearchHit> = Vec::with_capacity(BATCH_FLUSH_SIZE);
+    let mut scanned_dirs = 0usize;
+    let mut skipped_dirs = 0usize;
+    let mut matched_count = 0usize;
+    let mut truncated = false;
+
+    while let Some((dir_path, depth)) = queue.pop_front() {
+        if cancel.is_cancelled() || connection_lost.is_cancelled() {
+            return;
+        }
+        if matched_count >= command.max_results || scanned_dirs >= command.max_dirs {
+            truncated = true;
+            break;
+        }
+
+        let read_result = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = connection_lost.cancelled() => return,
+            result = sftp.read_dir(dir_path.as_str()) => result,
+        };
+
+        let entries = match read_result {
+            Ok(read_dir) => read_dir,
+            Err(error) => {
+                if depth == 0 {
+                    let _ = event_tx
+                        .send_async(AppEvent::RemoteSearchFailed(RemoteScoped::new(
+                            scope,
+                            macsftp_core::RemoteSearchFailed {
+                                search_id: command.search_id,
+                                error: remote_fs_error("Folder Couldn’t Be Searched", &error),
+                            },
+                        )))
+                        .await;
+                    return;
+                }
+                skipped_dirs += 1;
+                continue;
+            }
+        };
+
+        scanned_dirs += 1;
+        let relative_parent =
+            macsftp_core::relative_parent_path(command.root.as_str(), dir_path.as_str());
+
+        for dir_entry in entries {
+            let name = dir_entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let is_hidden = name.starts_with('.');
+            if !command.include_hidden && is_hidden {
+                continue;
+            }
+            let mut remote_entry = remote_entry_from_dir_entry(dir_entry);
+            remote_entry.path = dir_path.join(&remote_entry.name);
+
+            if macsftp_core::matches_search_pattern(
+                &remote_entry.name,
+                &command.pattern,
+                command.case_sensitive,
+            ) {
+                if matched_count < command.max_results {
+                    matched_count += 1;
+                    batch.push(macsftp_core::RemoteSearchHit {
+                        entry: remote_entry.clone(),
+                        relative_parent: relative_parent.clone(),
+                    });
+                    if batch.len() >= BATCH_FLUSH_SIZE {
+                        let hits = std::mem::take(&mut batch);
+                        if event_tx
+                            .send_async(AppEvent::RemoteSearchBatch(RemoteScoped::new(
+                                scope.clone(),
+                                macsftp_core::RemoteSearchBatch {
+                                    search_id: command.search_id,
+                                    hits,
+                                    scanned_dirs,
+                                    skipped_dirs,
+                                },
+                            )))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+
+            if remote_entry.kind == FileKind::Directory && depth < command.max_depth {
+                queue.push_back((remote_entry.path, depth + 1));
+            }
+        }
+    }
+
+    if cancel.is_cancelled() || connection_lost.is_cancelled() {
+        return;
+    }
+
+    if !batch.is_empty()
+        && event_tx
+            .send_async(AppEvent::RemoteSearchBatch(RemoteScoped::new(
+                scope.clone(),
+                macsftp_core::RemoteSearchBatch {
+                    search_id: command.search_id,
+                    hits: batch,
+                    scanned_dirs,
+                    skipped_dirs,
+                },
+            )))
+            .await
+            .is_err()
+    {
+        return;
+    }
+
+    let _ = event_tx
+        .send_async(AppEvent::RemoteSearchCompleted(RemoteScoped::new(
+            scope,
+            macsftp_core::RemoteSearchCompleted {
+                search_id: command.search_id,
+                scanned_dirs,
+                skipped_dirs,
+                matched_count,
+                truncated,
+            },
+        )))
+        .await;
 }
 
 fn require_remote_path<'a>(

@@ -4,6 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+mod directory_search;
+pub use directory_search::*;
 mod file_compare;
 pub use file_compare::*;
 mod file_preview;
@@ -3059,6 +3061,14 @@ pub enum AppCommand {
         tab_id: TabId,
         path: RemotePath,
     },
+    /// Recursively search a connected remote directory on an independent SFTP
+    /// channel so interactive browsing stays responsive.
+    SearchRemoteDir(SearchRemoteDirCommand),
+    /// Cooperatively cancel an in-flight remote directory search.
+    CancelRemoteSearch {
+        tab_id: TabId,
+        search_id: DirectorySearchId,
+    },
     /// Resolve a remote listing entry at the moment the user opens it. A
     /// listing keeps symlinks typed as symlinks (no per-entry stat), so the
     /// actor decides here whether the link resolves to a folder, a file, or
@@ -3235,6 +3245,9 @@ pub enum AppEvent {
     KeyboardInteractivePrompt(KeyboardInteractivePrompt),
     RemoteDirLoading(RemoteScoped<RemoteDirLoading>),
     RemoteDirLoaded(RemoteScoped<RemoteDirSnapshot>),
+    RemoteSearchBatch(RemoteScoped<RemoteSearchBatch>),
+    RemoteSearchCompleted(RemoteScoped<RemoteSearchCompleted>),
+    RemoteSearchFailed(RemoteScoped<RemoteSearchFailed>),
     RemoteOperationFailed(RemoteScoped<RemoteOperationFailure>),
     /// Result of opening one remote entry. Carries the actor's live scope so a
     /// resolution that completes after a reconnect or tab close is dropped.
@@ -3396,6 +3409,9 @@ pub enum WindowEvent {
     KeyboardInteractivePrompt(KeyboardInteractivePrompt),
     RemoteDirLoading(RemoteScoped<RemoteDirLoading>),
     RemoteDirLoaded(RemoteScoped<RemoteDirSnapshot>),
+    RemoteSearchBatch(RemoteScoped<RemoteSearchBatch>),
+    RemoteSearchCompleted(RemoteScoped<RemoteSearchCompleted>),
+    RemoteSearchFailed(RemoteScoped<RemoteSearchFailed>),
     RemoteOperationFailed(RemoteScoped<RemoteOperationFailure>),
     /// Result of opening one remote entry. Carries the actor's live scope so a
     /// resolution that completes after a reconnect or tab close is dropped.
@@ -3450,6 +3466,15 @@ impl AppEvent {
             }
             Self::RemoteDirLoaded(scoped) => {
                 RoutedEvent::Window(WindowEvent::RemoteDirLoaded(scoped))
+            }
+            Self::RemoteSearchBatch(scoped) => {
+                RoutedEvent::Window(WindowEvent::RemoteSearchBatch(scoped))
+            }
+            Self::RemoteSearchCompleted(scoped) => {
+                RoutedEvent::Window(WindowEvent::RemoteSearchCompleted(scoped))
+            }
+            Self::RemoteSearchFailed(scoped) => {
+                RoutedEvent::Window(WindowEvent::RemoteSearchFailed(scoped))
             }
             Self::RemoteOperationFailed(scoped) => {
                 RoutedEvent::Window(WindowEvent::RemoteOperationFailed(scoped))
@@ -3558,6 +3583,9 @@ impl WindowEvent {
             Self::KeyboardInteractivePrompt(prompt) => Some(prompt.scope.clone()),
             Self::RemoteDirLoading(scoped) => Some(scoped.scope.clone()),
             Self::RemoteDirLoaded(scoped) => Some(scoped.scope.clone()),
+            Self::RemoteSearchBatch(scoped) => Some(scoped.scope.clone()),
+            Self::RemoteSearchCompleted(scoped) => Some(scoped.scope.clone()),
+            Self::RemoteSearchFailed(scoped) => Some(scoped.scope.clone()),
             Self::RemoteOperationFailed(scoped) => Some(scoped.scope.clone()),
             Self::RemoteEntryResolved(scoped) => Some(scoped.scope.clone()),
             // Epoch-correlated routing failure: filtered by tab + epoch in the

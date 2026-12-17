@@ -234,7 +234,17 @@ impl crate::workspace::Workspace {
                 if let Some(listing) = applied_listing {
                     Self::resync_edit_baselines_on_refresh(tab_id, &listing, cx);
                     self.update_recent_remote_path_for_tab(tab_id, cx);
+                    self.apply_pending_reveal(tab_id, cx);
                 }
+            }
+            WindowEvent::RemoteSearchBatch(scoped) => {
+                self.handle_remote_search_batch(&scoped.scope, scoped.payload);
+            }
+            WindowEvent::RemoteSearchCompleted(scoped) => {
+                self.handle_remote_search_completed(&scoped.scope, scoped.payload);
+            }
+            WindowEvent::RemoteSearchFailed(scoped) => {
+                self.handle_remote_search_failed(&scoped.scope, scoped.payload);
             }
             WindowEvent::RemoteEntryResolved(scoped) => {
                 let tab_id = scoped.scope.tab_id;

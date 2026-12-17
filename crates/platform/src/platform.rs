@@ -234,6 +234,138 @@ pub fn read_local_directory(path: &LocalPath) -> std::io::Result<Vec<LocalEntry>
     Ok(entries)
 }
 
+/// Parameters for a bounded, cancellable local recursive directory search.
+#[derive(Debug, Clone)]
+pub struct LocalDirectorySearchOptions {
+    pub root: LocalPath,
+    pub pattern: String,
+    pub case_sensitive: bool,
+    pub include_hidden: bool,
+    pub max_depth: usize,
+    pub max_results: usize,
+    pub max_dirs: usize,
+}
+
+/// Summary returned when [`search_local_directory`] finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalDirectorySearchSummary {
+    pub hits: Vec<macsftp_core::LocalSearchHit>,
+    pub scanned_dirs: usize,
+    pub skipped_dirs: usize,
+    pub truncated: bool,
+    pub cancelled: bool,
+}
+
+/// Recursively search a local directory using iterative BFS.
+///
+/// Never follows symbolic links when descending so symlink loops and out-of-tree
+/// escapes are impossible. Individual unreadable subdirectories are counted in
+/// `skipped_dirs` without aborting the search; only an unreadable root returns `Err`.
+pub fn search_local_directory(
+    options: &LocalDirectorySearchOptions,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<LocalDirectorySearchSummary> {
+    let raw_root = options.root.as_str();
+    if raw_root.is_empty()
+        || raw_root.contains('\0')
+        || raw_root.chars().any(macsftp_core::is_bidi_or_control)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid local search root path",
+        ));
+    }
+
+    // Validate root readability up front so a missing or unreadable root fails cleanly.
+    let root_entries = read_local_directory(&options.root)?;
+    let mut hits = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut scanned_dirs = 1usize;
+    let mut skipped_dirs = 0usize;
+    let mut truncated = false;
+
+    let process_entries = |dir_path: &LocalPath,
+                           depth: usize,
+                           entries: Vec<LocalEntry>,
+                           hits: &mut Vec<macsftp_core::LocalSearchHit>,
+                           queue: &mut std::collections::VecDeque<(LocalPath, usize)>,
+                           truncated: &mut bool| {
+        let relative_parent =
+            macsftp_core::relative_parent_path(options.root.as_str(), dir_path.as_str());
+        for entry in entries {
+            if !options.include_hidden && entry.is_hidden {
+                continue;
+            }
+            if macsftp_core::matches_search_pattern(
+                &entry.name,
+                &options.pattern,
+                options.case_sensitive,
+            ) {
+                if hits.len() < options.max_results {
+                    hits.push(macsftp_core::LocalSearchHit {
+                        entry: entry.clone(),
+                        relative_parent: relative_parent.clone(),
+                    });
+                } else {
+                    *truncated = true;
+                }
+            }
+            if entry.kind == FileKind::Directory && depth < options.max_depth {
+                queue.push_back((entry.path, depth + 1));
+            }
+        }
+    };
+
+    process_entries(
+        &options.root,
+        0,
+        root_entries,
+        &mut hits,
+        &mut queue,
+        &mut truncated,
+    );
+
+    while let Some((dir_path, depth)) = queue.pop_front() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(LocalDirectorySearchSummary {
+                hits,
+                scanned_dirs,
+                skipped_dirs,
+                truncated,
+                cancelled: true,
+            });
+        }
+        if hits.len() >= options.max_results || scanned_dirs >= options.max_dirs {
+            truncated = true;
+            break;
+        }
+        match read_local_directory(&dir_path) {
+            Ok(entries) => {
+                scanned_dirs += 1;
+                process_entries(
+                    &dir_path,
+                    depth,
+                    entries,
+                    &mut hits,
+                    &mut queue,
+                    &mut truncated,
+                );
+            }
+            Err(_) => {
+                skipped_dirs += 1;
+            }
+        }
+    }
+
+    Ok(LocalDirectorySearchSummary {
+        hits,
+        scanned_dirs,
+        skipped_dirs,
+        truncated,
+        cancelled: false,
+    })
+}
+
 fn trim_trailing_slashes(path: &str) -> &str {
     let trimmed = path.trim_end_matches('/');
 
@@ -1471,6 +1603,80 @@ mod tests {
         let _ = super::set_permissions(&sub_path, 0o700, true);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn search_local_directory_matches_wildcards_skips_symlink_loops_and_respects_limits() {
+        use std::sync::atomic::AtomicBool;
+
+        let root = unique_temp_dir("local-search");
+        std::fs::create_dir_all(root.join("src/nested")).expect("create nested");
+        std::fs::create_dir_all(root.join(".hidden-dir")).expect("create hidden dir");
+        std::fs::write(root.join("app.log"), b"root").expect("write root log");
+        std::fs::write(root.join("src/nested/server.log"), b"nested").expect("write nested log");
+        std::fs::write(root.join(".hidden-dir/secret.log"), b"hidden").expect("write hidden log");
+        // Symlink cycle back to root must never loop.
+        std::os::unix::fs::symlink(&root, root.join("src/loop-link")).expect("create loop link");
+
+        let cancel = AtomicBool::new(false);
+        let summary = super::search_local_directory(
+            &super::LocalDirectorySearchOptions {
+                root: LocalPath::new(root.to_string_lossy().to_string()),
+                pattern: "*.log".to_string(),
+                case_sensitive: false,
+                include_hidden: false,
+                max_depth: 8,
+                max_results: 50,
+                max_dirs: 100,
+            },
+            &cancel,
+        )
+        .expect("local search succeeds");
+        let mut pairs: Vec<(&str, &str)> = summary
+            .hits
+            .iter()
+            .map(|h| (h.entry.name.as_str(), h.relative_parent.as_str()))
+            .collect();
+        pairs.sort();
+        assert_eq!(pairs, vec![("app.log", ""), ("server.log", "src/nested")]);
+        assert!(!summary.truncated);
+        assert!(!summary.cancelled);
+
+        // Including hidden files finds .hidden-dir/secret.log; max_results=1 truncates.
+        let truncated = super::search_local_directory(
+            &super::LocalDirectorySearchOptions {
+                root: LocalPath::new(root.to_string_lossy().to_string()),
+                pattern: "*.log".to_string(),
+                case_sensitive: false,
+                include_hidden: true,
+                max_depth: 8,
+                max_results: 1,
+                max_dirs: 100,
+            },
+            &cancel,
+        )
+        .expect("truncated search succeeds");
+        assert_eq!(truncated.hits.len(), 1);
+        assert!(truncated.truncated);
+
+        // Pre-cancelled search returns cancelled=true cleanly.
+        let pre_cancel = AtomicBool::new(true);
+        let cancelled = super::search_local_directory(
+            &super::LocalDirectorySearchOptions {
+                root: LocalPath::new(root.to_string_lossy().to_string()),
+                pattern: "*.log".to_string(),
+                case_sensitive: false,
+                include_hidden: false,
+                max_depth: 8,
+                max_results: 50,
+                max_dirs: 100,
+            },
+            &pre_cancel,
+        )
+        .expect("cancelled search succeeds");
+        assert!(cancelled.cancelled);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

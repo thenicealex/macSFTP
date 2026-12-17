@@ -17778,3 +17778,294 @@ fn chmod_modal_updates_local_file_permissions_and_rejects_symlinks_and_escape(
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[gpui_kit::test]
+fn directory_search_remote_streams_ignores_stale_reveals_hit_and_cancels(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope.clone(),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. Open modal and start remote search.
+    cx.dispatch_action(crate::app_actions::SearchDirectory);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::DirectorySearchModal)
+        );
+        workspace.update_directory_search_query("*.conf".to_string());
+        workspace.start_directory_search(cx);
+    });
+
+    let search_id = match channels
+        .command_rx
+        .try_recv()
+        .expect("start_directory_search must dispatch SearchRemoteDir")
+    {
+        AppCommand::SearchRemoteDir(cmd) => {
+            assert_eq!(cmd.tab_id, DEFAULT_REMOTE_TAB_ID);
+            assert_eq!(cmd.pattern, "*.conf");
+            cmd.search_id
+        }
+        other => panic!("expected SearchRemoteDir, got {other:?}"),
+    };
+
+    let target_parent = RemotePath::new(format!("{TEST_REMOTE_ROOT}/etc"));
+    let target_file = RemotePath::new(format!("{TEST_REMOTE_ROOT}/etc/app.conf"));
+    let hit_entry = RemoteEntry {
+        name: "app.conf".into(),
+        path: target_file.clone(),
+        kind: FileKind::File,
+        size: Some(128),
+        permissions: Some(0o644),
+        modified_at: None,
+        link_target: None,
+    };
+
+    // 2. Stale search_id batch is ignored; matching search_id batch + completed populates hits.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::RemoteSearchBatch(RemoteScoped::new(
+                scope.clone(),
+                macsftp_core::RemoteSearchBatch {
+                    search_id: macsftp_core::DirectorySearchId(search_id.0 + 99),
+                    hits: vec![macsftp_core::RemoteSearchHit {
+                        entry: hit_entry.clone(),
+                        relative_parent: "stale".into(),
+                    }],
+                    scanned_dirs: 1,
+                    skipped_dirs: 0,
+                },
+            )),
+            window,
+            cx,
+        );
+        assert!(
+            workspace
+                .modal_inputs
+                .directory_search
+                .as_ref()
+                .expect("modal open")
+                .hits
+                .is_empty(),
+            "stale search_id must be ignored"
+        );
+
+        workspace.handle_window_event(
+            WindowEvent::RemoteSearchBatch(RemoteScoped::new(
+                scope.clone(),
+                macsftp_core::RemoteSearchBatch {
+                    search_id,
+                    hits: vec![macsftp_core::RemoteSearchHit {
+                        entry: hit_entry.clone(),
+                        relative_parent: "etc".into(),
+                    }],
+                    scanned_dirs: 3,
+                    skipped_dirs: 0,
+                },
+            )),
+            window,
+            cx,
+        );
+        workspace.handle_window_event(
+            WindowEvent::RemoteSearchCompleted(RemoteScoped::new(
+                scope.clone(),
+                macsftp_core::RemoteSearchCompleted {
+                    search_id,
+                    scanned_dirs: 3,
+                    skipped_dirs: 0,
+                    matched_count: 1,
+                    truncated: false,
+                },
+            )),
+            window,
+            cx,
+        );
+        let state = workspace
+            .modal_inputs
+            .directory_search
+            .as_ref()
+            .expect("modal open");
+        assert!(!state.searching);
+        assert_eq!(state.hits.len(), 1);
+
+        // 3. Activating hit navigates to parent and highlights target when RemoteDirLoaded arrives.
+        workspace.activate_directory_search_hit(0, window, cx);
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("activating remote file hit must request parent ReadRemoteDir")
+    {
+        AppCommand::ReadRemoteDir { tab_id, path } => {
+            assert_eq!(tab_id, DEFAULT_REMOTE_TAB_ID);
+            assert_eq!(path, target_parent);
+        }
+        other => panic!("expected ReadRemoteDir, got {other:?}"),
+    }
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::RemoteDirLoaded(RemoteScoped::new(
+                scope.clone(),
+                macsftp_core::RemoteDirSnapshot {
+                    path: target_parent.clone(),
+                    entries: vec![hit_entry.clone()],
+                },
+            )),
+            window,
+            cx,
+        );
+        assert_eq!(
+            workspace
+                .right_tab()
+                .expect("right tab")
+                .selection
+                .selected_paths,
+            vec![EntryPath::Remote(target_file.clone())],
+            "RemoteDirLoaded must select the pending reveal target"
+        );
+    });
+
+    // 4. Escape while searching sends CancelRemoteSearch.
+    cx.dispatch_action(crate::app_actions::SearchDirectory);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.update_directory_search_query("*.log".to_string());
+        workspace.start_directory_search(cx);
+    });
+    let second_id = match channels.command_rx.try_recv().expect("second search") {
+        AppCommand::SearchRemoteDir(cmd) => cmd.search_id,
+        other => panic!("expected SearchRemoteDir, got {other:?}"),
+    };
+    cx.dispatch_action(CancelActiveModal);
+    cx.run_until_parked();
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("Escape must cancel in-flight remote search")
+    {
+        AppCommand::CancelRemoteSearch { tab_id, search_id } => {
+            assert_eq!(tab_id, DEFAULT_REMOTE_TAB_ID);
+            assert_eq!(search_id, second_id);
+        }
+        other => panic!("expected CancelRemoteSearch, got {other:?}"),
+    }
+
+    // 5. clear_overlays_for_tab while searching closes modal and sends CancelRemoteSearch.
+    cx.dispatch_action(crate::app_actions::SearchDirectory);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.update_directory_search_query("*.txt".to_string());
+        workspace.start_directory_search(cx);
+    });
+    let third_id = match channels.command_rx.try_recv().expect("third search") {
+        AppCommand::SearchRemoteDir(cmd) => cmd.search_id,
+        other => panic!("expected SearchRemoteDir, got {other:?}"),
+    };
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(workspace.clear_overlays_for_tab(DEFAULT_REMOTE_TAB_ID, cx));
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("clear_overlays_for_tab must cancel in-flight remote search")
+    {
+        AppCommand::CancelRemoteSearch { tab_id, search_id } => {
+            assert_eq!(tab_id, DEFAULT_REMOTE_TAB_ID);
+            assert_eq!(search_id, third_id);
+        }
+        other => panic!("expected CancelRemoteSearch, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn directory_search_local_runs_in_background_and_reveals_nested_file(cx: &mut TestAppContext) {
+    let root = unique_temp_dir("local-search-ui");
+    let nested_dir = root.join("sub/deep");
+    std::fs::create_dir_all(&nested_dir).expect("create nested dir");
+    let target = nested_dir.join("notes.md");
+    std::fs::write(&target, b"# hello\n").expect("write notes.md");
+
+    let root_local = LocalPath::new(root.to_string_lossy().into_owned());
+    let nested_local = LocalPath::new(nested_dir.to_string_lossy().into_owned());
+    let target_local = LocalPath::new(target.to_string_lossy().into_owned());
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left tab").id;
+        workspace.set_tab_local_path(left_id, root_local.clone(), window, cx);
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    cx.run_until_parked();
+
+    cx.dispatch_action(crate::app_actions::SearchDirectory);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::DirectorySearchModal)
+        );
+        workspace.update_directory_search_query("*.md".to_string());
+        workspace.start_directory_search(cx);
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "local search must run on background executor without SFTP runtime commands"
+    );
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let state = workspace
+            .modal_inputs
+            .directory_search
+            .as_ref()
+            .expect("modal open");
+        assert!(!state.searching);
+        assert_eq!(state.hits.len(), 1);
+        assert_eq!(state.hits[0].name, "notes.md");
+        assert_eq!(state.hits[0].relative_parent, "sub/deep");
+        workspace.activate_directory_search_hit(0, window, cx);
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        let left = workspace.left_tab().expect("left tab");
+        assert_eq!(
+            left.local().expect("local").path.as_ref(),
+            Some(&nested_local)
+        );
+        assert_eq!(
+            left.selection.selected_paths,
+            vec![EntryPath::Local(target_local.clone())]
+        );
+    });
+    let _ = std::fs::remove_dir_all(&root);
+}

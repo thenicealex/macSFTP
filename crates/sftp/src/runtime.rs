@@ -316,6 +316,7 @@ struct RemoteSessionHandle {
     /// Real actors receive directory requests through this bounded
     /// mailbox. Mock actors intentionally do not implement browsing.
     request_tx: Option<flume::Sender<RemoteSessionRequest>>,
+    active_search: Option<(macsftp_core::DirectorySearchId, CancellationToken)>,
     cancel: CancellationToken,
     join: JoinHandle<()>,
 }
@@ -325,6 +326,9 @@ impl RemoteSessionHandle {
         // Cancel synchronously before spawning the join/abort task so the
         // session's token is already cancelled before any subsequent
         // `reject_all_for_tab` or `reject_stale` wakes its connection task.
+        if let Some((_, search_cancel)) = &self.active_search {
+            search_cancel.cancel();
+        }
         self.cancel.cancel();
         std::mem::drop(tokio::spawn(shutdown_session_tasks(vec![self], timeout)));
     }
@@ -867,6 +871,7 @@ async fn command_dispatch_loop(
                         session_id: cmd.session_id,
                         session_epoch: cmd.session_epoch,
                         request_tx,
+                        active_search: None,
                         cancel,
                         join,
                     },
@@ -955,6 +960,64 @@ async fn command_dispatch_loop(
             }) => {
                 route_resolve_remote_entry(tab_id, session_epoch, path, &sessions, &event_tx).await;
             }
+            Ok(AppCommand::SearchRemoteDir(command)) => {
+                let Some(session) = sessions.handles.get_mut(&command.tab_id) else {
+                    continue;
+                };
+                if session.session_epoch != command.session_epoch {
+                    continue;
+                }
+                if let Some((_, prev_cancel)) = session.active_search.take() {
+                    prev_cancel.cancel();
+                }
+                let Some(request_tx) = &session.request_tx else {
+                    continue;
+                };
+                let search_cancel = CancellationToken::new();
+                let search_id = command.search_id;
+                let scope = RemoteEventScope::new(
+                    command.tab_id,
+                    session.session_id,
+                    session.session_epoch,
+                );
+                match request_tx.try_send(RemoteSessionRequest::SearchRemoteDir {
+                    command,
+                    cancel: search_cancel.clone(),
+                }) {
+                    Ok(()) => {
+                        session.active_search = Some((search_id, search_cancel));
+                    }
+                    Err(_) => {
+                        let _ = event_tx
+                            .send_async(AppEvent::RemoteSearchFailed(RemoteScoped::new(
+                                scope,
+                                macsftp_core::RemoteSearchFailed {
+                                    search_id,
+                                    error: UserFacingError::new(
+                                        ErrorCode::ChannelClosed,
+                                        "Search Couldn’t Start",
+                                        "The remote session is busy or disconnected. Try again.",
+                                    )
+                                    .with_retryable(true),
+                                },
+                            )))
+                            .await;
+                    }
+                }
+            }
+
+            Ok(AppCommand::CancelRemoteSearch { tab_id, search_id }) => {
+                if let Some(session) = sessions.handles.get_mut(&tab_id)
+                    && session
+                        .active_search
+                        .as_ref()
+                        .is_some_and(|(active_id, _)| *active_id == search_id)
+                    && let Some((_, search_cancel)) = session.active_search.take()
+                {
+                    search_cancel.cancel();
+                }
+            }
+
             Ok(AppCommand::ReadRemoteDir { tab_id, path }) => {
                 let Some(session) = sessions.get(&tab_id) else {
                     continue;
@@ -1461,6 +1524,7 @@ mod tests {
                 session_id: SessionId(1),
                 session_epoch: 1,
                 request_tx: None,
+                active_search: None,
                 cancel,
                 join,
             };
@@ -2674,6 +2738,7 @@ mod tests {
             session_id: SessionId(1),
             session_epoch: epoch,
             request_tx,
+            active_search: None,
             cancel: tokio_util::sync::CancellationToken::new(),
             join: tokio::spawn(async {}),
         }

@@ -15,6 +15,7 @@ pub(crate) enum TextInputTarget {
     ConflictRename(ConflictRequestId),
     InlineEdit,
     ChmodOctal,
+    DirectorySearchQuery,
     CommandPalette,
     LeftFilter,
     RightFilter,
@@ -60,6 +61,13 @@ impl Workspace {
                 TextInputTarget::ChmodOctal,
                 chmod.octal_input.value().to_string(),
                 "755",
+            ));
+        }
+        if let Some(search) = &self.modal_inputs.directory_search {
+            drafts.push((
+                TextInputTarget::DirectorySearchQuery,
+                search.query.value().to_string(),
+                "Name or pattern (e.g. *.log)…",
             ));
         }
         if self.palette.open {
@@ -132,6 +140,9 @@ impl Workspace {
                                     TextInputTarget::ChmodOctal => {
                                         workspace.update_chmod_octal_input(value);
                                     }
+                                    TextInputTarget::DirectorySearchQuery => {
+                                        workspace.update_directory_search_query(value);
+                                    }
                                     TextInputTarget::CommandPalette if workspace.palette.open => {
                                         workspace.palette.input.set_value(value);
                                         workspace.palette.selected = 0;
@@ -175,6 +186,9 @@ impl Workspace {
                                 }
                                 TextInputTarget::ChmodOctal => {
                                     workspace.submit_chmod_modal(window, cx)
+                                }
+                                TextInputTarget::DirectorySearchQuery => {
+                                    workspace.start_directory_search(cx)
                                 }
                                 TextInputTarget::CommandPalette => {
                                     workspace.execute_palette_selected(window, cx)

@@ -202,6 +202,7 @@ pub(crate) enum OverlayKind {
     EditConflict,
     DeleteConfirm,
     ChmodModal,
+    DirectorySearchModal,
     InlineEdit,
     LargeEditConfirm,
     LargeCompareConfirm,
@@ -217,7 +218,7 @@ impl OverlayKind {
     // Keep in exact reverse of `Workspace::render`'s bottom-to-top paint order
     // (`crates/app/src/workspace.rs`) so `top_overlay`, focus routing, and
     // Escape dismissal always target the visually topmost overlay.
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::CommandPalette,
         Self::TabSwitcher,
         Self::About,
@@ -229,6 +230,7 @@ impl OverlayKind {
         Self::ProfileDeleteConfirm,
         Self::DeleteConfirm,
         Self::ChmodModal,
+        Self::DirectorySearchModal,
         Self::TransferConflict,
         Self::HostKeyTrust,
         Self::KeyboardInteractive,
@@ -248,6 +250,7 @@ impl OverlayKind {
             | Self::EditConflict
             | Self::DeleteConfirm
             | Self::ChmodModal
+            | Self::DirectorySearchModal
             | Self::InlineEdit
             | Self::LargeEditConfirm
             | Self::LargeCompareConfirm
@@ -269,6 +272,7 @@ impl OverlayKind {
             | Self::EditConflict
             | Self::DeleteConfirm
             | Self::ChmodModal
+            | Self::DirectorySearchModal
             | Self::InlineEdit
             | Self::LargeEditConfirm
             | Self::LargeCompareConfirm
@@ -291,6 +295,7 @@ impl OverlayKind {
             | Self::EditConflict
             | Self::DeleteConfirm
             | Self::ChmodModal
+            | Self::DirectorySearchModal
             | Self::InlineEdit
             | Self::LargeEditConfirm
             | Self::LargeCompareConfirm
@@ -335,6 +340,7 @@ impl crate::workspace::Workspace {
             OverlayKind::EditConflict => self.active_edit_conflict_session(cx).is_some(),
             OverlayKind::DeleteConfirm => self.modal_inputs.delete_confirm.is_some(),
             OverlayKind::ChmodModal => self.modal_inputs.chmod_modal.is_some(),
+            OverlayKind::DirectorySearchModal => self.modal_inputs.directory_search.is_some(),
             OverlayKind::InlineEdit => self.modal_inputs.inline_edit.is_some(),
             OverlayKind::LargeEditConfirm => self.modal_inputs.large_edit_confirm.is_some(),
             OverlayKind::LargeCompareConfirm => self.modal_inputs.large_compare_confirm.is_some(),
@@ -398,6 +404,16 @@ impl crate::workspace::Workspace {
             Some(OverlayKind::ChmodModal) => {
                 if self.text_inputs.contains_key(&TextInputTarget::ChmodOctal) {
                     self.focus_text_input(TextInputTarget::ChmodOctal, window, cx);
+                } else {
+                    window.focus(&self.modal_focus, cx);
+                }
+            }
+            Some(OverlayKind::DirectorySearchModal) => {
+                if self
+                    .text_inputs
+                    .contains_key(&TextInputTarget::DirectorySearchQuery)
+                {
+                    self.focus_text_input(TextInputTarget::DirectorySearchQuery, window, cx);
                 } else {
                     window.focus(&self.modal_focus, cx);
                 }
@@ -879,6 +895,7 @@ impl crate::workspace::Workspace {
             }
             OverlayKind::DeleteConfirm => self.cancel_delete_confirm(window, cx),
             OverlayKind::ChmodModal => self.cancel_chmod_modal(window, cx),
+            OverlayKind::DirectorySearchModal => self.cancel_directory_search_modal(window, cx),
             OverlayKind::InlineEdit => {
                 self.cancel_inline_edit(cx);
                 self.restore_focus_after_modal(window, cx);

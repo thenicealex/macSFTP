@@ -48,6 +48,7 @@ actions!(
         NavigateForward,
         GoToPath,
         FilterPane,
+        SearchDirectory,
         CopyPath,
         ShowInFinder,
         DeleteSelection,
@@ -169,6 +170,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-]", NavigateForward, Some("Workspace")),
         KeyBinding::new("cmd-shift-g", GoToPath, Some("Workspace")),
         KeyBinding::new("cmd-f", FilterPane, Some("FilePane")),
+        KeyBinding::new("cmd-shift-f", SearchDirectory, Some("Workspace")),
         // Finder's chords for files. An input inside a pane keeps its own
         // bindings: GPUI matches the deepest focused context first, and GPUI
         // Base binds cmd-c/cmd-v in "Input".
@@ -198,6 +200,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
         ),
         KeyBinding::new("escape", CancelActiveModal, Some("DeleteConfirmModal")),
         KeyBinding::new("escape", CancelActiveModal, Some("ChmodModal")),
+        KeyBinding::new("escape", CancelActiveModal, Some("DirectorySearchModal")),
         KeyBinding::new(
             "escape",
             CancelActiveModal,

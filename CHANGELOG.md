@@ -18,6 +18,9 @@ based on Keep a Changelog, and releases use semantic versioning.
 - **Remote & Local Permissions (`Permissions…`, `⌘⇧I`)**:
   - Added POSIX 9-bit `chmod` support (`000`–`777`, accepting `755` or `0755`) for both remote SFTP and local panes via the File menu, Command Palette, file context menus, and `⌘⇧I`.
   - Added a permissions modal (`ChmodModal`) with live two-way sync between the 3×3 Owner/Group/Others R/W/X matrix and octal input, plus an optional recursive toggle for directories that iterates safely without following symlinks and guards against modifying root `/`.
+- **Recursive Remote & Local Directory Search (`Search Folder…`, `⌘⇧F`)**:
+  - Added unified recursive folder search for both remote SFTP and local panes via `View ▸ Search Folder…`, Command Palette, pane background context menus, and `⌘⇧F`, supporting substring and `*`/`?` glob wildcard matching plus case-sensitivity and hidden-file toggles.
+  - Remote searches stream results in batches over an independent SFTP channel without blocking interactive browsing, skip symlink directories to prevent cycles, enforce bounded depth/result/directory limits, cancel immediately on dismiss/tab close/disconnect, and reveal/select clicked files after navigating to their parent folder.
 
 ## [0.9.0] - 2026-12-15
 

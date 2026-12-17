@@ -22,11 +22,11 @@ use crate::app_actions::{
     CompareSelectedFiles, CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane,
     FocusLeftPane, FocusRightPane, GoToPath, HideApplication, HideOtherApplications,
     MinimizeWindow, MoveTabToOppositePane, NewFolder, NewTab, NewWindow, OpenLogFolder,
-    OpenSettings, QuickLookSelection, Quit, ReconnectTab, RefreshPane, RenameEntry, ShowAbout,
-    ShowAllApplications, ShowTransferDrawer, SortByDateModifiedAscending,
-    SortByDateModifiedDescending, SortByNameAscending, SortByNameDescending, SortBySizeAscending,
-    SortBySizeDescending, SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile,
-    UploadSelection, ZoomWindow,
+    OpenSettings, QuickLookSelection, Quit, ReconnectTab, RefreshPane, RenameEntry,
+    SearchDirectory, ShowAbout, ShowAllApplications, ShowTransferDrawer,
+    SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
+    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
+    ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection, ZoomWindow,
 };
 
 pub(crate) fn menu_bar() -> Vec<Menu> {
@@ -134,6 +134,7 @@ fn view_menu() -> Menu {
             MenuItem::action("Show Hidden Files", ToggleHiddenFiles),
             MenuItem::submenu(sort_by_submenu()),
             MenuItem::action("Filter Files", FilterPane),
+            MenuItem::action("Search Folder…", SearchDirectory),
             MenuItem::separator(),
             MenuItem::action("Go to Folder…", GoToPath),
             MenuItem::separator(),
@@ -387,6 +388,12 @@ mod tests {
                 Box::new(FilterPane),
                 Some("cmd-f"),
                 Some("FilterPane"),
+            ),
+            (
+                "View ▸ Search Folder…".to_string(),
+                Box::new(SearchDirectory),
+                Some("cmd-shift-f"),
+                Some("SearchDirectory"),
             ),
             (
                 "View ▸ Go to Folder…".to_string(),
