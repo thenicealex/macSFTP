@@ -586,11 +586,27 @@ fn apply_remote_edit_check_event(event: &EditCheckEvent, cx: &mut App) {
         .ok()
         .and_then(|metadata| metadata.modified().ok())
         .map(Timestamp::from_system_time);
+    let result_session_id = result.session_id;
     let effects = cx
         .resources_mut()
         .edit_sessions
         .on_check_result(result, current_local_mtime);
     apply_edit_effects(cx, effects);
+    let conflict_tab = cx
+        .resources()
+        .edit_sessions
+        .session(result_session_id)
+        .filter(|session| session.phase == EditPhase::RemoteConflict)
+        .map(|session| session.tab_id);
+    if let Some(tab_id) = conflict_tab {
+        for window in workspace_windows(cx) {
+            if let Err(error) = window.update(cx, |workspace, window, cx| {
+                workspace.focus_edit_conflict_if_active(tab_id, window, cx);
+            }) {
+                warn!(%error, "could not focus edit conflict modal");
+            }
+        }
+    }
     cx.refresh_windows();
 }
 
@@ -2041,7 +2057,7 @@ mod tests {
             checking_mtime,
             EditCheckId(1),
         );
-        let (_window, channels) = open_owning_window(cx, 1);
+        let (window, channels) = open_owning_window(cx, 1);
         while channels.command_rx.try_recv().is_ok() {}
 
         // The actor reports a DIFFERENT size than the baseline: the remote was
@@ -2062,6 +2078,11 @@ mod tests {
             EditPhase::RemoteConflict,
             "a diverged remote must flag a conflict, not blind-overwrite"
         );
+        window
+            .update(cx, |workspace, window, cx| {
+                assert!(workspace.edit_conflict_has_focus(window, cx));
+            })
+            .expect("owning workspace remains open");
         assert!(
             channels.command_rx.try_recv().is_err(),
             "no upload may be dispatched when the remote diverged"

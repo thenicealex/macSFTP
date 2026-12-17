@@ -288,6 +288,27 @@ impl OverlayKind {
 }
 
 impl crate::workspace::Workspace {
+    pub(crate) fn focus_edit_conflict_if_active(
+        &self,
+        tab_id: macsftp_core::TabId,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<Self>,
+    ) {
+        if self.owns_tab(tab_id) && self.top_overlay(cx) == Some(OverlayKind::EditConflict) {
+            window.focus(&self.modal_focus, cx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_conflict_has_focus(
+        &self,
+        window: &gpui_kit::Window,
+        cx: &gpui_kit::App,
+    ) -> bool {
+        self.top_overlay(cx) == Some(OverlayKind::EditConflict)
+            && self.modal_focus.is_focused(window)
+    }
+
     pub(crate) fn is_overlay_active(&self, kind: OverlayKind, cx: &gpui_kit::App) -> bool {
         match kind {
             OverlayKind::CommandPalette => self.palette.open,
@@ -1285,6 +1306,7 @@ impl crate::workspace::Workspace {
                 .child(
                     div()
                         .id("profile-picker-trigger")
+                        .debug_selector(|| "profile-picker-trigger".to_string())
                         .flex_1()
                         .min_w_0()
                         .h(px(28.0))

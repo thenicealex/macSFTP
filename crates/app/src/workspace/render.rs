@@ -1180,6 +1180,7 @@ impl crate::workspace::Workspace {
                                                         .id(SharedString::from(format!(
                                                             "recent-{slot_tag}-{id}"
                                                         )))
+                                                        .debug_selector(move || format!("recent-{slot_tag}-{id}"))
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(8.0))

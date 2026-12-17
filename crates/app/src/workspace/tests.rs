@@ -2682,8 +2682,12 @@ fn about_action_opens_and_escape_closes_overlay(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
 
     cx.dispatch_action(ShowAbout);
-    workspace.read_with(&cx, |workspace, _| {
-        assert!(workspace.modal_inputs.about_open)
+    workspace.update_in(&mut cx, |workspace, window, _| {
+        assert!(workspace.modal_inputs.about_open);
+        assert!(
+            workspace.modal_focus.is_focused(window),
+            "About should receive focus when opened"
+        );
     });
 
     cx.dispatch_action(CancelActiveModal);
@@ -9799,6 +9803,62 @@ fn cancel_modal_closes_palette_before_switcher(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn command_palette_keeps_focus_above_open_profile_picker(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _) = init_workspace(cx);
+    cx.simulate_resize(size(px(900.0), px(600.0)));
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+    });
+    cx.run_until_parked();
+
+    let trigger = cx
+        .debug_bounds("profile-picker-trigger")
+        .expect("profile picker trigger is rendered");
+    cx.simulate_mouse_down(
+        trigger.center(),
+        gpui_kit::MouseButton::Left,
+        Default::default(),
+    );
+    cx.simulate_mouse_up(
+        trigger.center(),
+        gpui_kit::MouseButton::Left,
+        Default::default(),
+    );
+    cx.run_until_parked();
+    assert!(workspace.read_with(&cx, |workspace, _| {
+        workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form opens")
+            .profile_picker_open
+    }));
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_command_palette(window, cx);
+    });
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.prepare_text_inputs(window, cx);
+        assert!(
+            workspace.text_inputs[&crate::workspace::TextInputTarget::CommandPalette]
+                .is_focused(window, cx),
+            "palette input must actually own focus before connect inputs are prepared again"
+        );
+        workspace.prepare_connect_inputs(window, cx);
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::CommandPalette)
+        );
+        assert!(
+            workspace.text_inputs[&crate::workspace::TextInputTarget::CommandPalette]
+                .is_focused(window, cx),
+            "profile picker preparation must preserve palette focus"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn command_palette_filters_and_runs_new_tab(cx: &mut TestAppContext) {
     let (workspace, mut cx, _) = init_workspace(cx);
     workspace.update_in(&mut cx, |ws, window, cx| {
@@ -11661,6 +11721,37 @@ fn base_for_pane(fixture: &std::path::Path) -> LocalPath {
     LocalPath::new(fixture.to_string_lossy().into_owned())
 }
 
+#[gpui_kit::test]
+fn opening_large_remote_file_focuses_confirmation_modal(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    connect_and_drain(&workspace, &mut cx, &channels);
+    workspace.update_in(&mut cx, |workspace, _window, _cx| {
+        workspace
+            .right_tab_mut()
+            .expect("tab")
+            .remote_mut()
+            .expect("remote")
+            .pane
+            .entries = vec![RemoteEntry {
+            name: "huge.bin".into(),
+            path: RemotePath::new("/home/tester/huge.bin"),
+            kind: FileKind::File,
+            size: Some(200 * 1024 * 1024),
+            permissions: Some(0o644),
+            modified_at: None,
+            link_target: None,
+        }];
+    });
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_entry_at(PaneSlot::Right, 0, window, cx);
+        assert!(workspace.modal_inputs.large_edit_confirm.is_some());
+        assert!(
+            workspace.modal_focus.is_focused(window),
+            "large edit confirmation receives focus when opened"
+        );
+    });
+}
+
 /// Opening a remote file still edits a temp copy; it must never reach the
 /// system open path, because a download keeps the remote exec bit.
 #[gpui_kit::test]
@@ -12052,6 +12143,47 @@ fn password_reveal_toggles_the_mask(cx: &mut TestAppContext) {
         assert!(
             !form.show_password,
             "a reopened form starts masked, never inheriting the reveal"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn right_clicking_recent_row_focuses_pane_and_stops_bubbling(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _) = init_workspace(cx);
+    let recent_id = workspace.update_in(&mut cx, |_workspace, _window, cx| {
+        cx.resources_mut()
+            .recents
+            .upsert(macsftp_storage::RecentEntryInput {
+                host: "recent.example.com".into(),
+                port: 22,
+                username: "alice".into(),
+                profile_id: None,
+                display_name: Some("Recent".into()),
+                last_remote_path: None,
+                last_connected_at: 1,
+            })
+            .expect("seed recent row");
+        cx.resources().recents.entries()[0].id
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        recent_id, 1,
+        "the isolated recent store allocates its first id"
+    );
+    let row = cx
+        .debug_bounds("recent-right-1")
+        .expect("right pane recent row is visible");
+    let request_id_before =
+        workspace.read_with(&cx, |workspace, _| workspace.context_menu_request_id);
+    right_click_local_pane(&mut cx, row.center());
+
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.state.focused_slot, PaneSlot::Right);
+        assert_eq!(
+            workspace.context_menu_request_id,
+            request_id_before + 1,
+            "the row opens only its own context menu, without bubbling into the pane"
         );
     });
 }
@@ -13474,13 +13606,14 @@ fn edit_conflict_is_top_overlay_blocks_pane_input_and_escape_returns_to_editing(
     );
     cx.run_until_parked();
 
-    workspace.read_with(&cx, |workspace, cx| {
+    workspace.update_in(&mut cx, |workspace, window, cx| {
         assert_eq!(
             workspace.top_overlay(cx),
             Some(crate::workspace::modals::OverlayKind::EditConflict)
         );
         assert!(crate::workspace::modals::OverlayKind::EditConflict.blocks_pane_input());
         assert!(!workspace.can_switch_surface(cx));
+        window.focus(&workspace.modal_focus, cx);
     });
 
     // Keyboard tab/pane actions must not penetrate EditConflict.
@@ -13492,7 +13625,7 @@ fn edit_conflict_is_top_overlay_blocks_pane_input_and_escape_returns_to_editing(
     });
 
     // Escape routes through CancelActiveModal -> ConflictChoice::Later -> Editing.
-    cx.dispatch_action(CancelActiveModal);
+    cx.simulate_keystrokes("escape");
     workspace.read_with(&cx, |workspace, cx| {
         assert_eq!(workspace.top_overlay(cx), None);
         assert_eq!(
