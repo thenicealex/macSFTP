@@ -214,13 +214,18 @@ impl RemoteSessionActor {
                     let Ok(request) = request else {
                         break;
                     };
-                    self.handle_request(&scope, request).await;
+                    self.handle_request(&scope, request, &cancel).await;
                 }
             }
         }
     }
 
-    async fn handle_request(&self, scope: &RemoteEventScope, request: RemoteSessionRequest) {
+    async fn handle_request(
+        &self,
+        scope: &RemoteEventScope,
+        request: RemoteSessionRequest,
+        cancel: &CancellationToken,
+    ) {
         match request {
             RemoteSessionRequest::ReadDir { path } => {
                 self.read_remote_dir(&self.sftp, scope, path).await
@@ -348,7 +353,14 @@ impl RemoteSessionActor {
                 op,
                 refresh_path,
             } => {
-                match execute_remote_fs_op(&self.sftp, &op).await {
+                match execute_remote_fs_op(
+                    &self.sftp,
+                    &op,
+                    cancel,
+                    &self.shared_connection.connection_lost,
+                )
+                .await
+                {
                     Ok(()) => {
                         // Re-list using the actor's live remote scope so
                         // RemoteDirLoaded passes the stale-event guard.
@@ -509,7 +521,12 @@ fn read_directory_error(error: &SftpError) -> UserFacingError {
     user_error
 }
 
-async fn execute_remote_fs_op(sftp: &SftpSession, op: &FsOp) -> Result<(), UserFacingError> {
+async fn execute_remote_fs_op(
+    sftp: &SftpSession,
+    op: &FsOp,
+    cancel: &CancellationToken,
+    connection_lost: &CancellationToken,
+) -> Result<(), UserFacingError> {
     match op {
         FsOp::Rename { from, to } => {
             let from = require_remote_path(from, "rename source")?;
@@ -575,7 +592,133 @@ async fn execute_remote_fs_op(sftp: &SftpSession, op: &FsOp) -> Result<(), UserF
             }
             Ok(())
         }
+        FsOp::SetPermissions {
+            entries,
+            mode,
+            recursive,
+        } => {
+            let bits = macsftp_core::normalize_permission_bits(*mode);
+            for entry in entries {
+                let path = require_remote_path(&entry.path, "chmod path")?;
+                validate_remote_chmod_path(path)?;
+                if *recursive && entry.is_dir {
+                    set_remote_permissions_recursive(sftp, path, bits, cancel, connection_lost)
+                        .await?;
+                } else {
+                    let meta = sftp
+                        .symlink_metadata(path.as_str())
+                        .await
+                        .map_err(|error| {
+                            remote_fs_error("Permissions couldn’t be updated.", &error)
+                        })?;
+                    if meta.file_type() == SftpFileType::Symlink {
+                        return Err(UserFacingError::new(
+                            ErrorCode::Unknown,
+                            "Permissions couldn’t be updated.",
+                            "Symbolic link permissions cannot be changed directly.",
+                        ));
+                    }
+                    set_remote_permissions_single(sftp, path, bits).await?;
+                }
+            }
+            Ok(())
+        }
     }
+}
+
+fn validate_remote_chmod_path(path: &RemotePath) -> Result<(), UserFacingError> {
+    let raw = path.as_str();
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || raw.contains('\0')
+        || raw.chars().any(is_bidi_or_control)
+    {
+        return Err(UserFacingError::new(
+            ErrorCode::Unknown,
+            "Invalid Path",
+            "Permissions cannot be changed on the root directory or an invalid path.",
+        ));
+    }
+    Ok(())
+}
+
+async fn set_remote_permissions_single(
+    sftp: &SftpSession,
+    path: &RemotePath,
+    bits: u32,
+) -> Result<(), UserFacingError> {
+    let mut attrs = russh_sftp::protocol::FileAttributes::empty();
+    attrs.permissions = Some(bits);
+    sftp.set_metadata(path.as_str(), attrs)
+        .await
+        .map_err(|error| remote_fs_error("Permissions couldn’t be updated.", &error))
+}
+
+/// Iterative recursive chmod on a remote directory. Skips symbolic links so
+/// permission updates never escape the directory tree, and applies directory
+/// permissions in post-order so tightening directory bits does not block
+/// reading its own descendants.
+async fn set_remote_permissions_recursive(
+    sftp: &SftpSession,
+    root: &RemotePath,
+    bits: u32,
+    cancel: &CancellationToken,
+    connection_lost: &CancellationToken,
+) -> Result<(), UserFacingError> {
+    validate_remote_chmod_path(root)?;
+    let mut stack = vec![root.clone()];
+    let mut post_order_dirs = Vec::new();
+
+    while let Some(current) = stack.pop() {
+        if cancel.is_cancelled() || connection_lost.is_cancelled() {
+            return Err(UserFacingError::new(
+                ErrorCode::Cancelled,
+                "Permissions update cancelled.",
+                "The connection closed before permissions finished updating.",
+            ));
+        }
+        let meta = sftp
+            .symlink_metadata(current.as_str())
+            .await
+            .map_err(|error| remote_fs_error("Permissions couldn’t be updated.", &error))?;
+        match meta.file_type() {
+            SftpFileType::Symlink => continue,
+            SftpFileType::Dir => {
+                let read_dir = sftp
+                    .read_dir(current.as_str())
+                    .await
+                    .map_err(|error| remote_fs_error("Folder Couldn’t Be Read", &error))?;
+                for entry in read_dir {
+                    let name = entry.file_name();
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    if entry.file_type() == SftpFileType::Symlink {
+                        continue;
+                    }
+                    stack.push(current.join(&name));
+                }
+                post_order_dirs.push(current);
+            }
+            _ => {
+                set_remote_permissions_single(sftp, &current, bits).await?;
+            }
+        }
+    }
+
+    for dir in post_order_dirs.into_iter().rev() {
+        if cancel.is_cancelled() || connection_lost.is_cancelled() {
+            return Err(UserFacingError::new(
+                ErrorCode::Cancelled,
+                "Permissions update cancelled.",
+                "The connection closed before permissions finished updating.",
+            ));
+        }
+        set_remote_permissions_single(sftp, &dir, bits).await?;
+    }
+    Ok(())
 }
 
 fn require_remote_path<'a>(

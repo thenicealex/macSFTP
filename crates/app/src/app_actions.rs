@@ -53,6 +53,7 @@ actions!(
         DeleteSelection,
         RenameEntry,
         NewFolder,
+        ChangePermissions,
         ToggleHiddenFiles,
         CancelActiveModal,
         OpenSettings,
@@ -177,6 +178,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-backspace", DeleteSelection, Some("FilePane")),
         KeyBinding::new("f2", RenameEntry, Some("FilePane")),
         KeyBinding::new("cmd-shift-n", NewFolder, Some("FilePane")),
+        KeyBinding::new("cmd-shift-i", ChangePermissions, Some("Workspace")),
         KeyBinding::new("cmd-shift-.", ToggleHiddenFiles, Some("Workspace")),
         KeyBinding::new("cmd-shift-p", OpenCommandPalette, Some("Workspace")),
         KeyBinding::new("cmd-,", OpenSettings, Some("Workspace")),
@@ -195,6 +197,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
             Some("LargePreviewConfirmModal"),
         ),
         KeyBinding::new("escape", CancelActiveModal, Some("DeleteConfirmModal")),
+        KeyBinding::new("escape", CancelActiveModal, Some("ChmodModal")),
         KeyBinding::new(
             "escape",
             CancelActiveModal,

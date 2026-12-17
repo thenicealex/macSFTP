@@ -8,6 +8,8 @@ mod file_compare;
 pub use file_compare::*;
 mod file_preview;
 pub use file_preview::*;
+mod permissions;
+pub use permissions::*;
 mod remote_edit;
 pub use remote_edit::*;
 
@@ -427,9 +429,22 @@ pub struct FsEntryRef {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsOp {
-    Delete { entries: Vec<FsEntryRef> },
-    Rename { from: FsPath, to: FsPath },
-    CreateDirectory { parent: FsPath, name: String },
+    Delete {
+        entries: Vec<FsEntryRef>,
+    },
+    Rename {
+        from: FsPath,
+        to: FsPath,
+    },
+    CreateDirectory {
+        parent: FsPath,
+        name: String,
+    },
+    SetPermissions {
+        entries: Vec<FsEntryRef>,
+        mode: u32,
+        recursive: bool,
+    },
 }
 
 /// Unified create/rename/delete command (phase 1). Read paths stay on the
@@ -444,7 +459,9 @@ impl FsOp {
     /// Directory listing that should refresh after a successful mutation.
     pub fn refresh_path(&self) -> Option<FsPath> {
         match self {
-            Self::Delete { entries } => entries.first().and_then(|entry| entry.path.parent()),
+            Self::Delete { entries } | Self::SetPermissions { entries, .. } => {
+                entries.first().and_then(|entry| entry.path.parent())
+            }
             Self::Rename { from, .. } => from.parent(),
             Self::CreateDirectory { parent, .. } => Some(parent.clone()),
         }

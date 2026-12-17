@@ -416,6 +416,8 @@ pub(crate) struct ModalInputsUi {
     pub(crate) conflict_apply_to_all: bool,
     /// Phase 1 delete confirmation modal (view-local).
     pub(crate) delete_confirm: Option<crate::workspace::file_ops::DeleteConfirmState>,
+    /// Phase 4 permissions (`chmod`) modal (view-local).
+    pub(crate) chmod_modal: Option<crate::workspace::file_ops::ChmodModalState>,
     /// Phase 1 inline rename / new-folder editor.
     pub(crate) inline_edit: Option<crate::workspace::file_ops::InlineEditState>,
     /// Confirmation before opening very large remote files for edit.
@@ -449,6 +451,7 @@ impl ModalInputsUi {
             conflict_rename_expanded: false,
             conflict_apply_to_all: false,
             delete_confirm: None,
+            chmod_modal: None,
             inline_edit: None,
             large_edit_confirm: None,
             large_compare_confirm: None,

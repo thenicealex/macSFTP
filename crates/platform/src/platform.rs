@@ -281,6 +281,69 @@ pub fn rename_entry(from: &LocalPath, to: &LocalPath) -> std::io::Result<()> {
     std::fs::rename(from.as_str(), to.as_str())
 }
 
+/// Update POSIX 9-bit permissions (`0o000..=0o777`) on a local file or directory.
+///
+/// Refuses empty/root paths, control/bidi characters, and direct symlink targets.
+/// When `recursive` is true on a directory, traverses iteratively, skips
+/// symbolic links so permissions never escape the tree, and reads children
+/// before applying tightened permissions to parent directories.
+pub fn set_permissions(path: &LocalPath, mode: u32, recursive: bool) -> std::io::Result<()> {
+    let raw = path.as_str();
+    let std_path = std::path::Path::new(raw);
+    if raw.is_empty()
+        || raw == "/"
+        || raw == "."
+        || raw == ".."
+        || std_path.parent().is_none()
+        || raw.contains('\0')
+        || raw.chars().any(macsftp_core::is_bidi_or_control)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot change permissions of root or invalid path",
+        ));
+    }
+
+    let bits = macsftp_core::normalize_permission_bits(mode);
+    let root_meta = std::fs::symlink_metadata(std_path)?;
+    if root_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot change permissions of a symbolic link",
+        ));
+    }
+
+    if !recursive || !root_meta.is_dir() {
+        return std::fs::set_permissions(std_path, std::fs::Permissions::from_mode(bits));
+    }
+
+    let mut stack = vec![std_path.to_path_buf()];
+    let mut post_order_dirs = Vec::new();
+    while let Some(current) = stack.pop() {
+        let meta = std::fs::symlink_metadata(&current)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            for entry in std::fs::read_dir(&current)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                if file_type.is_symlink() {
+                    continue;
+                }
+                stack.push(entry.path());
+            }
+            post_order_dirs.push(current);
+        } else {
+            std::fs::set_permissions(&current, std::fs::Permissions::from_mode(bits))?;
+        }
+    }
+    for dir in post_order_dirs.into_iter().rev() {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bits))?;
+    }
+    Ok(())
+}
+
 /// The LaunchServices attribute that makes macOS ask before opening a file.
 const QUARANTINE_ATTR: &str = "com.apple.quarantine";
 
@@ -1331,6 +1394,83 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn set_permissions_updates_single_recursive_and_skips_symlinks_and_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = unique_temp_dir("chmod-local");
+        let outside = unique_temp_dir("chmod-outside");
+        std::fs::create_dir_all(root.join("sub")).expect("create sub dir");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+
+        let single = root.join("script.sh");
+        let nested = root.join("sub/data.txt");
+        let external = outside.join("secret.txt");
+        let link = root.join("sub/escape-link");
+        std::fs::write(&single, b"#!/bin/sh\n").expect("write single");
+        std::fs::write(&nested, b"nested").expect("write nested");
+        std::fs::write(&external, b"secret").expect("write external");
+        std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o600))
+            .expect("set external 0600");
+        std::os::unix::fs::symlink(&external, &link).expect("create symlink");
+
+        // 1. Single file chmod masks special bits and updates mode.
+        let single_path = LocalPath::new(single.to_string_lossy().to_string());
+        super::set_permissions(&single_path, 0o4755, false).expect("chmod single file");
+        let mode = std::fs::metadata(&single)
+            .expect("stat single")
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o755);
+
+        // 2. Direct symlink target is refused.
+        let link_path = LocalPath::new(link.to_string_lossy().to_string());
+        assert!(super::set_permissions(&link_path, 0o777, false).is_err());
+
+        // 3. Recursive chmod updates directory and nested file without touching symlink target.
+        let sub_path = LocalPath::new(root.join("sub").to_string_lossy().to_string());
+        super::set_permissions(&sub_path, 0o750, true).expect("recursive chmod");
+        assert_eq!(
+            std::fs::metadata(&nested)
+                .expect("stat nested")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        assert_eq!(
+            std::fs::metadata(root.join("sub"))
+                .expect("stat sub")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750
+        );
+        assert_eq!(
+            std::fs::metadata(&external)
+                .expect("stat external")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "recursive local chmod must never follow symlinks"
+        );
+
+        // 4. Root and invalid paths are rejected.
+        for invalid in ["", "/", ".", "..", "/tmp/bad\u{202E}name"] {
+            assert!(
+                super::set_permissions(&LocalPath::new(invalid), 0o644, true).is_err(),
+                "must reject invalid chmod path {invalid:?}"
+            );
+        }
+
+        // Restore writable mode before removing temp dirs.
+        let _ = super::set_permissions(&sub_path, 0o700, true);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

@@ -182,13 +182,13 @@ pub(crate) fn present_rich_menu(
 }
 
 use crate::app_actions::{
-    ActivateNextTab, ActivatePrevTab, CancelActiveModal, CancelAllTransfers, CloseTab,
-    CloseTabContextAction, CompareSelectedFiles, ConfirmTabSwitcher, ConnectRecent, CopyFiles,
-    CopyPath, CopyRecentEndpoint, CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane,
-    FocusLeftPane, FocusRightPane, ForgetRecent, GoToPath, MinimizeWindow, MoveTabContextAction,
-    MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab, NewTabInSlotAction,
-    OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings,
-    OpenWithApplicationContextAction, OpenWithOtherContextAction, PageDown, PageUp,
+    ActivateNextTab, ActivatePrevTab, CancelActiveModal, CancelAllTransfers, ChangePermissions,
+    CloseTab, CloseTabContextAction, CompareSelectedFiles, ConfirmTabSwitcher, ConnectRecent,
+    CopyFiles, CopyPath, CopyRecentEndpoint, CopyVersionInfo, DeleteSelection, DownloadSelection,
+    FilterPane, FocusLeftPane, FocusRightPane, ForgetRecent, GoToPath, MinimizeWindow,
+    MoveTabContextAction, MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab,
+    NewTabInSlotAction, OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry,
+    OpenSettings, OpenWithApplicationContextAction, OpenWithOtherContextAction, PageDown, PageUp,
     ParentDirectory, PasteFiles, QuickLookSelection, ReconnectTab, RefreshPane, RenameEntry,
     SelectAllEntries, SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend,
     SelectPrevEntry, SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
@@ -835,6 +835,16 @@ impl Workspace {
             .is_some_and(|state| state.scope.tab_id() == tab_id)
         {
             self.modal_inputs.delete_confirm = None;
+            cleared = true;
+        }
+        if self
+            .modal_inputs
+            .chmod_modal
+            .as_ref()
+            .is_some_and(|state| state.scope.tab_id() == tab_id)
+        {
+            self.modal_inputs.chmod_modal = None;
+            self.text_inputs.remove(&TextInputTarget::ChmodOctal);
             cleared = true;
         }
         if self
@@ -2243,6 +2253,12 @@ impl Render for Workspace {
                 }
                 workspace.begin_new_folder(window, cx);
             }))
+            .on_action(cx.listener(|workspace, _: &ChangePermissions, window, cx| {
+                if workspace.pane_input_blocked(cx) {
+                    return;
+                }
+                workspace.open_chmod_modal(window, cx);
+            }))
             .on_action(
                 cx.listener(|workspace, _: &ToggleHiddenFiles, _window, cx| {
                     if workspace.pane_input_blocked(cx) {
@@ -2354,6 +2370,7 @@ impl Render for Workspace {
             .children(self.render_keyboard_interactive_modal(window, cx))
             .children(self.render_host_key_modal(window, cx))
             .children(self.render_transfer_conflict_modal(window, cx))
+            .children(self.render_chmod_modal(window, cx))
             .children(self.render_delete_confirm_modal(window, cx))
             .children(self.render_profile_delete_confirm_modal(window, cx))
             .children(self.render_large_preview_modal(window, cx))

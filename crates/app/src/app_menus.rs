@@ -18,14 +18,15 @@ use gpui_kit::{Menu, MenuItem, OsAction, SystemMenuType};
 
 use crate::APP_NAME;
 use crate::app_actions::{
-    BringAllToFront, CancelAllTransfers, CloseTab, CloseWindow, CompareSelectedFiles,
-    CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane,
-    GoToPath, HideApplication, HideOtherApplications, MinimizeWindow, MoveTabToOppositePane,
-    NewFolder, NewTab, NewWindow, OpenLogFolder, OpenSettings, QuickLookSelection, Quit,
-    ReconnectTab, RefreshPane, RenameEntry, ShowAbout, ShowAllApplications, ShowTransferDrawer,
-    SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
-    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
-    ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection, ZoomWindow,
+    BringAllToFront, CancelAllTransfers, ChangePermissions, CloseTab, CloseWindow,
+    CompareSelectedFiles, CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane,
+    FocusLeftPane, FocusRightPane, GoToPath, HideApplication, HideOtherApplications,
+    MinimizeWindow, MoveTabToOppositePane, NewFolder, NewTab, NewWindow, OpenLogFolder,
+    OpenSettings, QuickLookSelection, Quit, ReconnectTab, RefreshPane, RenameEntry, ShowAbout,
+    ShowAllApplications, ShowTransferDrawer, SortByDateModifiedAscending,
+    SortByDateModifiedDescending, SortByNameAscending, SortByNameDescending, SortBySizeAscending,
+    SortBySizeDescending, SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile,
+    UploadSelection, ZoomWindow,
 };
 
 pub(crate) fn menu_bar() -> Vec<Menu> {
@@ -71,6 +72,7 @@ fn file_menu() -> Menu {
             MenuItem::separator(),
             MenuItem::action("New Folder…", NewFolder),
             MenuItem::action("Rename…", RenameEntry),
+            MenuItem::action("Permissions…", ChangePermissions),
             MenuItem::action("Delete…", DeleteSelection),
             MenuItem::separator(),
             MenuItem::action("Transfer to Opposite Pane", TransferSelection),
@@ -247,6 +249,12 @@ mod tests {
                 Box::new(RenameEntry),
                 Some("f2"),
                 Some("RenameEntry"),
+            ),
+            (
+                "File ▸ Permissions…".to_string(),
+                Box::new(ChangePermissions),
+                Some("cmd-shift-i"),
+                Some("ChangePermissions"),
             ),
             (
                 "File ▸ Delete…".to_string(),

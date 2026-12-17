@@ -19,6 +19,7 @@ macSFTP 是使用 GPUI 和 `russh + russh-sftp` 构建的 macOS 原生 SFTP 客�
 - 外部编辑器远程编辑与显式保存回传；
 - 双栏选定文件快速外部 Diff 对比（`Local ↔ Local` 直启，`Local ↔ Remote` 与 `Remote ↔ Remote` 经隔离临时目录下载后调用系统探测的 Diff 工具）；
 - 本地与远端文件轻量只读预览（Quick Look：`Space` / `⌘Y`，远端文件经隔离临时目录下载后唤起 `/usr/bin/qlmanage -p`）；
+- 远端与本地文件/目录权限修改（`Permissions…` / `⌘⇧I`：标准 9 位 rwx 矩阵与八进制双向同步，支持安全目录递归且跳过符号链接）；
 - Profile、最近连接、窗口会话和残留临时文件持久化。
 
 当前非目标（不得用预留字段或空 enum variant 提前设计）：FTP/WebDAV/S3 等其他协议、内置终端、目录同步、多跳 jump-host 链、自动解析完整 `~/.ssh/config`、完整 OpenSSH `known_hosts` grammar、跨启动恢复传输、App Store、自动更新和后台常驻传输。
@@ -323,7 +324,8 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 
 - modal 只用于 host key、credential、transfer conflict、edit conflict、destructive confirm 和 error details；必须有标题、简短说明、主操作、取消/关闭操作和 request 绑定。`OverlayKind::ALL` 覆盖含 `EditConflict` 在内的全部阻塞浮层；阻塞浮层显示期间必须拦截 Workspace 级 tab/pane 导航快捷键以防穿透。
 - 双栏并发 modal（HostKey、KeyboardInteractive、EditConflict）按优先级解析可见顶层：当前聚焦栏活动 tab 优先，其次对侧活动 tab；后台 tab 入队的 modal 只有真正成为当前可见 `top_overlay()` 时才抢占 `modal_focus`，所有 modal 关闭/提交均收敛到统一 `restore_focus_after_modal` 焦点恢复栈（队列非空时把焦点移到下一个顶层浮层，清空后才还给当前 `focused_slot`）。
-- 面向具体 tab 的浮层（`ConnectForm`、`GoToPathUi`、`InlineEdit`、`DeleteConfirmState`、`LargeEditConfirm`、`LargeCompareConfirm`、`LargePreviewConfirm`）打开时捕获不可变 `target_tab_id`（大文件对比绑定涉事远端 tab），提交时显式按目标 tab 寻址并刷新远端 epoch，禁止读取隐式活动 tab。
+- 面向具体 tab 的浮层（`ConnectForm`、`GoToPathUi`、`InlineEdit`、`DeleteConfirmState`、`ChmodModal`、`LargeEditConfirm`、`LargeCompareConfirm`、`LargePreviewConfirm`）打开时捕获不可变 `target_tab_id`（大文件对比绑定涉事远端 tab），提交时显式按目标 tab 寻址并刷新远端 epoch，禁止读取隐式活动 tab。
+- 权限修改（`ChangePermissions` / `⌘⇧I`，同步出现在 File 菜单、Command Palette 与本地/远端文件右键菜单）：通过 `FsOp::SetPermissions` 统一支持本地与远端标准 9 位 POSIX 权限（`000`–`777`，接受 `755` 或前导零 `0755`，剥离 setuid/setgid/sticky 位）。弹窗提供 Owner/Group/Others × R/W/X 矩阵与八进制输入双向同步；选中目录时可选递归应用，执行端采用迭代遍历后序改目录权限、严格跳过符号链接并拒绝根目录 `/`，远端执行过程响应取消与断连令牌。
 - 双栏文件对比（`CompareSelectedFiles` / `⌘⇧D`，同步出现在 File 菜单、Command Palette 与普通文件右键菜单）：仅当左右活动 tab 各自恰好选中 1 个普通文件且远端已连接时可用。远端临时副本落地于与 `edits_dir` 物理隔离的 `comparisons_dir/<run-id>/<request-id>/{left,right}/<name>`（避免同名碰撞，不进入 `RemoteEditLifecycle`，跳过 `com.apple.quarantine`）；总远端体积超过 `EDIT_SIZE_WARN_THRESHOLD`（100 MiB）时经 `LargeCompareConfirm` 确认；任一侧下载失败或取消时立即清理临时目录并忽略对侧迟到结果，成功启动后由下次启动与退出统一清理 `comparisons_dir`。
 - 轻量只读预览（`QuickLookSelection` / `⌘Y` / 文件列表内无活跃 type-select 前缀时的 `Space`，同步出现在 File 菜单、Command Palette 与普通文件右键菜单）：本地单文件零下载直启 `/usr/bin/qlmanage -p`；远端单文件落地于与 `edits_dir`/`comparisons_dir` 物理隔离的 `previews_dir/<run-id>/<request-id>/<name>`（不进入 `RemoteEditLifecycle`，跳过 `com.apple.quarantine`）；远端文件超过 `PREVIEW_SIZE_WARN_THRESHOLD`（20 MiB）时经 `LargePreviewConfirm` 确认；最新请求优先，被覆盖或失败的旧预览下载自动静默清理，成功启动后由启动与退出统一清理 `previews_dir`。
 - modal 卡片统一采用 `theme.sizes.modal_radius`（10px）圆角与 `theme.shadow_modal()`，主标题采用 SEMIBOLD 字重突出视觉层级；卡片内部详情面板（指纹、冲突比对等）采用 `surface` 底色与小圆角区分，不在卡片内嵌套带边框的子卡片。

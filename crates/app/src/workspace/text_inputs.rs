@@ -14,6 +14,7 @@ pub(crate) enum TextInputTarget {
     GoToPath,
     ConflictRename(ConflictRequestId),
     InlineEdit,
+    ChmodOctal,
     CommandPalette,
     LeftFilter,
     RightFilter,
@@ -52,6 +53,13 @@ impl Workspace {
                 TextInputTarget::InlineEdit,
                 edit.input.value().to_string(),
                 "Enter a name",
+            ));
+        }
+        if let Some(chmod) = &self.modal_inputs.chmod_modal {
+            drafts.push((
+                TextInputTarget::ChmodOctal,
+                chmod.octal_input.value().to_string(),
+                "755",
             ));
         }
         if self.palette.open {
@@ -121,6 +129,9 @@ impl Workspace {
                                             edit.error = None;
                                         }
                                     }
+                                    TextInputTarget::ChmodOctal => {
+                                        workspace.update_chmod_octal_input(value);
+                                    }
                                     TextInputTarget::CommandPalette if workspace.palette.open => {
                                         workspace.palette.input.set_value(value);
                                         workspace.palette.selected = 0;
@@ -162,6 +173,9 @@ impl Workspace {
                                 TextInputTarget::InlineEdit => {
                                     workspace.submit_inline_edit(window, cx)
                                 }
+                                TextInputTarget::ChmodOctal => {
+                                    workspace.submit_chmod_modal(window, cx)
+                                }
                                 TextInputTarget::CommandPalette => {
                                     workspace.execute_palette_selected(window, cx)
                                 }
@@ -195,7 +209,10 @@ impl Workspace {
                     input.state().update(cx, |state, cx| {
                         state.select_all(window, cx);
                     });
-                } else if matches!(target, TextInputTarget::ConflictRename(_)) {
+                } else if matches!(
+                    target,
+                    TextInputTarget::ConflictRename(_) | TextInputTarget::ChmodOctal
+                ) {
                     input.state().update(cx, |state, cx| {
                         state.select_all(window, cx);
                     });

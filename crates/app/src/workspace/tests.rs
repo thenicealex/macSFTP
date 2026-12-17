@@ -17481,3 +17481,300 @@ fn quick_look_remote_file_downloads_and_prompts_above_twenty_mib(cx: &mut TestAp
         other => panic!("expected StartTransfer, got {other:?}"),
     }
 }
+
+#[gpui_kit::test]
+fn chmod_modal_prefills_syncs_bits_octal_validates_and_dispatches_remote_fs_op(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
+    let file_path = RemotePath::new(format!("{TEST_REMOTE_ROOT}/deploy.sh"));
+    let dir_path = RemotePath::new(format!("{TEST_REMOTE_ROOT}/scripts"));
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope,
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+        let right = workspace.right_tab_mut().expect("right");
+        right.remote_mut().expect("remote").pane.entries = vec![
+            RemoteEntry {
+                name: "deploy.sh".into(),
+                path: file_path.clone(),
+                kind: FileKind::File,
+                size: Some(64),
+                permissions: Some(0o100_644),
+                modified_at: None,
+                link_target: None,
+            },
+            RemoteEntry {
+                name: "scripts".into(),
+                path: dir_path.clone(),
+                kind: FileKind::Directory,
+                size: None,
+                permissions: Some(0o040_755),
+                modified_at: None,
+                link_target: None,
+            },
+        ];
+        right.selection.selected_paths = vec![EntryPath::Remote(file_path.clone())];
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. Open ChmodModal on single file: prefills 644, no recursive toggle.
+    cx.dispatch_action(crate::app_actions::ChangePermissions);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::ChmodModal)
+        );
+        let state = workspace
+            .modal_inputs
+            .chmod_modal
+            .as_ref()
+            .expect("chmod modal open");
+        assert_eq!(state.mode, 0o644);
+        assert_eq!(state.octal_input.value(), "644");
+        assert!(!state.has_directories);
+
+        // Toggle owner execute bit -> 744.
+        workspace.toggle_chmod_bit(0o100, cx);
+        let state = workspace
+            .modal_inputs
+            .chmod_modal
+            .as_ref()
+            .expect("chmod modal open");
+        assert_eq!(state.mode, 0o744);
+        assert_eq!(state.octal_input.value(), "744");
+
+        // Special bits (4755) are rejected and block submission.
+        workspace.update_chmod_octal_input("4755".to_string());
+        assert!(
+            workspace
+                .modal_inputs
+                .chmod_modal
+                .as_ref()
+                .expect("chmod modal")
+                .error
+                .is_some()
+        );
+        workspace.submit_chmod_modal(window, cx);
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::ChmodModal),
+            "invalid octal must keep ChmodModal open"
+        );
+
+        // Leading-zero 4-digit 0755 is accepted and dispatches FsOp::SetPermissions.
+        workspace.update_chmod_octal_input("0755".to_string());
+        let state = workspace
+            .modal_inputs
+            .chmod_modal
+            .as_ref()
+            .expect("chmod modal");
+        assert_eq!(state.mode, 0o755);
+        assert!(state.error.is_none());
+        workspace.submit_chmod_modal(window, cx);
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("submitting chmod modal must dispatch AppCommand::Fs")
+    {
+        AppCommand::Fs(cmd) => match cmd.op {
+            macsftp_core::FsOp::SetPermissions {
+                entries,
+                mode,
+                recursive,
+            } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].path, macsftp_core::FsPath::Remote(file_path));
+                assert_eq!(mode, 0o755);
+                assert!(!recursive);
+            }
+            other => panic!("expected FsOp::SetPermissions, got {other:?}"),
+        },
+        other => panic!("expected AppCommand::Fs, got {other:?}"),
+    }
+
+    // 2. Directory selection exposes recursive toggle, clears on tab overlay clear,
+    //    and dispatches recursive=true when toggled.
+    workspace.update_in(&mut cx, |workspace, _window, _cx| {
+        let right = workspace.right_tab_mut().expect("right");
+        right.selection.selected_paths = vec![EntryPath::Remote(dir_path.clone())];
+    });
+    cx.dispatch_action(crate::app_actions::ChangePermissions);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(
+            workspace
+                .modal_inputs
+                .chmod_modal
+                .as_ref()
+                .expect("chmod modal")
+                .has_directories
+        );
+        assert!(workspace.clear_overlays_for_tab(DEFAULT_REMOTE_TAB_ID, cx));
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+
+    cx.dispatch_action(crate::app_actions::ChangePermissions);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.toggle_chmod_recursive(cx);
+        workspace.update_chmod_octal_input("750".to_string());
+        workspace.submit_chmod_modal(window, cx);
+    });
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("submitting recursive chmod must dispatch AppCommand::Fs")
+    {
+        AppCommand::Fs(cmd) => match cmd.op {
+            macsftp_core::FsOp::SetPermissions {
+                entries,
+                mode,
+                recursive,
+            } => {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].path, macsftp_core::FsPath::Remote(dir_path));
+                assert!(entries[0].is_dir);
+                assert_eq!(mode, 0o750);
+                assert!(recursive);
+            }
+            other => panic!("expected FsOp::SetPermissions, got {other:?}"),
+        },
+        other => panic!("expected AppCommand::Fs, got {other:?}"),
+    }
+}
+
+#[gpui_kit::test]
+fn chmod_modal_updates_local_file_permissions_and_rejects_symlinks_and_escape(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = unique_temp_dir("chmod-local-ui");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let file = dir.join("script.sh");
+    let link = dir.join("script-link");
+    std::fs::write(&file, b"#!/bin/sh\n").expect("write script");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("set 0644");
+    std::os::unix::fs::symlink(&file, &link).expect("create symlink");
+    let file_local = LocalPath::new(file.to_string_lossy().into_owned());
+    let link_local = LocalPath::new(link.to_string_lossy().into_owned());
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left = workspace.left_tab_mut().expect("left tab");
+        left.local_mut().expect("local").entries = vec![
+            macsftp_core::LocalEntry {
+                name: "script.sh".into(),
+                path: file_local.clone(),
+                kind: FileKind::File,
+                size: Some(10),
+                permissions: Some(0o644),
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            },
+            macsftp_core::LocalEntry {
+                name: "script-link".into(),
+                path: link_local.clone(),
+                kind: FileKind::Symlink,
+                size: None,
+                permissions: None,
+                modified_at: None,
+                link_target: Some(file_local.clone()),
+                is_hidden: false,
+            },
+        ];
+        left.selection.selected_paths = vec![EntryPath::Local(link_local.clone())];
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+
+    // 1. Direct symlink selection is refused with clear status message.
+    cx.dispatch_action(crate::app_actions::ChangePermissions);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(workspace.top_overlay(cx), None);
+        assert!(
+            workspace
+                .status_message
+                .as_ref()
+                .is_some_and(|line| line.message.contains("Symbolic link")),
+            "direct symlink chmod must surface clear status"
+        );
+    });
+
+    // 2. Selecting regular file opens ChmodModal; Escape dismisses without changing mode.
+    workspace.update_in(&mut cx, |workspace, _window, _cx| {
+        workspace
+            .left_tab_mut()
+            .expect("left tab")
+            .selection
+            .selected_paths = vec![EntryPath::Local(file_local.clone())];
+    });
+    cx.dispatch_action(crate::app_actions::ChangePermissions);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::ChmodModal)
+        );
+    });
+    cx.dispatch_action(CancelActiveModal);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+    assert_eq!(
+        std::fs::metadata(&file)
+            .expect("stat file")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+
+    // 3. Re-opening and applying 755 updates the local file permissions on disk.
+    cx.dispatch_action(crate::app_actions::ChangePermissions);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.update_chmod_octal_input("755".to_string());
+        workspace.submit_chmod_modal(window, cx);
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "local chmod runs on background executor without sending remote AppCommand::Fs"
+    );
+    assert_eq!(
+        std::fs::metadata(&file)
+            .expect("stat file after chmod")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

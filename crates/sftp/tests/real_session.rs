@@ -4104,3 +4104,156 @@ async fn remote_to_remote_relay_distinct_connections_handles_conflicts_and_cance
 
     shutdown_transfer_runtime(controller);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_remote_chmod_handles_single_recursive_symlinks_and_root_guard() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(server) = SshTestServer::spawn() else {
+        return;
+    };
+    let (controller, mut events) = connected_transfer_runtime(&server).await;
+
+    let chmod_root = server.fixture_dir.join("chmod-tree");
+    let sub_dir = chmod_root.join("nested");
+    let outside_dir = server.fixture_dir.join("chmod-outside");
+    std::fs::create_dir_all(&sub_dir).expect("create nested dir");
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+
+    let single_file = chmod_root.join("run.sh");
+    let nested_file = sub_dir.join("config.toml");
+    let outside_file = outside_dir.join("keep.txt");
+    let escape_link = sub_dir.join("escape-link");
+    std::fs::write(&single_file, b"#!/bin/sh\n").expect("write single");
+    std::fs::write(&nested_file, b"k = 1\n").expect("write nested");
+    std::fs::write(&outside_file, b"keep").expect("write outside");
+    std::fs::set_permissions(&single_file, std::fs::Permissions::from_mode(0o644))
+        .expect("init single 0644");
+    std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o600))
+        .expect("init outside 0600");
+    std::os::unix::fs::symlink(&outside_file, &escape_link).expect("create symlink");
+
+    // 1. Single-file remote chmod updates permissions and reloads parent directory.
+    controller
+        .client()
+        .try_send(AppCommand::Fs(macsftp_core::FsCommand {
+            scope: macsftp_core::FsScope::Remote {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+            },
+            op: macsftp_core::FsOp::SetPermissions {
+                entries: vec![macsftp_core::FsEntryRef {
+                    path: macsftp_core::FsPath::Remote(RemotePath::new(
+                        single_file.display().to_string(),
+                    )),
+                    is_dir: false,
+                }],
+                mode: 0o755,
+                recursive: false,
+            },
+        }))
+        .expect("send single chmod");
+    assert!(matches!(
+        next_runtime_event(&mut events, "RemoteDirLoading after single chmod").await,
+        AppEvent::RemoteDirLoading(scoped) if scoped.scope.tab_id == TAB
+    ));
+    match next_runtime_event(&mut events, "RemoteDirLoaded after single chmod").await {
+        AppEvent::RemoteDirLoaded(scoped) => {
+            assert_eq!(scoped.scope.tab_id, TAB);
+        }
+        other => panic!("expected RemoteDirLoaded after single chmod, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::metadata(&single_file)
+            .expect("stat single")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+
+    // 2. Recursive remote chmod updates nested directory & file, skipping symlink target.
+    controller
+        .client()
+        .try_send(AppCommand::Fs(macsftp_core::FsCommand {
+            scope: macsftp_core::FsScope::Remote {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+            },
+            op: macsftp_core::FsOp::SetPermissions {
+                entries: vec![macsftp_core::FsEntryRef {
+                    path: macsftp_core::FsPath::Remote(RemotePath::new(
+                        sub_dir.display().to_string(),
+                    )),
+                    is_dir: true,
+                }],
+                mode: 0o750,
+                recursive: true,
+            },
+        }))
+        .expect("send recursive chmod");
+    assert!(matches!(
+        next_runtime_event(&mut events, "RemoteDirLoading after recursive chmod").await,
+        AppEvent::RemoteDirLoading(scoped) if scoped.scope.tab_id == TAB
+    ));
+    match next_runtime_event(&mut events, "RemoteDirLoaded after recursive chmod").await {
+        AppEvent::RemoteDirLoaded(scoped) => {
+            assert_eq!(scoped.scope.tab_id, TAB);
+        }
+        other => panic!("expected RemoteDirLoaded after recursive chmod, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::metadata(&nested_file)
+            .expect("stat nested")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
+    );
+    assert_eq!(
+        std::fs::metadata(&sub_dir)
+            .expect("stat sub_dir")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
+    );
+    assert_eq!(
+        std::fs::metadata(&outside_file)
+            .expect("stat outside")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "recursive remote chmod must never follow symlinks"
+    );
+
+    // 3. Root `/` is rejected with FsOperationFailed.
+    controller
+        .client()
+        .try_send(AppCommand::Fs(macsftp_core::FsCommand {
+            scope: macsftp_core::FsScope::Remote {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+            },
+            op: macsftp_core::FsOp::SetPermissions {
+                entries: vec![macsftp_core::FsEntryRef {
+                    path: macsftp_core::FsPath::Remote(RemotePath::new("/")),
+                    is_dir: true,
+                }],
+                mode: 0o755,
+                recursive: true,
+            },
+        }))
+        .expect("send root chmod");
+    match next_runtime_event(&mut events, "FsOperationFailed for root chmod").await {
+        AppEvent::FsOperationFailed { failure, .. } => {
+            assert_eq!(failure.title, "Invalid remote path");
+        }
+        other => panic!("expected FsOperationFailed for root chmod, got {other:?}"),
+    }
+
+    let _ = std::fs::set_permissions(&sub_dir, std::fs::Permissions::from_mode(0o700));
+    shutdown_transfer_runtime(controller);
+}

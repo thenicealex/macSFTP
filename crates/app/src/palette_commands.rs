@@ -5,14 +5,14 @@
 use gpui_kit::Action;
 
 use crate::app_actions::{
-    CancelAllTransfers, CloseTab, CompareSelectedFiles, CopyPath, DeleteSelection,
-    DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, GoToPath, MoveTabToOppositePane,
-    NavigateBack, NavigateForward, NewFolder, NewTab, OpenCommandPalette, OpenLogFolder,
-    OpenProfiles, OpenSelectedEntry, OpenSettings, ParentDirectory, QuickLookSelection,
-    ReconnectTab, RefreshPane, RenameEntry, ShowAbout, ShowInFinder, ShowTransferDrawer,
-    SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
-    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
-    ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection,
+    CancelAllTransfers, ChangePermissions, CloseTab, CompareSelectedFiles, CopyPath,
+    DeleteSelection, DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, GoToPath,
+    MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab, OpenCommandPalette,
+    OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings, ParentDirectory,
+    QuickLookSelection, ReconnectTab, RefreshPane, RenameEntry, ShowAbout, ShowInFinder,
+    ShowTransferDrawer, SortByDateModifiedAscending, SortByDateModifiedDescending,
+    SortByNameAscending, SortByNameDescending, SortBySizeAscending, SortBySizeDescending,
+    SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection,
 };
 
 /// Coarse availability predicate for a palette entry.
@@ -240,6 +240,14 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         keybinding: Some("⌘⇧N"),
         when: PaletteWhen::HasActiveTab,
         action: || Box::new(NewFolder),
+    },
+    PaletteCommand {
+        id: "ChangePermissions",
+        title: "Permissions…",
+        keywords: &["chmod", "permissions", "mode", "rwx", "octal"],
+        keybinding: Some("⌘⇧I"),
+        when: PaletteWhen::HasActiveTab,
+        action: || Box::new(ChangePermissions),
     },
     PaletteCommand {
         id: "FilterPane",
@@ -564,6 +572,7 @@ mod tests {
             ("DeleteSelection", Some("⌘⌫")),
             ("RenameEntry", Some("F2")),
             ("NewFolder", Some("⌘⇧N")),
+            ("ChangePermissions", Some("⌘⇧I")),
             ("FilterPane", Some("⌘F")),
             ("GoToPath", Some("⌘⇧G")),
             ("NavigateBack", Some("⌘[")),

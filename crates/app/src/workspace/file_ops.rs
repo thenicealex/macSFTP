@@ -9,9 +9,13 @@ use gpui_kit::{
 use macsftp_core::{
     AppCommand, CompareSide, ConnectionKey, ConnectionState, EntryPath, FileKind, FsCommand,
     FsEntryRef, FsOp, FsPath, FsScope, LocalPath, PaneSlot, PaneTarget, ProfileId, RemotePath,
-    TabId, TransferDirection, TransferEndpoint, UserFacingError, is_bidi_or_control,
+    TabId, TransferDirection, TransferEndpoint, UserFacingError, format_octal_permissions,
+    format_symbolic_permissions, is_bidi_or_control, normalize_permission_bits,
+    parse_octal_permissions,
 };
-use macsftp_platform::{create_directory, delete_entry, local_fs_error, rename_entry};
+use macsftp_platform::{
+    create_directory, delete_entry, local_fs_error, rename_entry, set_permissions,
+};
 use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, format_size, icon};
 
 use crate::resources::ActiveResources;
@@ -71,6 +75,19 @@ pub(crate) struct DeleteConfirmState {
     pub scope: FsScope,
     pub entries: Vec<FsEntryRef>,
     pub dont_ask_again: bool,
+}
+
+/// View-local permissions (`chmod`) modal state.
+#[derive(Debug, Clone)]
+pub(crate) struct ChmodModalState {
+    pub scope: FsScope,
+    pub entries: Vec<FsEntryRef>,
+    pub title: SharedString,
+    pub mode: u32,
+    pub octal_input: InputState,
+    pub recursive: bool,
+    pub has_directories: bool,
+    pub error: Option<SharedString>,
 }
 
 #[derive(Debug, Clone)]
@@ -849,6 +866,461 @@ impl crate::workspace::Workspace {
         cx.notify();
     }
 
+    pub(crate) fn open_chmod_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let slot = self.state.focused_slot;
+        let Some(tab) = self.active_tab(slot) else {
+            return;
+        };
+        let Some(scope) = self.fs_scope_for_slot(slot) else {
+            self.show_status(
+                "Connect to the server before changing permissions.".into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+
+        let selected = &tab.selection.selected_paths;
+        let mut entries = Vec::new();
+        let mut known_modes: Vec<u32> = Vec::new();
+        let mut has_symlink = false;
+        match &tab.target {
+            PaneTarget::Empty => {}
+            PaneTarget::Local(local) => {
+                for entry in &local.entries {
+                    if selected.contains(&EntryPath::Local(entry.path.clone())) {
+                        if entry.kind == FileKind::Symlink {
+                            has_symlink = true;
+                        }
+                        if let Some(perm) = entry.permissions {
+                            known_modes.push(normalize_permission_bits(perm));
+                        }
+                        entries.push(FsEntryRef {
+                            path: FsPath::Local(entry.path.clone()),
+                            is_dir: entry.kind == FileKind::Directory,
+                        });
+                    }
+                }
+            }
+            PaneTarget::Remote(remote) => {
+                for entry in &remote.pane.entries {
+                    if selected.contains(&EntryPath::Remote(entry.path.clone())) {
+                        if entry.kind == FileKind::Symlink {
+                            has_symlink = true;
+                        }
+                        if let Some(perm) = entry.permissions {
+                            known_modes.push(normalize_permission_bits(perm));
+                        }
+                        entries.push(FsEntryRef {
+                            path: FsPath::Remote(entry.path.clone()),
+                            is_dir: entry.kind == FileKind::Directory,
+                        });
+                    }
+                }
+            }
+        }
+
+        if entries.is_empty() {
+            self.show_status("Select files or folders to change permissions.".into(), cx);
+            cx.notify();
+            return;
+        }
+        if has_symlink {
+            self.show_status(
+                "Symbolic link permissions cannot be changed directly.".into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
+        let has_directories = entries.iter().any(|entry| entry.is_dir);
+        let initial_mode = if known_modes.len() == entries.len()
+            && known_modes
+                .first()
+                .is_some_and(|first| known_modes.iter().all(|mode| mode == first))
+        {
+            known_modes[0]
+        } else if entries.iter().all(|entry| entry.is_dir) {
+            0o755
+        } else {
+            0o644
+        };
+
+        let title: SharedString = if entries.len() == 1 {
+            let name = Path::new(entries[0].path.as_str())
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| entries[0].path.as_str().to_string());
+            format!("Permissions for \u{201C}{name}\u{201D}").into()
+        } else {
+            format!("Permissions for {} items", entries.len()).into()
+        };
+
+        let mut octal_input = InputState::new();
+        octal_input.set_value(format_octal_permissions(initial_mode));
+        self.text_inputs.remove(&TextInputTarget::ChmodOctal);
+        self.modal_inputs.chmod_modal = Some(ChmodModalState {
+            scope,
+            entries,
+            title,
+            mode: initial_mode,
+            octal_input,
+            recursive: false,
+            has_directories,
+            error: None,
+        });
+        window.focus(&self.modal_focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_chmod_bit(&mut self, bit: u32, cx: &mut Context<Self>) {
+        let Some(state) = self.modal_inputs.chmod_modal.as_mut() else {
+            return;
+        };
+        state.mode = normalize_permission_bits(state.mode ^ bit);
+        state
+            .octal_input
+            .set_value(format_octal_permissions(state.mode));
+        state.error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn update_chmod_octal_input(&mut self, value: String) {
+        let Some(state) = self.modal_inputs.chmod_modal.as_mut() else {
+            return;
+        };
+        state.octal_input.set_value(value.clone());
+        match parse_octal_permissions(&value) {
+            Ok(mode) => {
+                state.mode = mode;
+                state.error = None;
+            }
+            Err(message) => {
+                state.error = Some(message.into());
+            }
+        }
+    }
+
+    pub(crate) fn toggle_chmod_recursive(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.modal_inputs.chmod_modal.as_mut()
+            && state.has_directories
+        {
+            state.recursive = !state.recursive;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn submit_chmod_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parsed = {
+            let Some(state) = self.modal_inputs.chmod_modal.as_mut() else {
+                return;
+            };
+            match parse_octal_permissions(state.octal_input.value()) {
+                Ok(mode) => {
+                    state.mode = mode;
+                    state.error = None;
+                    Ok(mode)
+                }
+                Err(message) => {
+                    state.error = Some(message.into());
+                    Err(())
+                }
+            }
+        };
+        let Ok(mode) = parsed else {
+            cx.notify();
+            return;
+        };
+        let Some(state) = self.modal_inputs.chmod_modal.take() else {
+            return;
+        };
+        self.text_inputs.remove(&TextInputTarget::ChmodOctal);
+        self.dispatch_fs(
+            FsCommand {
+                scope: state.scope,
+                op: FsOp::SetPermissions {
+                    entries: state.entries,
+                    mode,
+                    recursive: state.recursive && state.has_directories,
+                },
+            },
+            window,
+            cx,
+        );
+        self.restore_focus_after_modal(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_chmod_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.modal_inputs.chmod_modal = None;
+        self.text_inputs.remove(&TextInputTarget::ChmodOctal);
+        self.restore_focus_after_modal(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn render_chmod_modal(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let open = self.modal_inputs.chmod_modal.is_some();
+        let fade = OverlayFade::sample("chmod-modal", open, window, cx);
+        let state = self.modal_inputs.chmod_modal.as_ref()?;
+        let theme = cx.theme().clone();
+        let symbolic = format_symbolic_permissions(state.mode);
+        let octal_preview = format_octal_permissions(state.mode);
+        let can_apply = state.error.is_none();
+
+        let bit_rows: [(&'static str, [(u32, &'static str); 3]); 3] = [
+            ("Owner", [(0o400, "R"), (0o200, "W"), (0o100, "X")]),
+            ("Group", [(0o040, "R"), (0o020, "W"), (0o010, "X")]),
+            ("Others", [(0o004, "R"), (0o002, "W"), (0o001, "X")]),
+        ];
+
+        let mut matrix = div()
+            .mt(px(12.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(10.0))
+            .rounded(px(6.0))
+            .bg(theme.colors.surface)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(div().w(px(72.0)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_center()
+                            .text_role(&theme, theme.typography.label)
+                            .text_color(theme.colors.text_muted)
+                            .child("Read"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_center()
+                            .text_role(&theme, theme.typography.label)
+                            .text_color(theme.colors.text_muted)
+                            .child("Write"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_center()
+                            .text_role(&theme, theme.typography.label)
+                            .text_color(theme.colors.text_muted)
+                            .child("Execute"),
+                    ),
+            );
+
+        for (row_label, bits) in bit_rows {
+            let mut row = div().w_full().flex().items_center().child(
+                div()
+                    .w(px(72.0))
+                    .text_role(&theme, theme.typography.body)
+                    .text_color(theme.colors.text)
+                    .child(row_label),
+            );
+            for (bit, short) in bits {
+                let checked = state.mode & bit != 0;
+                let id: SharedString = format!("chmod-bit-{bit:03o}").into();
+                row = row.child(
+                    div().flex_1().flex().justify_center().child(
+                        div()
+                            .id(id)
+                            .w(px(28.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(if checked {
+                                theme.colors.accent
+                            } else {
+                                theme.colors.border
+                            })
+                            .bg(if checked {
+                                theme.colors.accent
+                            } else {
+                                theme.colors.elevated_surface
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_role(&theme, theme.typography.label)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if checked {
+                                theme.colors.switch_knob
+                            } else {
+                                theme.colors.text_muted
+                            })
+                            .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                                workspace.toggle_chmod_bit(bit, cx);
+                            }))
+                            .child(short),
+                    ),
+                );
+            }
+            matrix = matrix.child(row);
+        }
+
+        let octal_row = div()
+            .mt(px(12.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_role(&theme, theme.typography.body)
+                    .text_color(theme.colors.text)
+                    .child("Octal"),
+            )
+            .child(div().w(px(84.0)).child(self.render_text_input(
+                TextInputTarget::ChmodOctal,
+                "chmod-octal-input",
+                cx,
+            )))
+            .child(
+                div()
+                    .flex_1()
+                    .text_right()
+                    .font_family(theme.fonts.mono_family.clone())
+                    .text_role(&theme, theme.typography.secondary)
+                    .text_color(theme.colors.text_muted)
+                    .child(format!("{symbolic} ({octal_preview})")),
+            );
+
+        let mut card = native_modal_card(&theme, 336.0)
+            .key_context("ChmodModal")
+            .track_focus(&self.modal_focus)
+            .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    workspace.cancel_chmod_modal(window, cx);
+                } else if event.keystroke.key == "enter" && event.keystroke.modifiers.platform {
+                    cx.stop_propagation();
+                    workspace.submit_chmod_modal(window, cx);
+                }
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_role(&theme, theme.typography.title)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.colors.text)
+                    .child(state.title.clone()),
+            )
+            .child(matrix)
+            .child(octal_row);
+
+        if let Some(error) = &state.error {
+            card = card.child(
+                div()
+                    .mt(px(6.0))
+                    .w_full()
+                    .text_role(&theme, theme.typography.label)
+                    .text_color(theme.colors.error)
+                    .child(error.clone()),
+            );
+        }
+
+        if state.has_directories {
+            let recursive = state.recursive;
+            card = card.child(
+                div()
+                    .id("chmod-recursive-toggle")
+                    .mt(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|workspace, _event, _window, cx| {
+                        workspace.toggle_chmod_recursive(cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(if recursive {
+                                theme.colors.accent
+                            } else {
+                                theme.colors.border
+                            })
+                            .bg(if recursive {
+                                theme.colors.accent
+                            } else {
+                                theme.colors.surface
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_role(&theme, theme.typography.label)
+                            .text_color(theme.colors.switch_knob)
+                            .child(if recursive { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .text_role(&theme, theme.typography.secondary)
+                            .text_color(theme.colors.text)
+                            .child("Apply recursively to enclosed items"),
+                    ),
+            );
+        }
+
+        let apply_button = native_modal_button(
+            "chmod-apply",
+            "Apply",
+            NativeModalButtonRole::Primary,
+            &theme,
+        )
+        .flex_1()
+        .min_w_0()
+        .opacity(if can_apply { 1.0 } else { 0.45 })
+        .on_click(cx.listener(move |workspace, _event, window, cx| {
+            if can_apply {
+                workspace.submit_chmod_modal(window, cx);
+            }
+        }));
+
+        card = card.child(
+            div()
+                .mt(px(18.0))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    native_modal_button(
+                        "chmod-cancel",
+                        "Cancel",
+                        NativeModalButtonRole::Secondary,
+                        &theme,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .on_click(cx.listener(|workspace, _event, window, cx| {
+                        workspace.cancel_chmod_modal(window, cx);
+                    })),
+                )
+                .child(apply_button),
+        );
+
+        Some(
+            crate::workspace::modals::modal_scrim("chmod-modal-scrim", &theme, fade.opacity())
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn begin_rename_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let slot = self.state.focused_slot;
         let Some(tab) = self.active_tab(slot) else {
@@ -1382,6 +1854,24 @@ fn execute_local_fs_operation(op: &FsOp) -> Result<(), UserFacingError> {
             create_directory(parent, name)
                 .map(|_| ())
                 .map_err(|error| local_fs_error("The folder couldn’t be created.", &error))
+        }
+        FsOp::SetPermissions {
+            entries,
+            mode,
+            recursive,
+        } => {
+            for entry in entries {
+                let Some(path) = entry.path.as_local() else {
+                    return Err(UserFacingError::new(
+                        macsftp_core::ErrorCode::Unknown,
+                        "Invalid local path",
+                        "Permission paths must be local.",
+                    ));
+                };
+                set_permissions(path, *mode, *recursive && entry.is_dir)
+                    .map_err(|error| local_fs_error("Permissions couldn’t be updated.", &error))?;
+            }
+            Ok(())
         }
     }
 }

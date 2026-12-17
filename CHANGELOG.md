@@ -15,6 +15,9 @@ based on Keep a Changelog, and releases use semantic versioning.
 - **Quick Look Preview (`Space` / `⌘Y`)**:
   - Added read-only macOS Quick Look preview (`/usr/bin/qlmanage -p`) for single selected local or remote files via `Space` (coexisting with Finder-style type-select), `⌘Y`, the File menu, Command Palette, and file context menus.
   - Isolated remote preview downloads under a dedicated `previews` temp directory (`<run-id>/<request-id>/<name>`) separate from `RemoteEditLifecycle`, skipped macOS quarantine tagging, superseded stale in-flight previews cleanly, and added a 20 MiB confirmation modal (`LargePreviewConfirm`).
+- **Remote & Local Permissions (`Permissions…`, `⌘⇧I`)**:
+  - Added POSIX 9-bit `chmod` support (`000`–`777`, accepting `755` or `0755`) for both remote SFTP and local panes via the File menu, Command Palette, file context menus, and `⌘⇧I`.
+  - Added a permissions modal (`ChmodModal`) with live two-way sync between the 3×3 Owner/Group/Others R/W/X matrix and octal input, plus an optional recursive toggle for directories that iterates safely without following symlinks and guards against modifying root `/`.
 
 ## [0.9.0] - 2026-12-15
 

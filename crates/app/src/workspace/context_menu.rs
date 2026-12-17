@@ -15,11 +15,12 @@ use macsftp_platform::OpenWithApplications;
 use tracing::{debug, warn};
 
 use crate::app_actions::{
-    CloseTabContextAction, CompareSelectedFiles, ConnectRecent, CopyFiles, CopyPath,
-    CopyRecentEndpoint, DeleteSelection, DownloadSelection, ForgetRecent, MoveTabContextAction,
-    NewFolder, NewTabInSlotAction, OpenSelectedEntry, OpenWithApplicationContextAction,
-    OpenWithOtherContextAction, PasteFiles, QuickLookSelection, RefreshPane, RenameEntry,
-    ShowInFinder, SwitchTabToLocalAction, ToggleHiddenFiles, TransferSelection, UploadSelection,
+    ChangePermissions, CloseTabContextAction, CompareSelectedFiles, ConnectRecent, CopyFiles,
+    CopyPath, CopyRecentEndpoint, DeleteSelection, DownloadSelection, ForgetRecent,
+    MoveTabContextAction, NewFolder, NewTabInSlotAction, OpenSelectedEntry,
+    OpenWithApplicationContextAction, OpenWithOtherContextAction, PasteFiles, QuickLookSelection,
+    RefreshPane, RenameEntry, ShowInFinder, SwitchTabToLocalAction, ToggleHiddenFiles,
+    TransferSelection, UploadSelection,
 };
 use crate::workspace::Workspace;
 use crate::workspace::helpers::connected_transfer_session;
@@ -175,6 +176,7 @@ pub(crate) fn file_context_menu(
             menu.separator()
                 .action("Rename…", Box::new(RenameEntry))
                 .action("New Folder…", Box::new(NewFolder))
+                .action("Permissions…", Box::new(ChangePermissions))
                 .separator()
                 .action("Delete…", Box::new(DeleteSelection))
                 .separator()
@@ -234,6 +236,12 @@ pub(crate) fn file_context_menu(
             menu.separator()
                 .action_with_options("Rename…", !self_connected, None, Box::new(RenameEntry))
                 .action_with_options("New Folder…", !self_connected, None, Box::new(NewFolder))
+                .action_with_options(
+                    "Permissions…",
+                    !self_connected,
+                    None,
+                    Box::new(ChangePermissions),
+                )
                 .separator()
                 .action_with_options("Delete…", !self_connected, None, Box::new(DeleteSelection))
                 .separator()
@@ -687,6 +695,7 @@ mod tests {
                 (None, false),
                 (Some("Rename…"), false),
                 (Some("New Folder…"), false),
+                (Some("Permissions…"), false),
                 (None, false),
                 (Some("Delete…"), false),
                 (None, false),
@@ -703,6 +712,7 @@ mod tests {
         assert_rich_action::<UploadSelection>(&menu, "Upload");
         assert_rich_action::<RenameEntry>(&menu, "Rename…");
         assert_rich_action::<NewFolder>(&menu, "New Folder…");
+        assert_rich_action::<ChangePermissions>(&menu, "Permissions…");
         assert_rich_action::<DeleteSelection>(&menu, "Delete…");
         assert_rich_action::<CopyPath>(&menu, "Copy Path");
         assert_rich_action::<ShowInFinder>(&menu, "Show in Finder");
@@ -985,6 +995,7 @@ mod tests {
                 (None, false),
                 (Some("Rename…"), false),
                 (Some("New Folder…"), false),
+                (Some("Permissions…"), false),
                 (None, false),
                 (Some("Delete…"), false),
                 (None, false),
@@ -999,6 +1010,7 @@ mod tests {
         assert_rich_action::<OpenSelectedEntry>(&menu, "Open for Editing");
         assert_rich_action::<QuickLookSelection>(&menu, "Quick Look");
         assert_rich_action::<DownloadSelection>(&menu, "Download");
+        assert_rich_action::<ChangePermissions>(&menu, "Permissions…");
         assert_rich_action::<CompareSelectedFiles>(&menu, "Compare Selected Files");
         assert_rich_action::<ToggleHiddenFiles>(&menu, "Hide Hidden Files");
         assert!(
