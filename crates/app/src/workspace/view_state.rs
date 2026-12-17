@@ -133,6 +133,10 @@ impl TypeSelect {
         self.last_input = None;
     }
 
+    pub(crate) fn has_active_prefix(&self, now: Instant) -> bool {
+        !self.prefix.is_empty() && !self.is_stale(now)
+    }
+
     fn is_stale(&self, now: Instant) -> bool {
         self.last_input
             .is_some_and(|at| now.duration_since(at) >= Self::CONTINUATION_WINDOW)
@@ -418,6 +422,8 @@ pub(crate) struct ModalInputsUi {
     pub(crate) large_edit_confirm: Option<crate::workspace::remote_edit::PendingEdit>,
     /// Confirmation before downloading very large remote files for comparison.
     pub(crate) large_compare_confirm: Option<crate::workspace::file_ops::PendingFileCompare>,
+    /// Confirmation before downloading very large remote files for Quick Look preview.
+    pub(crate) large_preview_confirm: Option<crate::workspace::file_ops::PendingFilePreview>,
     pub(crate) keyboard_interactive: std::collections::HashMap<
         macsftp_core::KeyboardInteractiveRequestId,
         KeyboardInteractiveUi,
@@ -446,6 +452,7 @@ impl ModalInputsUi {
             inline_edit: None,
             large_edit_confirm: None,
             large_compare_confirm: None,
+            large_preview_confirm: None,
             keyboard_interactive: std::collections::HashMap::new(),
             about_open: false,
             conflict_compare_loading: false,

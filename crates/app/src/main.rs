@@ -167,6 +167,20 @@ fn clear_comparison_temps_dir(comparisons_dir: &macsftp_core::LocalPath) {
     }
 }
 
+fn cleanup_preview_temps(cx: &App) {
+    if !cx.has_global::<AppResources>() {
+        return;
+    }
+    let dir = cx.global::<AppResources>().app_paths.previews_dir.clone();
+    clear_preview_temps_dir(&dir);
+}
+
+fn clear_preview_temps_dir(previews_dir: &macsftp_core::LocalPath) {
+    if let Err(error) = macsftp_platform::clear_previews_dir(previews_dir) {
+        warn!(error = %error, "could not clear previews directory on quit");
+    }
+}
+
 fn main() {
     let app = gpui_kit::application().with_assets(Assets);
     // Native macOS behavior: the app stays alive with no windows open;
@@ -233,6 +247,7 @@ fn main() {
             checkpoint_before_quit(cx);
             cleanup_edit_temps(cx);
             cleanup_comparison_temps(cx);
+            cleanup_preview_temps(cx);
             if cx.has_global::<RuntimeHandle>()
                 && let Some(controller) = cx.remove_global::<RuntimeHandle>().controller
             {
@@ -255,6 +270,9 @@ fn main() {
         }
         if let Err(error) = macsftp_platform::clear_comparisons_dir(&app_paths.comparisons_dir) {
             warn!(error = %error, "could not clear stale comparisons directory at launch");
+        }
+        if let Err(error) = macsftp_platform::clear_previews_dir(&app_paths.previews_dir) {
+            warn!(error = %error, "could not clear stale previews directory at launch");
         }
         cx.set_global(AppResources::load(app_paths, config_store));
         cx.set_global(SharedTransfers::default());
@@ -504,6 +522,33 @@ mod tests {
             std::fs::read_dir(&base)
                 .expect("read comparisons dir")
                 .count(),
+            0
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn clear_preview_temps_dir_removes_nested_request_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "macsftp-preview-quit-cleanup-{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&base).ok();
+        let previews_dir = macsftp_core::LocalPath::new(base.to_string_lossy().to_string());
+        let request_dir = base.join("run-1/1");
+        std::fs::create_dir_all(&request_dir).expect("create preview request dir");
+        let snapshot = request_dir.join("diagram.png");
+        std::fs::write(&snapshot, b"png").expect("write preview snapshot");
+
+        super::clear_preview_temps_dir(&previews_dir);
+
+        assert!(
+            !snapshot.exists(),
+            "nested preview snapshot should be removed"
+        );
+        assert!(base.exists(), "previews_dir should be recreated empty");
+        assert_eq!(
+            std::fs::read_dir(&base).expect("read previews dir").count(),
             0
         );
         std::fs::remove_dir_all(&base).ok();

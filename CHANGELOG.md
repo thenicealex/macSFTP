@@ -12,6 +12,9 @@ based on Keep a Changelog, and releases use semantic versioning.
 - **Dual-Pane File Comparison (`Compare Selected Files`, `⌘⇧D`)**:
   - Added quick external diff comparison across the two active panes (`Local ↔ Local`, `Local ↔ Remote`, and `Remote ↔ Remote`) via the File menu, Command Palette, file context menu, and `⌘⇧D`, reusing the detected macOS diff tool (`/usr/bin/opendiff` or `code --diff`).
   - Isolated remote comparison snapshots under a dedicated `comparisons` temp directory (`<run-id>/<request-id>/{left,right}/<name>`) separate from `RemoteEditLifecycle`, skipped macOS quarantine tagging on comparison downloads, cleaned up failed/cancelled downloads immediately, and added a 100 MiB large-file confirmation modal (`LargeCompareConfirm`).
+- **Quick Look Preview (`Space` / `⌘Y`)**:
+  - Added read-only macOS Quick Look preview (`/usr/bin/qlmanage -p`) for single selected local or remote files via `Space` (coexisting with Finder-style type-select), `⌘Y`, the File menu, Command Palette, and file context menus.
+  - Isolated remote preview downloads under a dedicated `previews` temp directory (`<run-id>/<request-id>/<name>`) separate from `RemoteEditLifecycle`, skipped macOS quarantine tagging, superseded stale in-flight previews cleanly, and added a 20 MiB confirmation modal (`LargePreviewConfirm`).
 
 ## [0.9.0] - 2026-12-15
 

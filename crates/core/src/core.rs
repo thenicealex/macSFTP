@@ -6,6 +6,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 mod file_compare;
 pub use file_compare::*;
+mod file_preview;
+pub use file_preview::*;
 mod remote_edit;
 pub use remote_edit::*;
 

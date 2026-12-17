@@ -18,8 +18,8 @@ use crate::app_actions::{
     CloseTabContextAction, CompareSelectedFiles, ConnectRecent, CopyFiles, CopyPath,
     CopyRecentEndpoint, DeleteSelection, DownloadSelection, ForgetRecent, MoveTabContextAction,
     NewFolder, NewTabInSlotAction, OpenSelectedEntry, OpenWithApplicationContextAction,
-    OpenWithOtherContextAction, PasteFiles, RefreshPane, RenameEntry, ShowInFinder,
-    SwitchTabToLocalAction, ToggleHiddenFiles, TransferSelection, UploadSelection,
+    OpenWithOtherContextAction, PasteFiles, QuickLookSelection, RefreshPane, RenameEntry,
+    ShowInFinder, SwitchTabToLocalAction, ToggleHiddenFiles, TransferSelection, UploadSelection,
 };
 use crate::workspace::Workspace;
 use crate::workspace::helpers::connected_transfer_session;
@@ -143,6 +143,9 @@ pub(crate) fn file_context_menu(
                     build_open_with_items(open_with.file_path, open_with.apps),
                 );
             }
+            if kind == FileKind::File {
+                menu = menu.action("Quick Look", Box::new(QuickLookSelection));
+            }
             let menu = menu.separator();
             let menu = if opposite_side == Some(FsSide::Local) {
                 menu.action_with_options(
@@ -188,14 +191,21 @@ pub(crate) fn file_context_menu(
                 FileKind::Directory | FileKind::Symlink => "Open",
                 _ => "Open for Editing",
             };
-            let menu = RichMenu::new()
-                .action_with_options(
-                    open_label,
+            let mut menu = RichMenu::new().action_with_options(
+                open_label,
+                !self_connected,
+                None,
+                Box::new(OpenSelectedEntry),
+            );
+            if kind == FileKind::File {
+                menu = menu.action_with_options(
+                    "Quick Look",
                     !self_connected,
                     None,
-                    Box::new(OpenSelectedEntry),
-                )
-                .separator();
+                    Box::new(QuickLookSelection),
+                );
+            }
+            let menu = menu.separator();
             let menu = if opposite_side == Some(FsSide::Remote) {
                 menu.action_with_options(
                     "Transfer to Opposite Pane",
@@ -726,10 +736,12 @@ mod tests {
         let items = rich_layout(&menu.items);
         assert_eq!(items[0], (Some("Open"), false));
         assert_eq!(items[1], (Some("Open With"), false));
-        assert_eq!(items[2], (None, false));
-        assert_eq!(items[3], (Some("Upload"), false));
-        assert_eq!(items[4], (Some("Compare Selected Files"), false));
+        assert_eq!(items[2], (Some("Quick Look"), false));
+        assert_eq!(items[3], (None, false));
+        assert_eq!(items[4], (Some("Upload"), false));
+        assert_eq!(items[5], (Some("Compare Selected Files"), false));
         assert_rich_action::<OpenSelectedEntry>(&menu, "Open");
+        assert_rich_action::<QuickLookSelection>(&menu, "Quick Look");
         assert_rich_action::<UploadSelection>(&menu, "Upload");
         assert_rich_action::<CompareSelectedFiles>(&menu, "Compare Selected Files");
         assert!(find_submenu(&menu, "Open With").is_some());
@@ -934,14 +946,16 @@ mod tests {
             true,
         );
         assert_eq!(rich_layout(&menu.items)[0], (Some("Open"), false));
+        assert_eq!(rich_layout(&menu.items)[1], (Some("Quick Look"), false));
         assert_eq!(
-            rich_layout(&menu.items)[2],
+            rich_layout(&menu.items)[3],
             (Some("Copy to Opposite Pane"), false)
         );
         assert_eq!(
-            rich_layout(&menu.items)[3],
+            rich_layout(&menu.items)[4],
             (Some("Compare Selected Files"), false)
         );
+        assert_rich_action::<QuickLookSelection>(&menu, "Quick Look");
         assert_rich_action::<TransferSelection>(&menu, "Copy to Opposite Pane");
         assert_rich_action::<CompareSelectedFiles>(&menu, "Compare Selected Files");
         assert_rich_action::<PasteFiles>(&menu, "Paste");
@@ -964,6 +978,7 @@ mod tests {
             rich_layout(&menu.items),
             vec![
                 (Some("Open for Editing"), false),
+                (Some("Quick Look"), false),
                 (None, false),
                 (Some("Download"), false),
                 (Some("Compare Selected Files"), false),
@@ -982,6 +997,7 @@ mod tests {
             ]
         );
         assert_rich_action::<OpenSelectedEntry>(&menu, "Open for Editing");
+        assert_rich_action::<QuickLookSelection>(&menu, "Quick Look");
         assert_rich_action::<DownloadSelection>(&menu, "Download");
         assert_rich_action::<CompareSelectedFiles>(&menu, "Compare Selected Files");
         assert_rich_action::<ToggleHiddenFiles>(&menu, "Hide Hidden Files");
@@ -1036,14 +1052,16 @@ mod tests {
             rich_layout(&enabled.items)[0],
             (Some("Open for Editing"), false)
         );
+        assert_eq!(rich_layout(&enabled.items)[1], (Some("Quick Look"), false));
         assert_eq!(
-            rich_layout(&enabled.items)[2],
+            rich_layout(&enabled.items)[3],
             (Some("Transfer to Opposite Pane"), false)
         );
         assert_eq!(
-            rich_layout(&enabled.items)[3],
+            rich_layout(&enabled.items)[4],
             (Some("Compare Selected Files"), false)
         );
+        assert_rich_action::<QuickLookSelection>(&enabled, "Quick Look");
         assert_rich_action::<TransferSelection>(&enabled, "Transfer to Opposite Pane");
         assert_rich_action::<CompareSelectedFiles>(&enabled, "Compare Selected Files");
         assert_rich_action::<PasteFiles>(&enabled, "Paste");
@@ -1092,9 +1110,13 @@ mod tests {
             false,
         );
         assert_eq!(rich_layout(&disconnected.items)[0], (Some("Open"), false));
-        assert_eq!(rich_layout(&disconnected.items)[2], (Some("Upload"), true));
         assert_eq!(
-            rich_layout(&disconnected.items)[3],
+            rich_layout(&disconnected.items)[1],
+            (Some("Quick Look"), false)
+        );
+        assert_eq!(rich_layout(&disconnected.items)[3], (Some("Upload"), true));
+        assert_eq!(
+            rich_layout(&disconnected.items)[4],
             (Some("Compare Selected Files"), true)
         );
     }

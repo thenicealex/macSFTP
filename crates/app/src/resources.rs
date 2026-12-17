@@ -14,8 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::{App, Global};
 use macsftp_core::{
-    CompareSessionStore, LocalPath, RemoteEditLifecycle, SessionId, TabId, Timestamp,
-    TransferEvent, TransferId, TransferState, TransferStore,
+    CompareSessionStore, LocalPath, PreviewSessionStore, RemoteEditLifecycle, SessionId, TabId,
+    Timestamp, TransferEvent, TransferId, TransferState, TransferStore,
 };
 use macsftp_platform::AppPaths;
 use macsftp_storage::{ConfigStore, ProfileStore, RecentsStore, ResidualTempStore};
@@ -43,6 +43,8 @@ pub struct AppResources {
     /// Active dual-pane file comparison downloads shared across windows so a
     /// completion or failure event reduces in one place.
     pub compare_sessions: CompareSessionStore,
+    /// Active remote Quick Look preview downloads shared across windows.
+    pub preview_sessions: PreviewSessionStore,
     /// Per-process namespace for remote-edit temp paths. `EditSessionId`
     /// restarts at one on every launch, so using it alone would reuse the same
     /// document URL while an external editor may still remember the previous
@@ -101,6 +103,7 @@ impl AppResources {
         let edit_run_id = next_edit_run_id();
         let edits_dir = app_paths.edits_dir.clone();
         let comparisons_dir = app_paths.comparisons_dir.clone();
+        let previews_dir = app_paths.previews_dir.clone();
         Self {
             app_paths,
             config,
@@ -110,6 +113,7 @@ impl AppResources {
             recents,
             edit_sessions: RemoteEditLifecycle::new(edits_dir, edit_run_id.clone()),
             compare_sessions: CompareSessionStore::new(comparisons_dir, edit_run_id.clone()),
+            preview_sessions: PreviewSessionStore::new(previews_dir, edit_run_id.clone()),
             edit_run_id,
             next_tab_id: Arc::new(AtomicU64::new(1)),
             next_session_id: Arc::new(AtomicU64::new(0)),

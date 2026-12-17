@@ -8,11 +8,11 @@ use crate::app_actions::{
     CancelAllTransfers, CloseTab, CompareSelectedFiles, CopyPath, DeleteSelection,
     DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, GoToPath, MoveTabToOppositePane,
     NavigateBack, NavigateForward, NewFolder, NewTab, OpenCommandPalette, OpenLogFolder,
-    OpenProfiles, OpenSelectedEntry, OpenSettings, ParentDirectory, ReconnectTab, RefreshPane,
-    RenameEntry, ShowAbout, ShowInFinder, ShowTransferDrawer, SortByDateModifiedAscending,
-    SortByDateModifiedDescending, SortByNameAscending, SortByNameDescending, SortBySizeAscending,
-    SortBySizeDescending, SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile,
-    UploadSelection,
+    OpenProfiles, OpenSelectedEntry, OpenSettings, ParentDirectory, QuickLookSelection,
+    ReconnectTab, RefreshPane, RenameEntry, ShowAbout, ShowInFinder, ShowTransferDrawer,
+    SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
+    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
+    ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection,
 };
 
 /// Coarse availability predicate for a palette entry.
@@ -121,6 +121,14 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         keybinding: Some("↩"),
         when: PaletteWhen::HasActiveTab,
         action: || Box::new(OpenSelectedEntry),
+    },
+    PaletteCommand {
+        id: "QuickLookSelection",
+        title: "Quick Look",
+        keywords: &["preview", "quick look", "space", "inspect", "view"],
+        keybinding: Some("⌘Y"),
+        when: PaletteWhen::HasActiveTab,
+        action: || Box::new(QuickLookSelection),
     },
     PaletteCommand {
         id: "TransferSelection",
@@ -543,6 +551,7 @@ mod tests {
             ("FocusLeftPane", Some("⌘1")),
             ("FocusRightPane", Some("⌘2")),
             ("OpenSelectedEntry", Some("↩")),
+            ("QuickLookSelection", Some("⌘Y")),
             ("TransferSelection", None),
             ("UploadSelection", Some("⌘U")),
             ("UploadEditedFile", Some("⌘⇧U")),

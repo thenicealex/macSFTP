@@ -17166,3 +17166,318 @@ fn compare_large_remote_file_prompts_modal_and_handles_cancel_confirm_and_tab_cl
         other => panic!("expected StartTransfer, got {other:?}"),
     }
 }
+
+#[gpui_kit::test]
+fn quick_look_local_file_launches_directly_and_space_coexists_with_type_select(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::{Mutex, OnceLock};
+
+    static PREVIEWED: OnceLock<Mutex<Vec<std::path::PathBuf>>> = OnceLock::new();
+    fn recording_launcher(path: &std::path::Path) -> std::io::Result<()> {
+        PREVIEWED
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .expect("lock previewed")
+            .push(path.to_path_buf());
+        Ok(())
+    }
+    PREVIEWED
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .expect("clear previewed")
+        .clear();
+    let _guard =
+        crate::event_coordinator::set_quick_look_launcher_override(Some(recording_launcher));
+
+    let dir = unique_temp_dir("quick-look-local");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let file_a = dir.join("my file.txt");
+    let file_b = dir.join("my notes.txt");
+    std::fs::write(&file_a, b"hello").expect("write file_a");
+    std::fs::write(&file_b, b"world").expect("write file_b");
+    let path_a = LocalPath::new(file_a.to_string_lossy().into_owned());
+    let path_b = LocalPath::new(file_b.to_string_lossy().into_owned());
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left = workspace.left_tab_mut().expect("left tab");
+        left.local_mut().expect("local").entries = vec![
+            macsftp_core::LocalEntry {
+                name: "my file.txt".into(),
+                path: path_a.clone(),
+                kind: FileKind::File,
+                size: Some(5),
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            },
+            macsftp_core::LocalEntry {
+                name: "my notes.txt".into(),
+                path: path_b.clone(),
+                kind: FileKind::File,
+                size: Some(5),
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            },
+        ];
+        left.selection.selected_paths = vec![EntryPath::Local(path_a.clone())];
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+
+    // 1. Pressing Space with no active type-select prefix opens Quick Look directly.
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "local Quick Look must not emit StartTransfer"
+    );
+    let launched = PREVIEWED
+        .get()
+        .expect("previewed mutex")
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(launched, vec![file_a.clone()]);
+
+    // 2. Typing "my n" (with a space inside the active type-select window) keeps
+    // type-select working and does not trigger Quick Look.
+    PREVIEWED
+        .get()
+        .expect("previewed mutex")
+        .lock()
+        .expect("lock")
+        .clear();
+    cx.simulate_keystrokes("m y space n");
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        let selected = &workspace
+            .left_tab()
+            .expect("left tab")
+            .selection
+            .selected_paths;
+        assert_eq!(selected, &vec![EntryPath::Local(path_b.clone())]);
+    });
+    assert!(
+        PREVIEWED
+            .get()
+            .expect("previewed mutex")
+            .lock()
+            .expect("lock")
+            .is_empty(),
+        "space inside an active type-select prefix must not trigger Quick Look"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[gpui_kit::test]
+fn quick_look_rejects_directories_multi_select_and_disconnected_remote(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left = workspace.left_tab_mut().expect("left");
+        left.local_mut().expect("local").entries = vec![
+            macsftp_core::LocalEntry {
+                name: "folder".into(),
+                path: LocalPath::new("/tmp/folder"),
+                kind: FileKind::Directory,
+                size: None,
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            },
+            macsftp_core::LocalEntry {
+                name: "a.txt".into(),
+                path: LocalPath::new("/tmp/a.txt"),
+                kind: FileKind::File,
+                size: Some(4),
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            },
+            macsftp_core::LocalEntry {
+                name: "b.txt".into(),
+                path: LocalPath::new("/tmp/b.txt"),
+                kind: FileKind::File,
+                size: Some(4),
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            },
+        ];
+        left.selection.selected_paths = vec![EntryPath::Local(LocalPath::new("/tmp/folder"))];
+        workspace.quick_look_selection(window, cx);
+        assert!(
+            workspace
+                .status_message
+                .as_ref()
+                .is_some_and(|line| line.message.contains("Select a single file")),
+            "directory selection must prompt for a single file"
+        );
+
+        let left = workspace.left_tab_mut().expect("left");
+        left.selection.selected_paths = vec![
+            EntryPath::Local(LocalPath::new("/tmp/a.txt")),
+            EntryPath::Local(LocalPath::new("/tmp/b.txt")),
+        ];
+        workspace.quick_look_selection(window, cx);
+        assert!(
+            workspace
+                .status_message
+                .as_ref()
+                .is_some_and(|line| line.message.contains("Select a single file")),
+            "multi-selection must prompt for a single file"
+        );
+
+        connect_right_with(workspace, test_settings(), None, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.quick_look_selection(window, cx);
+        assert!(
+            workspace
+                .status_message
+                .as_ref()
+                .is_some_and(|line| line.message.contains("Connect to the server")),
+            "disconnected remote pane must prompt to connect"
+        );
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn quick_look_remote_file_downloads_and_prompts_above_twenty_mib(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
+    let large_size = crate::workspace::file_ops::PREVIEW_SIZE_WARN_THRESHOLD + 1;
+    let small_path = RemotePath::new(format!("{TEST_REMOTE_ROOT}/readme.md"));
+    let large_path = RemotePath::new(format!("{TEST_REMOTE_ROOT}/video.mov"));
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope,
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+        let right = workspace.right_tab_mut().expect("right");
+        right.remote_mut().expect("remote").pane.entries = vec![
+            RemoteEntry {
+                name: "readme.md".into(),
+                path: small_path.clone(),
+                kind: FileKind::File,
+                size: Some(2048),
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+            },
+            RemoteEntry {
+                name: "video.mov".into(),
+                path: large_path.clone(),
+                kind: FileKind::File,
+                size: Some(large_size),
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+            },
+        ];
+        right.selection.selected_paths = vec![EntryPath::Remote(small_path.clone())];
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. Small remote file starts preview download immediately into previews_dir.
+    cx.dispatch_action(crate::app_actions::QuickLookSelection);
+    cx.run_until_parked();
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("small remote Quick Look must enqueue Download")
+    {
+        AppCommand::StartTransfer(transfer) => {
+            assert_eq!(transfer.direction, TransferDirection::Download);
+            match transfer.destination {
+                TransferEndpoint::Local(path) => {
+                    assert!(
+                        path.as_str().contains("/previews/")
+                            && path.as_str().ends_with("/readme.md"),
+                        "preview must download under previews_dir, got {}",
+                        path.as_str()
+                    );
+                }
+                other => panic!("expected Local destination, got {other:?}"),
+            }
+        }
+        other => panic!("expected StartTransfer, got {other:?}"),
+    }
+
+    // 2. Remote file above 20 MiB opens LargePreviewConfirm modal without downloading.
+    workspace.update_in(&mut cx, |workspace, _window, _cx| {
+        let right = workspace.right_tab_mut().expect("right");
+        right.selection.selected_paths = vec![EntryPath::Remote(large_path.clone())];
+    });
+    cx.dispatch_action(crate::app_actions::QuickLookSelection);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::LargePreviewConfirm)
+        );
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+
+    // 3. Escape dismisses the modal without downloading.
+    cx.dispatch_action(CancelActiveModal);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+
+    // 4. Re-opening and clearing overlays for the tab drops the modal.
+    cx.dispatch_action(crate::app_actions::QuickLookSelection);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(workspace.clear_overlays_for_tab(DEFAULT_REMOTE_TAB_ID, cx));
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+
+    // 5. Re-opening and confirming dispatches the download.
+    cx.dispatch_action(crate::app_actions::QuickLookSelection);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.confirm_large_preview(cx);
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("confirming large preview must enqueue Download")
+    {
+        AppCommand::StartTransfer(transfer) => {
+            assert_eq!(transfer.direction, TransferDirection::Download);
+        }
+        other => panic!("expected StartTransfer, got {other:?}"),
+    }
+}

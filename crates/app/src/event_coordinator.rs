@@ -3,9 +3,10 @@ use gpui_kit::{AnyWindowHandle, App, Context, Global, Task, Window, WindowHandle
 use macsftp_core::{
     AppCommand, AppEvent, CompareAdvance, CompareRequestId, ConflictRequest, EditCheckEvent,
     EditCheckOutcome, EditCheckResult, EditEffect, EditNotice, EditPhase, EditSessionId,
-    EditTransferFinished, LocalFileFacts, LocalPath, ProcessEvent, RemotePath, RemoteSnapshot,
-    RoutedEvent, TabId, Timestamp, TransferConflictPrompt, TransferDirection, TransferEndpoint,
-    TransferEvent, TransferId, TransferPlanId, WindowEvent,
+    EditTransferFinished, LocalFileFacts, LocalPath, PreviewAdvance, PreviewRequestId,
+    ProcessEvent, RemotePath, RemoteSnapshot, RoutedEvent, TabId, Timestamp,
+    TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferEvent, TransferId,
+    TransferPlanId, WindowEvent,
 };
 use macsftp_sftp::EventReceiver;
 use tracing::warn;
@@ -191,6 +192,109 @@ pub(crate) fn cleanup_comparison_dir_in_background(
         .detach();
 }
 
+#[cfg(test)]
+pub(crate) type QuickLookLauncher = fn(&std::path::Path) -> std::io::Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static QUICK_LOOK_LAUNCHER: std::cell::Cell<Option<QuickLookLauncher>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct QuickLookOverrideGuard {
+    previous: Option<QuickLookLauncher>,
+}
+
+#[cfg(test)]
+impl Drop for QuickLookOverrideGuard {
+    fn drop(&mut self) {
+        QUICK_LOOK_LAUNCHER.with(|cell| cell.set(self.previous));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_quick_look_launcher_override(
+    launcher: Option<QuickLookLauncher>,
+) -> QuickLookOverrideGuard {
+    let previous = QUICK_LOOK_LAUNCHER.with(|cell| cell.replace(launcher));
+    QuickLookOverrideGuard { previous }
+}
+
+#[derive(Clone, Copy)]
+struct CapturedQuickLookLauncher {
+    #[cfg(test)]
+    launcher: Option<QuickLookLauncher>,
+}
+
+impl CapturedQuickLookLauncher {
+    fn capture() -> Self {
+        Self {
+            #[cfg(test)]
+            launcher: QUICK_LOOK_LAUNCHER.with(|cell| cell.get()),
+        }
+    }
+
+    fn launch(self, path: &std::path::Path) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(launcher) = self.launcher {
+            return launcher(path).map_err(|error| format!("Could not open Quick Look: {error}"));
+        }
+        macsftp_platform::launch_quick_look(path)
+            .map_err(|error| format!("Could not open Quick Look: {error}"))
+    }
+}
+
+/// Validate the preview file and open macOS Quick Look on the background
+/// executor. Captures any test hook on the foreground thread first.
+///
+/// Successful launches leave remote snapshots in place while `qlmanage` reads
+/// them asynchronously; startup and quit clear `previews_dir`.
+pub(crate) fn spawn_quick_look_launch(
+    request_id: PreviewRequestId,
+    path: std::path::PathBuf,
+    cleanup_dir: Option<LocalPath>,
+    cx: &App,
+) -> Task<Result<String, String>> {
+    let captured = CapturedQuickLookLauncher::capture();
+    cx.background_executor().spawn(async move {
+        if !path.is_file() {
+            if let Some(dir) = cleanup_dir.as_ref()
+                && let Err(error) = macsftp_platform::cleanup_preview_dir(dir)
+            {
+                warn!(request_id = request_id.0, error = %error, "could not remove preview temp dir");
+            }
+            return Err("The preview copy is missing. Try Quick Look again.".to_string());
+        }
+        match captured.launch(&path) {
+            Ok(()) => Ok("Opened Quick Look.".to_string()),
+            Err(message) => {
+                if let Some(dir) = cleanup_dir.as_ref()
+                    && let Err(error) = macsftp_platform::cleanup_preview_dir(dir)
+                {
+                    warn!(request_id = request_id.0, error = %error, "could not remove preview temp dir");
+                }
+                warn!(request_id = request_id.0, "could not launch Quick Look");
+                Err(message)
+            }
+        }
+    })
+}
+
+pub(crate) fn cleanup_preview_dir_in_background(
+    request_id: PreviewRequestId,
+    cleanup_dir: LocalPath,
+    cx: &App,
+) {
+    cx.background_executor()
+        .spawn(async move {
+            if let Err(error) = macsftp_platform::cleanup_preview_dir(&cleanup_dir) {
+                warn!(request_id = request_id.0, error = %error, "could not remove preview temp dir");
+            }
+        })
+        .detach();
+}
+
 /// Owns the sole runtime event consumer for the process.
 ///
 /// Process-wide transfer and persistence events are applied once here.
@@ -342,6 +446,7 @@ fn dispatch_transfer_event(event: &TransferEvent, cx: &mut App) {
     advance_edit_sessions(event, cx);
     advance_conflict_compare(event, cx);
     advance_file_compare(event, cx);
+    advance_file_preview(event, cx);
     reload_panes_for_finished_plan(event, cx);
     quarantine_completed_download(event, cx);
 }
@@ -385,8 +490,12 @@ fn quarantine_completed_download(event: &TransferEvent, cx: &mut App) {
     // reachable from the local pane.
     let edits_dir = std::path::Path::new(cx.resources().app_paths.edits_dir.as_str());
     let comparisons_dir = std::path::Path::new(cx.resources().app_paths.comparisons_dir.as_str());
+    let previews_dir = std::path::Path::new(cx.resources().app_paths.previews_dir.as_str());
     let destination_path = std::path::Path::new(path.as_str());
-    if destination_path.starts_with(edits_dir) || destination_path.starts_with(comparisons_dir) {
+    if destination_path.starts_with(edits_dir)
+        || destination_path.starts_with(comparisons_dir)
+        || destination_path.starts_with(previews_dir)
+    {
         return;
     }
     cx.background_executor()
@@ -970,6 +1079,106 @@ fn advance_file_compare(event: &TransferEvent, cx: &mut App) {
                 request_id,
                 std::path::PathBuf::from(left_path.as_str()),
                 std::path::PathBuf::from(right_path.as_str()),
+                Some(cleanup_dir),
+                cx,
+            );
+            cx.spawn(async move |cx| {
+                let message = match launch_task.await {
+                    Ok(ok_message) => ok_message,
+                    Err(error_message) => error_message,
+                };
+                cx.update(|cx| {
+                    show_status_in_owning_window(owner_tab_id, message, cx);
+                });
+            })
+            .detach();
+        }
+    }
+}
+
+fn advance_file_preview(event: &TransferEvent, cx: &mut App) {
+    let (dest_path, outcome) = match event {
+        TransferEvent::Completed { transfer_id } => {
+            let Some(dest_path) = compare_destination_for_transfer(*transfer_id, cx) else {
+                return;
+            };
+            (dest_path, Ok(()))
+        }
+        TransferEvent::Failed(failure) => {
+            let Some(dest_path) = compare_destination_for_transfer(failure.transfer_id, cx) else {
+                return;
+            };
+            (
+                dest_path,
+                Err("Download for Quick Look failed.".to_string()),
+            )
+        }
+        TransferEvent::PlanFailed { plan_id, error } => {
+            let Some(dest_path) = compare_destination_for_plan(*plan_id, cx) else {
+                return;
+            };
+            (
+                dest_path,
+                Err(format!(
+                    "Could not download file for Quick Look: {}",
+                    error.title
+                )),
+            )
+        }
+        TransferEvent::PlanCancelled { plan_id } => {
+            let Some(dest_path) = compare_destination_for_plan(*plan_id, cx) else {
+                return;
+            };
+            (
+                dest_path,
+                Err("Quick Look download was cancelled.".to_string()),
+            )
+        }
+        TransferEvent::Skipped { transfer_id } => {
+            let Some(dest_path) = compare_destination_for_transfer(*transfer_id, cx) else {
+                return;
+            };
+            (
+                dest_path,
+                Err("Quick Look download was cancelled.".to_string()),
+            )
+        }
+        _ => return,
+    };
+
+    let advance = cx
+        .resources_mut()
+        .preview_sessions
+        .on_destination_finished(&dest_path, outcome);
+    match advance {
+        PreviewAdvance::NotMatched => {}
+        PreviewAdvance::Superseded {
+            request_id,
+            cleanup_dir,
+        } => {
+            cleanup_preview_dir_in_background(request_id, cleanup_dir, cx);
+        }
+        PreviewAdvance::Failed {
+            request_id,
+            owner_tab_id,
+            message,
+            cleanup_dir,
+            is_latest,
+        } => {
+            cleanup_preview_dir_in_background(request_id, cleanup_dir, cx);
+            if is_latest {
+                show_status_in_owning_window(owner_tab_id, message, cx);
+            }
+        }
+        PreviewAdvance::ReadyToLaunch {
+            request_id,
+            owner_tab_id,
+            file_path,
+            cleanup_dir,
+        } => {
+            let launch_task = spawn_quick_look_launch(
+                request_id,
+                std::path::PathBuf::from(file_path.as_str()),
                 Some(cleanup_dir),
                 cx,
             );
@@ -4098,6 +4307,256 @@ mod reload_tests {
             CALLS.load(Ordering::SeqCst),
             0,
             "late peer completion after failure must never launch the diff tool"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_file_preview_download_is_not_quarantined(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        install_globals(cx, "quarantine-preview");
+        let previews_dir = cx.update(|cx| cx.resources().app_paths.previews_dir.clone());
+        let request_dir = std::path::PathBuf::from(previews_dir.as_str()).join("run-1/1");
+        let _ = std::fs::remove_dir_all(&request_dir);
+        std::fs::create_dir_all(&request_dir).expect("create preview dir");
+        let script = request_dir.join("inspect.sh");
+        std::fs::write(&script, b"#!/bin/sh\n").expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        let destination = LocalPath::new(script.to_string_lossy().into_owned());
+
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(101),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv/inspect.sh")),
+                destination: TransferEndpoint::Local(destination.clone()),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferCompleted {
+                    transfer_id: TransferId(101),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let status = std::process::Command::new("/usr/bin/xattr")
+            .arg("-p")
+            .arg("com.apple.quarantine")
+            .arg(destination.as_str())
+            .output()
+            .expect("query quarantine attribute");
+        assert!(
+            !status.status.success(),
+            "a Quick Look preview download must not be tagged with com.apple.quarantine"
+        );
+        let _ = std::fs::remove_dir_all(previews_dir.as_str());
+    }
+
+    #[gpui_kit::test]
+    fn remote_quick_look_launches_latest_and_silently_cleans_superseded_request(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::{Mutex, OnceLock};
+
+        static PREVIEWED: OnceLock<Mutex<Vec<std::path::PathBuf>>> = OnceLock::new();
+        fn recording_launcher(path: &std::path::Path) -> std::io::Result<()> {
+            PREVIEWED
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .expect("lock previewed paths")
+                .push(path.to_path_buf());
+            Ok(())
+        }
+        PREVIEWED
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .expect("clear previewed paths")
+            .clear();
+        let _guard = set_quick_look_launcher_override(Some(recording_launcher));
+
+        install_globals(cx, "quick-look-supersede");
+        let (window, _channels) = connected_window(cx);
+        let owner_tab_id = window
+            .read_with(cx, |workspace, _cx| {
+                workspace.left_tab().expect("left tab").id
+            })
+            .expect("read left tab");
+
+        let (old_dir, old_dest, new_dir, new_dest) = cx.update(|cx| {
+            let store = &mut cx.resources_mut().preview_sessions;
+            let old_id = store.allocate_request_id();
+            let old_dir = store.request_dir(old_id);
+            let old_dest = LocalPath::new(format!("{}/old.pdf", old_dir.as_str()));
+            store.register(old_id, owner_tab_id, old_dir.clone(), old_dest.clone());
+
+            let new_id = store.allocate_request_id();
+            let new_dir = store.request_dir(new_id);
+            let new_dest = LocalPath::new(format!("{}/new.pdf", new_dir.as_str()));
+            store.register(new_id, owner_tab_id, new_dir.clone(), new_dest.clone());
+
+            (old_dir, old_dest, new_dir, new_dest)
+        });
+
+        let old_path = std::path::PathBuf::from(old_dest.as_str());
+        let new_path = std::path::PathBuf::from(new_dest.as_str());
+        std::fs::create_dir_all(old_path.parent().expect("old parent")).expect("old dir");
+        std::fs::create_dir_all(new_path.parent().expect("new parent")).expect("new dir");
+        std::fs::write(&old_path, b"old").expect("write old");
+        std::fs::write(&new_path, b"new").expect("write new");
+
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(111),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv/old.pdf")),
+                destination: TransferEndpoint::Local(old_dest),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(112),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv/new.pdf")),
+                destination: TransferEndpoint::Local(new_dest),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+
+        // Older request finishes first: must be superseded and cleaned up without launching.
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferCompleted {
+                    transfer_id: TransferId(111),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+        assert!(
+            !std::path::Path::new(old_dir.as_str()).exists(),
+            "superseded preview temp dir must be cleaned up"
+        );
+        assert!(
+            PREVIEWED
+                .get()
+                .expect("previewed mutex")
+                .lock()
+                .expect("lock")
+                .is_empty(),
+            "superseded preview must not launch Quick Look"
+        );
+
+        // Latest request finishes: launches Quick Look once, keeps snapshot, no edit session.
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferCompleted {
+                    transfer_id: TransferId(112),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let launched = PREVIEWED
+            .get()
+            .expect("previewed mutex")
+            .lock()
+            .expect("lock")
+            .clone();
+        assert_eq!(launched, vec![new_path.clone()]);
+        assert!(new_path.is_file());
+        cx.update(|cx| {
+            assert_eq!(
+                cx.resources().edit_sessions.sessions().count(),
+                0,
+                "Quick Look preview must never create a remote-edit session"
+            );
+            assert_eq!(cx.resources().preview_sessions.active_count(), 0);
+        });
+        let _ = std::fs::remove_dir_all(new_dir.as_str());
+    }
+
+    #[gpui_kit::test]
+    fn failed_file_preview_cleans_temp_dir(cx: &mut TestAppContext) {
+        install_globals(cx, "quick-look-failed");
+        let (window, _channels) = connected_window(cx);
+        let owner_tab_id = window
+            .read_with(cx, |workspace, _cx| {
+                workspace.left_tab().expect("left tab").id
+            })
+            .expect("read left tab");
+
+        let (cleanup_dir, dest) = cx.update(|cx| {
+            let store = &mut cx.resources_mut().preview_sessions;
+            let request_id = store.allocate_request_id();
+            let cleanup_dir = store.request_dir(request_id);
+            let dest = LocalPath::new(format!("{}/secret.log", cleanup_dir.as_str()));
+            store.register(request_id, owner_tab_id, cleanup_dir.clone(), dest.clone());
+            (cleanup_dir, dest)
+        });
+
+        let dest_path = std::path::PathBuf::from(dest.as_str());
+        std::fs::create_dir_all(dest_path.parent().expect("parent")).expect("dir");
+        std::fs::write(&dest_path, b"partial").expect("write partial");
+
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(121),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv/secret.log")),
+                destination: TransferEndpoint::Local(dest),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferPlanFailed {
+                    plan_id: TransferPlanId(121),
+                    error: macsftp_core::UserFacingError::new(
+                        macsftp_core::ErrorCode::PermissionDenied,
+                        "Permission Denied",
+                        "Cannot read secret.log",
+                    ),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        assert!(
+            !std::path::Path::new(cleanup_dir.as_str()).exists(),
+            "failed preview must remove its temporary directory"
         );
     }
 }

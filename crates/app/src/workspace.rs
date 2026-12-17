@@ -189,9 +189,9 @@ use crate::app_actions::{
     MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab, NewTabInSlotAction,
     OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings,
     OpenWithApplicationContextAction, OpenWithOtherContextAction, PageDown, PageUp,
-    ParentDirectory, PasteFiles, ReconnectTab, RefreshPane, RenameEntry, SelectAllEntries,
-    SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend, SelectPrevEntry,
-    SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
+    ParentDirectory, PasteFiles, QuickLookSelection, ReconnectTab, RefreshPane, RenameEntry,
+    SelectAllEntries, SelectFirstEntry, SelectLastEntry, SelectNextEntry, SelectNextEntryExtend,
+    SelectPrevEntry, SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
     SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
     SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
     SwitchTabToLocalAction, TabSwitcherNext, TabSwitcherPrev, ToggleHiddenFiles, TransferSelection,
@@ -817,6 +817,15 @@ impl Workspace {
             .is_some_and(|pending| pending.references_tab(tab_id))
         {
             self.modal_inputs.large_compare_confirm = None;
+            cleared = true;
+        }
+        if self
+            .modal_inputs
+            .large_preview_confirm
+            .as_ref()
+            .is_some_and(|pending| pending.tab_id == tab_id)
+        {
+            self.modal_inputs.large_preview_confirm = None;
             cleared = true;
         }
         if self
@@ -2079,6 +2088,14 @@ impl Render for Workspace {
                 }
                 workspace.open_selected_entry(window, cx);
             }))
+            .on_action(
+                cx.listener(|workspace, _: &QuickLookSelection, window, cx| {
+                    if workspace.pane_input_blocked(cx) {
+                        return;
+                    }
+                    workspace.quick_look_selection(window, cx);
+                }),
+            )
             .on_action(cx.listener(|workspace, _: &ParentDirectory, window, cx| {
                 if workspace.pane_input_blocked(cx) {
                     return;
@@ -2339,6 +2356,7 @@ impl Render for Workspace {
             .children(self.render_transfer_conflict_modal(window, cx))
             .children(self.render_delete_confirm_modal(window, cx))
             .children(self.render_profile_delete_confirm_modal(window, cx))
+            .children(self.render_large_preview_modal(window, cx))
             .children(self.render_large_compare_modal(window, cx))
             .children(self.render_large_edit_modal(window, cx))
             .children(self.render_edit_conflict_modal(window, cx))

@@ -1040,6 +1040,18 @@ impl crate::workspace::Workspace {
             return;
         }
 
+        if keystroke.key == "space"
+            && !modifiers.modified()
+            && !self
+                .pane_type_select(slot)
+                .has_active_prefix(Instant::now())
+        {
+            cx.stop_propagation();
+            self.state.focused_slot = slot;
+            self.quick_look_selection(window, cx);
+            return;
+        }
+
         if let Some(key_char) = &keystroke.key_char
             && !key_char.chars().any(char::is_control)
         {

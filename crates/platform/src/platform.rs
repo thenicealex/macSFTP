@@ -53,6 +53,7 @@ pub struct AppPaths {
     pub crash_marker_file: LocalPath,
     pub edits_dir: LocalPath,
     pub comparisons_dir: LocalPath,
+    pub previews_dir: LocalPath,
 }
 
 impl AppPaths {
@@ -75,6 +76,7 @@ impl AppPaths {
             crash_marker_file: LocalPath::new(format!("{log_dir}/last-crash.txt")),
             edits_dir: LocalPath::new(format!("{app_support_dir}/edits")),
             comparisons_dir: LocalPath::new(format!("{app_support_dir}/comparisons")),
+            previews_dir: LocalPath::new(format!("{app_support_dir}/previews")),
         }
     }
 
@@ -436,6 +438,12 @@ pub fn clear_comparisons_dir(comparisons_dir: &LocalPath) -> std::io::Result<()>
     clear_temp_subdir(comparisons_dir, "comparisons")
 }
 
+/// Delete the entire previews directory and recreate it empty. Startup and
+/// quit call this to discard temporary snapshots from Quick Look previews.
+pub fn clear_previews_dir(previews_dir: &LocalPath) -> std::io::Result<()> {
+    clear_temp_subdir(previews_dir, "previews")
+}
+
 /// Remove one managed temporary session directory (`<root>/<run>/<id>/`).
 /// NotFound is treated as success so callers can best-effort clean up without
 /// distinguishing "already gone" from a real error. Any other failure is
@@ -447,6 +455,11 @@ pub fn cleanup_edit_session_dir(session_dir: &LocalPath) -> std::io::Result<()> 
 /// Remove one failed or cancelled comparison request directory.
 pub fn cleanup_comparison_dir(comparison_dir: &LocalPath) -> std::io::Result<()> {
     cleanup_temp_subdir(comparison_dir, "comparison")
+}
+
+/// Remove one failed, cancelled, or superseded preview request directory.
+pub fn cleanup_preview_dir(preview_dir: &LocalPath) -> std::io::Result<()> {
+    cleanup_temp_subdir(preview_dir, "preview")
 }
 
 fn cleanup_temp_subdir(dir: &LocalPath, label: &str) -> std::io::Result<()> {
@@ -564,6 +577,41 @@ fn spawn_and_reap_editor(
 /// Open a temporary file for editing and reap the `/usr/bin/open` process off the UI thread.
 pub fn open_in_editor(temp: &LocalPath, editor: Option<&str>) -> std::io::Result<()> {
     spawn_and_reap_editor(build_open_command(temp, editor)).map(drop)
+}
+
+/// Open a file in macOS Quick Look via `/usr/bin/qlmanage -p` without blocking
+/// the UI thread or leaving a zombie process.
+pub fn launch_quick_look(path: &std::path::Path) -> std::io::Result<()> {
+    let mut command = std::process::Command::new("/usr/bin/qlmanage");
+    command
+        .arg("-p")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let (child_tx, child_rx) = std::sync::mpsc::channel::<std::process::Child>();
+    std::thread::Builder::new()
+        .name("macsftp-quicklook-reaper".into())
+        .spawn(move || {
+            while let Ok(mut child) = child_rx.recv() {
+                if let Err(error) = child.wait() {
+                    tracing::warn!(error = %error, "quick look process could not be reaped");
+                }
+            }
+        })
+        .map_err(std::io::Error::other)?;
+    let child = command.spawn()?;
+    if let Err(error) = child_tx.send(child) {
+        let mut child = error.0;
+        if let Err(kill_error) = child.kill() {
+            tracing::warn!(error = %kill_error, "could not kill quick look process");
+        }
+        if let Err(wait_error) = child.wait() {
+            tracing::warn!(error = %wait_error, "could not reap quick look process");
+        }
+        return Err(std::io::Error::other("quick look reaper is unavailable"));
+    }
+    Ok(())
 }
 
 /// External diff tools supported for visual conflict resolution.
@@ -1250,6 +1298,36 @@ mod tests {
             assert!(
                 super::cleanup_comparison_dir(&LocalPath::new(invalid)).is_err(),
                 "must reject invalid comparison cleanup dir {invalid:?}"
+            );
+        }
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn clear_previews_dir_and_validation_guard_invalid_paths() {
+        let base = unique_temp_dir("previews-clear");
+        let previews = LocalPath::new(base.to_string_lossy().to_string());
+        std::fs::create_dir_all(base.join("run-1/1")).expect("create preview dir");
+        std::fs::write(base.join("run-1/1/photo.png"), b"png").expect("write snapshot");
+        super::clear_previews_dir(&previews).expect("clear previews dir");
+        assert!(base.exists());
+        assert_eq!(
+            std::fs::read_dir(&base).expect("read previews dir").count(),
+            0
+        );
+        let paths = super::AppPaths::from_home_dir("/Users/example");
+        assert_eq!(
+            paths.previews_dir.as_str(),
+            "/Users/example/Library/Application Support/macSFTP/previews"
+        );
+        for invalid in ["", "/", "/tmp/../escape"] {
+            assert!(
+                super::clear_previews_dir(&LocalPath::new(invalid)).is_err(),
+                "must reject invalid previews dir {invalid:?}"
+            );
+            assert!(
+                super::cleanup_preview_dir(&LocalPath::new(invalid)).is_err(),
+                "must reject invalid preview cleanup dir {invalid:?}"
             );
         }
         std::fs::remove_dir_all(&base).ok();

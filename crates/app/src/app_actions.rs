@@ -42,6 +42,7 @@ actions!(
         SelectLastEntry,
         SelectAllEntries,
         OpenSelectedEntry,
+        QuickLookSelection,
         ParentDirectory,
         NavigateBack,
         NavigateForward,
@@ -161,6 +162,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
             OpenSelectedEntry,
             Some("FilePane && !ConnectionEntry"),
         ),
+        KeyBinding::new("cmd-y", QuickLookSelection, Some("Workspace")),
         KeyBinding::new("cmd-up", ParentDirectory, Some("FilePane")),
         KeyBinding::new("cmd-[", NavigateBack, Some("Workspace")),
         KeyBinding::new("cmd-]", NavigateForward, Some("Workspace")),
@@ -186,6 +188,11 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
             "escape",
             CancelActiveModal,
             Some("LargeCompareConfirmModal"),
+        ),
+        KeyBinding::new(
+            "escape",
+            CancelActiveModal,
+            Some("LargePreviewConfirmModal"),
         ),
         KeyBinding::new("escape", CancelActiveModal, Some("DeleteConfirmModal")),
         KeyBinding::new(

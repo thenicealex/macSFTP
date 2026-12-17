@@ -88,6 +88,9 @@ pub(crate) struct InlineEditState {
     pub error: Option<SharedString>,
 }
 
+/// Warn before downloading remote files larger than 20 MiB for read-only Quick Look.
+pub(crate) const PREVIEW_SIZE_WARN_THRESHOLD: u64 = 20 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub(crate) enum CompareEndpointSelection {
     Local(LocalPath),
@@ -120,6 +123,17 @@ impl PendingFileCompare {
             CompareEndpointSelection::Remote { tab_id: right_id, .. } if *right_id == tab_id
         )
     }
+}
+
+/// Pending remote Quick Look preview waiting on the large-file confirmation sheet.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingFilePreview {
+    pub(crate) tab_id: TabId,
+    pub(crate) session_epoch: u64,
+    pub(crate) profile_id: ProfileId,
+    pub(crate) connection_key: Option<ConnectionKey>,
+    pub(crate) path: RemotePath,
+    pub(crate) size: Option<u64>,
 }
 
 impl crate::workspace::Workspace {
@@ -480,6 +494,243 @@ impl crate::workspace::Workspace {
 
         Some(
             crate::workspace::modals::modal_scrim("large-compare-scrim", &theme, fade.opacity())
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn quick_look_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let slot = self.state.focused_slot;
+        let Some(tab) = self.active_tab(slot) else {
+            return;
+        };
+        if tab.remote().is_some() && connected_transfer_session(tab).is_none() {
+            self.show_status("Connect to the server before previewing files.".into(), cx);
+            cx.notify();
+            return;
+        }
+        let Some(selection) = self.single_selected_file(slot) else {
+            self.show_status("Select a single file to preview.".into(), cx);
+            cx.notify();
+            return;
+        };
+        match selection {
+            CompareEndpointSelection::Local(path) => {
+                let request_id = cx.resources_mut().preview_sessions.allocate_request_id();
+                let target_path = std::path::PathBuf::from(path.as_str());
+                self.show_status("Opening Quick Look…".into(), cx);
+                cx.notify();
+                let launch_task = crate::event_coordinator::spawn_quick_look_launch(
+                    request_id,
+                    target_path,
+                    None,
+                    cx,
+                );
+                cx.spawn(async move |workspace, cx| {
+                    let message = match launch_task.await {
+                        Ok(ok_message) => ok_message,
+                        Err(error_message) => error_message,
+                    };
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.show_status(message.into(), cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            CompareEndpointSelection::Remote {
+                tab_id,
+                session_epoch,
+                profile_id,
+                connection_key,
+                path,
+                size,
+            } => {
+                let pending = PendingFilePreview {
+                    tab_id,
+                    session_epoch,
+                    profile_id,
+                    connection_key,
+                    path,
+                    size,
+                };
+                if size.unwrap_or(0) > PREVIEW_SIZE_WARN_THRESHOLD {
+                    self.modal_inputs.large_preview_confirm = Some(pending);
+                    window.focus(&self.modal_focus, cx);
+                    cx.notify();
+                    return;
+                }
+                self.start_file_preview(pending, cx);
+            }
+        }
+    }
+
+    pub(crate) fn confirm_large_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(mut pending) = self.modal_inputs.large_preview_confirm.take() else {
+            return;
+        };
+        let Some(tab) = self.state.find_tab(pending.tab_id) else {
+            self.show_status("Connect to the server before previewing files.".into(), cx);
+            cx.notify();
+            return;
+        };
+        let Some((live_epoch, live_profile_id)) = connected_transfer_session(tab) else {
+            self.show_status("Connect to the server before previewing files.".into(), cx);
+            cx.notify();
+            return;
+        };
+        pending.session_epoch = live_epoch;
+        pending.profile_id = live_profile_id;
+        pending.connection_key = tab
+            .remote()
+            .and_then(|remote| remote.connection_key.as_deref().cloned());
+        self.start_file_preview(pending, cx);
+    }
+
+    pub(crate) fn cancel_large_preview(&mut self, cx: &mut Context<Self>) {
+        self.modal_inputs.large_preview_confirm = None;
+        cx.notify();
+    }
+
+    fn start_file_preview(&mut self, pending: PendingFilePreview, cx: &mut Context<Self>) {
+        let metadata_policy = cx.resources().config.config().metadata_policy.clone();
+        let (request_id, cleanup_dir) = {
+            let store = &mut cx.resources_mut().preview_sessions;
+            let request_id = store.allocate_request_id();
+            let cleanup_dir = store.request_dir(request_id);
+            (request_id, cleanup_dir)
+        };
+        let destination = match append_local_name(&cleanup_dir, &pending.path) {
+            Ok(destination) => destination,
+            Err(message) => {
+                self.show_status(message.into(), cx);
+                cx.notify();
+                return;
+            }
+        };
+        cx.resources_mut().preview_sessions.register(
+            request_id,
+            pending.tab_id,
+            cleanup_dir.clone(),
+            destination.clone(),
+        );
+        let command = AppCommand::StartTransfer(macsftp_core::StartTransferCommand {
+            tab_id: pending.tab_id,
+            session_epoch: pending.session_epoch,
+            profile_id: pending.profile_id,
+            remote_connection_key: pending.connection_key,
+            destination_remote: None,
+            direction: TransferDirection::Download,
+            sources: vec![TransferEndpoint::Remote(pending.path)],
+            destination: TransferEndpoint::Local(destination),
+            metadata_policy,
+            conflict_policy: Default::default(),
+        });
+        if !self.send_command(command, cx) {
+            if let Some(dir) = cx
+                .resources_mut()
+                .preview_sessions
+                .cancel_request(request_id)
+            {
+                crate::event_coordinator::cleanup_preview_dir_in_background(request_id, dir, cx);
+            }
+            self.show_status("Could not start Quick Look download. Try again.".into(), cx);
+            cx.notify();
+            return;
+        }
+        self.show_status("Preparing preview…".into(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn render_large_preview_modal(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let open = self.modal_inputs.large_preview_confirm.is_some();
+        let fade = OverlayFade::sample("large-preview", open, window, cx);
+        let size = self.modal_inputs.large_preview_confirm.as_ref()?.size;
+        let theme = cx.theme().clone();
+        let body = match size {
+            Some(size) => format!(
+                "This is a large file ({}). Download a temporary copy for Quick Look?",
+                format_size(Some(size))
+            ),
+            None => "This is a large file. Download a temporary copy for Quick Look?".to_string(),
+        };
+
+        let card = native_modal_card(&theme, 300.0)
+            .items_center()
+            .key_context("LargePreviewConfirmModal")
+            .track_focus(&self.modal_focus)
+            .child(
+                icon(IconName::File, theme.colors.text_muted)
+                    .w(px(36.0))
+                    .h(px(36.0)),
+            )
+            .child(
+                div()
+                    .mt(px(14.0))
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_role(&theme, theme.typography.title)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.colors.text)
+                    .child("Preview Large File?"),
+            )
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .w_full()
+                    .text_center()
+                    .text_role(&theme, theme.typography.body)
+                    .text_color(theme.colors.text_muted)
+                    .child(body),
+            )
+            .child(
+                div()
+                    .mt(px(20.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        native_modal_button(
+                            "large-preview-cancel",
+                            "Cancel",
+                            NativeModalButtonRole::Secondary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
+                                workspace.cancel_large_preview(cx);
+                                workspace.restore_focus_after_modal(window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        native_modal_button(
+                            "large-preview-confirm",
+                            "Preview",
+                            NativeModalButtonRole::Primary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
+                                workspace.confirm_large_preview(cx);
+                                workspace.restore_focus_after_modal(window, cx);
+                            },
+                        )),
+                    ),
+            );
+
+        Some(
+            crate::workspace::modals::modal_scrim("large-preview-scrim", &theme, fade.opacity())
                 .child(card)
                 .into_any_element(),
         )
