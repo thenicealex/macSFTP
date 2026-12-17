@@ -3855,6 +3855,61 @@ fn format_recent_label_uses_display_name_when_present() {
 }
 
 #[gpui_kit::test]
+fn connect_recent_action_routes_to_captured_pane_slot(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+
+    let recent_id = workspace.update_in(&mut cx, |_workspace, _window, cx| {
+        cx.resources_mut()
+            .recents
+            .upsert(macsftp_storage::RecentEntryInput {
+                host: "clicked.example.com".into(),
+                port: 2222,
+                username: "clicked-user".into(),
+                profile_id: None,
+                display_name: None,
+                last_remote_path: Some("/clicked-slot".into()),
+                last_connected_at: 1,
+            })
+            .expect("seed recent entry");
+        cx.resources().recents.entries()[0].id
+    });
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_tab_id = workspace.left_tab().expect("left tab").id;
+        let right_tab_id = workspace.right_tab().expect("right tab").id;
+        workspace.open_recent_connection_in_slot(recent_id, PaneSlot::Left, window, cx);
+        // The menu action must keep targeting the clicked slot if focus changes
+        // before GPUI dispatches the native menu command.
+        workspace.focus_pane(PaneSlot::Right, window, cx);
+        workspace.open_recent_connection_in_slot(recent_id, PaneSlot::Left, window, cx);
+        assert_eq!(workspace.left_tab().expect("left tab").id, left_tab_id);
+        assert_eq!(workspace.right_tab().expect("right tab").id, right_tab_id);
+    });
+
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace.connect_form_ui.form.as_ref().expect("form opens");
+        assert_eq!(
+            form.target_tab_id,
+            Some(workspace.left_tab().expect("left tab").id)
+        );
+        assert_eq!(form.host.value(), "clicked.example.com");
+        assert_eq!(workspace.state.focused_slot, PaneSlot::Left);
+        assert_eq!(
+            workspace
+                .left_tab()
+                .and_then(|tab| tab.remote()?.pane.path.as_ref())
+                .map(|p| p.as_str()),
+            Some("/clicked-slot")
+        );
+        assert!(
+            workspace.right_tab().and_then(|tab| tab.remote()).is_none(),
+            "the unclicked pane must not be converted to the recent endpoint"
+        );
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+}
+
+#[gpui_kit::test]
 fn open_recent_without_profile_prefills_form(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
 

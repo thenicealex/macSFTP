@@ -89,6 +89,31 @@ GREEN 证据：
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过；保留上述 Cargo manifest unused dependency warning。
 - `git diff --check`：通过。
 
+### Fix-loop 2：基线状态、M9 action 路由与逐项 RED 结论
+
+本轮基线为 `4a02945a30c0dbe800c241638252801616ba26e1`。基线临时 worktree `/tmp/macsftp-task4-red` 已有先前隔离验证留下的 test-only 修改；未清理或覆盖这些内容。当前产品分支在本轮开始时为 `03e634599a7722a22fbec4a88ea188d73d14ff44`，工作区干净。
+
+| 项目 | 行为证据与 baseline 状态 | 当前状态 |
+| --- | --- | --- |
+| M6 EditConflict 异步焦点 | `diverged_remote_check_enters_conflict_without_upload` 在 baseline 带 `edit_conflict_has_focus` 断言时通过；当前变体移除 `focus_edit_conflict_if_active` helper/call 后同断言失败，恢复后通过。此 A/B 证明显式异步焦点转移对该事件/render 时序有作用。 | 保留 helper；专项测试通过。 |
+| M6 Escape / About / LargeEdit | `edit_conflict_is_top_overlay_blocks_pane_input_and_escape_returns_to_editing` 在 baseline 通过；`about_action_opens_and_escape_closes_overlay` 与 `opening_large_remote_file_focuses_confirmation_modal` 先前也在 baseline 通过。它们是行为保护，不是有效 baseline RED。 | 当前专项测试通过。 |
+| M7 单源目录上传 | baseline `upload_pasted_directory_after_source_pane_navigates_uses_directory_root`：1 passed。首次失败为夹具错误（误读 `ConnectTab`），不计产品 RED。 | 当前实现与测试保留；本轮未重复运行当前版该测试。 |
+| M8 transfer conflict | baseline `new_transfer_conflict_resets_apply_to_all`：1 passed；因此本测试不能证明 baseline RED。 | 当前实现与测试保留；本轮未重复运行当前版该测试。 |
+| M9 Recent context action | baseline 源码中 Recent row 未停止冒泡/聚焦 clicked pane，`ConnectRecent` 未带 slot，listener 走当前 `focused_slot`；这是源码对照，不是可运行的 baseline RED。当前新增 action-level 测试调用 slot 路由入口，在焦点变化后仍断言 recent 表单、`target_tab_id`、路径和 focused slot 指向 clicked pane，且另一 pane 未被改写。 | `connect_recent_action_routes_to_captured_pane_slot`：1 passed；右键 UI 测试仍通过。 |
+| M10 picker / Palette 焦点 | 使用真实鼠标点击 picker trigger、确认 Palette input 已 mounted/focused 后再次 prepare 的测试，在 baseline 和当前均通过；该 harness 时序未复现审计所述抢焦点行为，不计为 RED。 | 保留 guard 与专项保护测试。 |
+
+本轮命令与结果：
+
+- baseline `cargo test -p macsftp-app --bin macsftp edit_conflict_is_top_overlay_blocks_pane_input_and_escape_returns_to_editing`：1 passed。
+- baseline `cargo test -p macsftp-app --bin macsftp new_transfer_conflict_resets_apply_to_all`：1 passed。
+- baseline `cargo test -p macsftp-app --bin macsftp upload_pasted_directory_after_source_pane_navigates_uses_directory_root`：1 passed。
+- 当前 focused tests：`diverged_remote_check_enters_conflict_without_upload`、`command_palette_keeps_focus_above_open_profile_picker`、`right_clicking_recent_row_focuses_pane_and_stops_bubbling`、`opening_large_remote_file_focuses_confirmation_modal`、`about_action_opens_and_escape_closes_overlay`、`edit_conflict_is_top_overlay_blocks_pane_input_and_escape_returns_to_editing`、`new_transfer_conflict_resets_apply_to_all`、`upload_pasted_directory_after_source_pane_navigates_uses_directory_root`：各 1 passed。
+- 当前 `cargo test -p macsftp-app --bin macsftp connect_recent_action_routes_to_captured_pane_slot`：1 passed。
+- `bash scripts/check.sh`：退出码 0。
+- `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check`：通过。Clippy 保留既有 `crates/test_support/Cargo.toml` unused dependency `macsftp-core` 警告。
+
+M7/M8/M9/M10、About/LargeEdit 等并非全部具备行为级 baseline RED；本轮不宣称 M6–M10 已全部完成逐项 RED→GREEN TDD 证明。此前 `/tmp/macsftp-task4-red` 中的探针改动保持原状，未纳入产品分支。
+
 ### 文件范围与未做事项
 
-本轮追加改动涉及 `crates/app/src/event_coordinator.rs`、`crates/app/src/workspace/modals.rs`、`crates/app/src/workspace/render.rs`、`crates/app/src/workspace/tests.rs`；其余 M6–M10 Task 4 变更见前文文件清单。没有生成新的 UI 截图（只改变焦点与事件路由，无视觉样式变化）。M10、M9、About/LargeEdit 的基线 RED 未能由当前视觉测试 harness 证明，已如实标记；不能将 Task 4 描述为所有 bug 均有完整逐项 RED/GREEN 证据。
+本轮新增产品分支改动仅为 `crates/app/src/workspace/tests.rs` 的 M9 action-level 路由回归与本报告。此前 fix-loop 1 追加改动涉及 `crates/app/src/event_coordinator.rs`、`crates/app/src/workspace/modals.rs`、`crates/app/src/workspace/render.rs`、`crates/app/src/workspace/tests.rs`；其余 M6–M10 Task 4 变更见前文文件清单。没有生成新的 UI 截图（只改变焦点与事件路由，无视觉样式变化）。
