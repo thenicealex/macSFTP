@@ -1070,6 +1070,86 @@ fn connection_entry_preserves_geometry_and_keyboard_activation(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn dual_pane_sort_headers_keep_distinct_controls(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let right_id = workspace.right_tab().expect("right tab fixture").id;
+        workspace.switch_tab_to_local(right_id, LocalPath::new("/right"), window, cx);
+        workspace
+            .state
+            .right
+            .active_tab_mut()
+            .expect("right tab remains active")
+            .switch_to_local("Right", Some(LocalPath::new("/right")), false);
+        let left = workspace.left_tab_mut().expect("left tab fixture");
+        let local = left.local_mut().expect("left tab is local");
+        local.entries = vec![macsftp_core::LocalEntry {
+            name: "left.txt".into(),
+            path: LocalPath::new("/left/left.txt"),
+            kind: FileKind::File,
+            size: Some(1),
+            permissions: None,
+            modified_at: None,
+            link_target: None,
+            is_hidden: false,
+        }];
+        let right = workspace.right_tab_mut().expect("right tab fixture");
+        let local = right.local_mut().expect("right tab is local");
+        local.entries = vec![macsftp_core::LocalEntry {
+            name: "right.txt".into(),
+            path: LocalPath::new("/right/right.txt"),
+            kind: FileKind::File,
+            size: Some(2),
+            permissions: None,
+            modified_at: None,
+            link_target: None,
+            is_hidden: false,
+        }];
+        cx.notify();
+    });
+    cx.simulate_resize(size(px(900.0), px(600.0)));
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace
+                .left_tab()
+                .and_then(|tab| tab.local())
+                .is_some_and(|local| !local.entries.is_empty()),
+            "left pane fixture must contain a sortable listing"
+        );
+        assert!(
+            workspace
+                .right_tab()
+                .and_then(|tab| tab.local())
+                .is_some_and(|local| !local.entries.is_empty()),
+            "right pane fixture must contain a sortable listing"
+        );
+    });
+
+    for field in ["sort-name", "sort-size", "sort-modified"] {
+        let (left, right) = match field {
+            "sort-name" => (
+                cx.debug_bounds("file-header-sort-name-left"),
+                cx.debug_bounds("file-header-sort-name-right"),
+            ),
+            "sort-size" => (
+                cx.debug_bounds("file-header-sort-size-left"),
+                cx.debug_bounds("file-header-sort-size-right"),
+            ),
+            _ => (
+                cx.debug_bounds("file-header-sort-modified-left"),
+                cx.debug_bounds("file-header-sort-modified-right"),
+            ),
+        };
+        let left = left.expect("left pane sort control must render");
+        let right = right.expect("right pane sort control must render");
+        assert_ne!(left, right, "pane sort controls must be distinct: {field}");
+    }
+}
+
+#[gpui_kit::test]
 fn compact_workspace_centers_empty_content(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
     cx.run_until_parked();
@@ -8996,7 +9076,16 @@ fn file_list_rows_header_and_status_bar_expose_a11y_roles(cx: &mut TestAppContex
         assert_eq!(list.role(), Some(gpui_kit::Role::List));
         assert_eq!(list.label(), Some("Left local files"));
 
-        let header = window.within("left-file-pane").find("sort-name");
+        let header = window
+            .within("left-file-pane")
+            .find_all_by_role(gpui_kit::Role::Button)
+            .into_iter()
+            .find(|element| {
+                element
+                    .label()
+                    .is_some_and(|label| label.starts_with("Sort by Name"))
+            })
+            .expect("Name sort control is accessible");
         assert_eq!(header.role(), Some(gpui_kit::Role::Button));
         let header_label = header.label().expect("sort columns expose a label");
         assert!(
@@ -9615,6 +9704,7 @@ fn overflowing_tab_switcher_renders_custom_scrollbar(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
 
     let track = cx
         .debug_bounds("tab-switcher-scrollbar")

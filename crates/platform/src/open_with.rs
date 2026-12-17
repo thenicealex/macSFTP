@@ -296,14 +296,33 @@ fn build_open_with_command(
     Ok(command)
 }
 
+fn launch_and_reap(mut command: std::process::Command) -> std::io::Result<()> {
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("macsftp-open-with-reaper".into())
+        .spawn(move || {
+            let result = command.spawn().and_then(|mut child| child.wait());
+            if let Err(error) = result_tx.send(result) {
+                tracing::warn!(%error, "Open With result receiver was dropped");
+            }
+        })?;
+    match result_rx.recv() {
+        Ok(Ok(status)) if status.success() => Ok(()),
+        Ok(Ok(status)) => Err(std::io::Error::other(format!(
+            "/usr/bin/open exited with {status}"
+        ))),
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(std::io::Error::other(format!(
+            "Open With reaper stopped: {error}"
+        ))),
+    }
+}
+
 /// Launch `app_path` to open `file_path` without blocking the caller.
 #[cfg(target_os = "macos")]
 pub fn open_with_application(file_path: &Path, app_path: &Path) -> Result<(), OpenWithError> {
-    let mut command = build_open_with_command(file_path, app_path)?;
-    command
-        .spawn()
-        .map(|_| ())
-        .map_err(OpenWithError::LaunchFailed)
+    let command = build_open_with_command(file_path, app_path)?;
+    launch_and_reap(command).map_err(OpenWithError::LaunchFailed)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -473,6 +492,14 @@ mod tests {
             ),
             Err(OpenWithError::InvalidPath(_))
         ));
+    }
+
+    #[test]
+    fn launch_and_reap_returns_nonzero_exit_status() {
+        let command = std::process::Command::new("/usr/bin/false");
+        let error =
+            super::launch_and_reap(command).expect_err("nonzero process exit must be reported");
+        assert!(error.to_string().contains("exited with"));
     }
 
     #[test]

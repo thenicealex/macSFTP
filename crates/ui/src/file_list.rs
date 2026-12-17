@@ -31,10 +31,13 @@ pub struct FileRowModel {
 /// Table header with the current sort state on the matching column.
 /// Column labels are clickable; `on_field` receives the field that was clicked.
 pub fn file_table_header(
+    id_scope: impl Into<ElementId>,
     sort: &FileSort,
     cx: &App,
     on_field: impl Fn(FileSortField, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let id_scope = std::sync::Arc::new(id_scope.into());
+    let control_id = |name: &'static str| ElementId::NamedChild(id_scope.clone(), name.into());
     let theme = cx.theme();
     let sort_icon = match sort.direction {
         SortDirection::Ascending => IconName::ArrowUp,
@@ -90,7 +93,11 @@ pub fn file_table_header(
         .text_color(theme.colors.text_muted)
         .child(
             div()
-                .id("sort-name")
+                .id(control_id("sort-name"))
+                .debug_selector({
+                    let selector_scope = id_scope.clone();
+                    move || format!("file-header-sort-name-{}", selector_scope)
+                })
                 .flex_1()
                 .pl(ICON_SIZE + px(10.0))
                 .py(px(2.0))
@@ -107,8 +114,11 @@ pub fn file_table_header(
         )
         .child(
             div()
-                .id("sort-size")
-                .debug_selector(|| "file-header-sort-size".into())
+                .id(control_id("sort-size"))
+                .debug_selector({
+                    let selector_scope = id_scope.clone();
+                    move || format!("file-header-sort-size-{}", selector_scope)
+                })
                 .w(SIZE_COLUMN_WIDTH)
                 .flex_none()
                 .flex()
@@ -130,7 +140,11 @@ pub fn file_table_header(
         )
         .child(
             div()
-                .id("sort-modified")
+                .id(control_id("sort-modified"))
+                .debug_selector({
+                    let selector_scope = id_scope.clone();
+                    move || format!("file-header-sort-modified-{}", selector_scope)
+                })
                 .w(MODIFIED_COLUMN_WIDTH)
                 .flex_none()
                 .py(px(2.0))
@@ -357,10 +371,33 @@ mod tests {
         FileRowModel, file_row_accessibility_label, file_table_header, format_size,
         format_size_label, format_timestamp,
     };
+    use gpui_kit::{IntoElement as _, ParentElement as _};
     use macsftp_core::FileKind;
 
     struct HeaderHarness {
         sort: macsftp_core::FileSort,
+    }
+
+    struct DualHeaderHarness;
+
+    impl gpui_kit::Render for DualHeaderHarness {
+        fn render(
+            &mut self,
+            _window: &mut gpui_kit::Window,
+            cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            gpui_kit::div().children([
+                file_table_header("left", &macsftp_core::FileSort::default(), cx, |_, _, _| {})
+                    .into_any_element(),
+                file_table_header(
+                    "right",
+                    &macsftp_core::FileSort::default(),
+                    cx,
+                    |_, _, _| {},
+                )
+                .into_any_element(),
+            ])
+        }
     }
 
     impl gpui_kit::Render for HeaderHarness {
@@ -369,8 +406,25 @@ mod tests {
             _window: &mut gpui_kit::Window,
             cx: &mut gpui_kit::Context<Self>,
         ) -> impl gpui_kit::IntoElement {
-            file_table_header(&self.sort, cx, |_, _, _| {})
+            file_table_header("header-harness", &self.sort, cx, |_, _, _| {})
         }
+    }
+
+    #[gpui_kit::test]
+    fn two_headers_have_distinct_sort_control_ids(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| crate::theme::Theme::one_light().install(cx));
+        let (_view, cx) = cx.add_window_view(|_window, _cx| DualHeaderHarness);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(800.0), gpui_kit::px(100.0)));
+        cx.run_until_parked();
+
+        let left = cx.debug_bounds("file-header-sort-size-left");
+        let right = cx.debug_bounds("file-header-sort-size-right");
+        assert!(left.is_some(), "left sort control must remain addressable");
+        assert!(
+            right.is_some(),
+            "right sort control must remain addressable"
+        );
+        assert_ne!(left, right, "pane sort controls must have distinct bounds");
     }
 
     #[gpui_kit::test]
@@ -382,7 +436,7 @@ mod tests {
         cx.simulate_resize(gpui_kit::size(gpui_kit::px(480.0), gpui_kit::px(80.0)));
         cx.run_until_parked();
         let column = cx
-            .debug_bounds("file-header-sort-size")
+            .debug_bounds("file-header-sort-size-header-harness")
             .expect("size column must render");
         let label = cx
             .debug_bounds("file-header-sort-size-label")

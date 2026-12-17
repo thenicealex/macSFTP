@@ -499,10 +499,34 @@ pub fn build_open_command(temp: &LocalPath, editor: Option<&str>) -> std::proces
     cmd
 }
 
-/// Open a temporary file for editing. `open` returns immediately, not tying
-/// the subprocess lifecycle to the app, which naturally satisfies app-level monitoring.
+/// Open a temporary file for editing and reap the `/usr/bin/open` process off the UI thread.
 pub fn open_in_editor(temp: &LocalPath, editor: Option<&str>) -> std::io::Result<()> {
-    build_open_command(temp, editor).spawn().map(|_| ())
+    let (child_tx, child_rx) = std::sync::mpsc::channel::<std::process::Child>();
+    std::thread::Builder::new()
+        .name("macsftp-editor-reaper".into())
+        .spawn(move || {
+            while let Ok(mut child) = child_rx.recv() {
+                match child.wait() {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        tracing::warn!(%status, "editor open process exited unsuccessfully")
+                    }
+                    Err(error) => tracing::warn!(%error, "editor open process could not be reaped"),
+                }
+            }
+        })?;
+    let child = build_open_command(temp, editor).spawn()?;
+    if let Err(error) = child_tx.send(child) {
+        let mut child = error.0;
+        if let Err(kill_error) = child.kill() {
+            tracing::warn!(%kill_error, "could not kill editor open process");
+        }
+        if let Err(wait_error) = child.wait() {
+            tracing::warn!(%wait_error, "could not reap editor open process");
+        }
+        return Err(std::io::Error::other("editor reaper is unavailable"));
+    }
+    Ok(())
 }
 
 /// External diff tools supported for visual conflict resolution.
@@ -869,7 +893,8 @@ mod tests {
 
     use super::{
         AppPaths, LocalEntryDraft, build_quarantine_command, create_directory, delete_entry,
-        is_executable_file, quarantine_executable_download, read_local_directory, rename_entry,
+        is_executable_file, open_in_editor, quarantine_executable_download, read_local_directory,
+        rename_entry,
     };
 
     /// Per-process unique sequence so parallel test invocations never share a
@@ -882,6 +907,13 @@ mod tests {
             "macsftp-platform-test-{label}-{}-{sequence}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn open_in_editor_spawns_an_open_process_without_waiting() {
+        let path = LocalPath::new("/tmp/editor-reaper-test.txt");
+        let result = open_in_editor(&path, Some("/usr/bin/true"));
+        assert!(result.is_ok(), "editor launch should return after spawn");
     }
 
     #[test]

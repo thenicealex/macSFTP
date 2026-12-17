@@ -409,13 +409,28 @@ impl Workspace {
         app_path: &Path,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = crate::workspace::open_local_path_with_app(file_path, app_path) {
-            warn!(%error, "could not open local file with application");
-            self.show_status(
-                format!("Couldn’t open with application: {error}").into(),
-                cx,
-            );
-        }
+        let file_path = file_path.to_path_buf();
+        let app_path = app_path.to_path_buf();
+        let opener = crate::workspace::application_path_opener();
+        let task = cx
+            .background_executor()
+            .spawn(async move { opener(&file_path, &app_path) });
+        let workspace = cx.entity().downgrade();
+        cx.spawn(async move |_app, cx| {
+            let result = task.await;
+            if let Err(error) = result {
+                warn!(%error, "could not open local file with application");
+                if let Err(update_error) = workspace.update(cx, |workspace, cx| {
+                    workspace.show_status(
+                        format!("Couldn’t open with application: {error}").into(),
+                        cx,
+                    );
+                }) {
+                    debug!(%update_error, "workspace closed before Open With launch failed");
+                }
+            }
+        })
+        .detach();
     }
 
     /// Present the native macOS application picker for "Open With ▸ Other…".

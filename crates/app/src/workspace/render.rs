@@ -1843,7 +1843,7 @@ impl crate::workspace::Workspace {
             }))
             .child(self.render_pane_tab_bar(slot, cx))
             .when(!is_empty_target, |pane| {
-                pane.child(path_bar).child(file_table_header(&sort, cx, {
+                pane.child(path_bar).child(file_table_header(slot_tag, &sort, cx, {
                     let entity = cx.entity();
                     move |field, _window, cx| {
                         entity.update(cx, |workspace, cx| {

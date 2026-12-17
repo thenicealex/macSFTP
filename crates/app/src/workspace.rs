@@ -136,7 +136,7 @@ pub(crate) fn set_rich_menu_presenter(presenter: Option<RichMenuPresenter>) {
 }
 
 #[cfg(test)]
-fn application_path_opener() -> ApplicationPathOpener {
+pub(crate) fn application_path_opener() -> ApplicationPathOpener {
     APPLICATION_PATH_OPENER
         .with(|opener| opener.get())
         .unwrap_or(macsftp_platform::open_with_application)
@@ -169,14 +169,6 @@ fn rich_menu_presenter() -> RichMenuPresenter {
 #[cfg(not(test))]
 fn rich_menu_presenter() -> RichMenuPresenter {
     macsftp_native_menu::show_rich
-}
-
-/// Launch `app_path` to open `file_path`. Local files only.
-pub(crate) fn open_local_path_with_app(
-    file_path: &Path,
-    app_path: &Path,
-) -> Result<(), macsftp_platform::OpenWithError> {
-    (application_path_opener())(file_path, app_path)
 }
 
 /// Present a native `RichMenu` at `position`.

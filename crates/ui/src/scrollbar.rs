@@ -95,6 +95,7 @@ pub struct Scrollbar;
 #[derive(Clone, Default)]
 pub struct ScrollbarState {
     layout_sync_scheduled: Rc<Cell<bool>>,
+    last_geometry: Rc<Cell<Option<(bool, bool)>>>,
 }
 
 impl ScrollbarState {
@@ -137,8 +138,10 @@ fn schedule_next_render<V: 'static>(
     if state.layout_sync_scheduled.replace(true) {
         return;
     }
+    let layout_sync_scheduled = state.layout_sync_scheduled.clone();
     let view = cx.entity();
-    window.defer(cx, move |_window, cx| {
+    window.on_next_frame(move |_window, cx| {
+        layout_sync_scheduled.set(false);
         view.update(cx, |_view, cx| cx.notify());
     });
 }
@@ -152,6 +155,9 @@ fn render_scrollbar<V: 'static>(
     cx: &mut Context<V>,
 ) -> gpui_kit::AnyElement {
     let viewport_h = handle.bounds().size.height;
+    if viewport_h <= px(0.0) && !has_deferred_layout {
+        state.layout_sync_scheduled.set(false);
+    }
     if viewport_h <= px(0.0) || has_deferred_layout {
         // ScrollHandle geometry is populated during layout, after this parent
         // render. One follow-up render makes an overflowing scrollbar visible
@@ -162,10 +168,19 @@ fn render_scrollbar<V: 'static>(
     }
 
     let scrollable = handle.max_offset().y;
+    let overflowing = scrollable > px(0.0);
+    if viewport_h > px(0.0) && !has_deferred_layout {
+        let geometry = (true, overflowing);
+        let previous = state.last_geometry.replace(Some(geometry));
+        if previous.is_none_or(|previous| previous != geometry) {
+            schedule_next_render(state, window, cx);
+        }
+    }
     let scrolled = (-handle.offset().y).max(px(0.0));
     let Some(geometry) = thumb_geometry(viewport_h, scrollable, scrolled) else {
         return div().into_any_element();
     };
+    state.layout_sync_scheduled.set(false);
 
     let theme = cx.theme();
     let width = theme.sizes.scrollbar_width;
@@ -332,6 +347,27 @@ mod tests {
     struct ScrollAreaTestView {
         handle: ScrollHandle,
         scrollbar: ScrollbarState,
+    }
+
+    struct DynamicScrollAreaTestView {
+        handle: ScrollHandle,
+        scrollbar: ScrollbarState,
+        content_height: Rc<Cell<Pixels>>,
+        render_count: Rc<Cell<usize>>,
+    }
+
+    impl Render for DynamicScrollAreaTestView {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.render_count.set(self.render_count.get() + 1);
+            div().flex().w(px(200.0)).h(px(200.0)).child(scroll_area(
+                "dynamic-scroll-area",
+                div().flex_none().w_full().h(self.content_height.get()),
+                &self.handle,
+                &self.scrollbar,
+                window,
+                cx,
+            ))
+        }
     }
 
     impl Render for ScrollAreaTestView {
@@ -504,6 +540,49 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn scrollbar_tracks_fit_overflow_content_transitions(cx: &mut TestAppContext) {
+        install_test_theme(cx);
+        let content_height = Rc::new(Cell::new(px(100.0)));
+        let test_height = content_height.clone();
+        let test_handle = ScrollHandle::new();
+        let shared_handle = test_handle.clone();
+        let render_count = Rc::new(Cell::new(0));
+        let observed_render_count = render_count.clone();
+        let (view, cx) = cx.add_window_view(move |_window, _cx| DynamicScrollAreaTestView {
+            handle: shared_handle,
+            scrollbar: ScrollbarState::new(),
+            content_height,
+            render_count,
+        });
+        cx.simulate_resize(size(px(240.0), px(240.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("dynamic-scroll-area-scrollbar").is_none());
+        assert!(test_handle.max_offset().y <= px(0.0));
+
+        test_height.set(px(1_000.0));
+        cx.update(|_window, cx| view.update(cx, |_view, cx| cx.notify()));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("dynamic-scroll-area-scrollbar-thumb")
+                .is_some(),
+            "overflow after layout must render the scrollbar thumb; renders={}, max_offset={:?}",
+            observed_render_count.get(),
+            test_handle.max_offset()
+        );
+
+        test_height.set(px(100.0));
+        cx.update(|_window, cx| view.update(cx, |_view, cx| cx.notify()));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            cx.debug_bounds("dynamic-scroll-area-scrollbar-thumb")
+                .is_none(),
+            "content shrinking to fit must remove the stale scrollbar thumb"
+        );
+    }
+
+    #[gpui_kit::test]
     fn track_click_repaints_thumb_immediately(cx: &mut TestAppContext) {
         install_test_theme(cx);
         let handle = ScrollHandle::new();
@@ -625,7 +704,7 @@ mod tests {
             view.update(cx, |_view, cx| cx.notify());
         });
         cx.run_until_parked();
-        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
 
         let base_handle = test_handle.0.borrow().base_handle.clone();
         assert!(base_handle.offset().y < px(0.0));
@@ -649,12 +728,16 @@ mod tests {
             scrollbar: ScrollbarState::new(),
             render_count,
         });
+        cx.simulate_resize(size(px(240.0), px(240.0)));
         cx.run_until_parked();
-
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.run_until_parked();
+        let settled_render_count = observed_count.get();
+        cx.run_until_parked();
         assert_eq!(
             observed_count.get(),
-            2,
-            "zero geometry should receive exactly one bounded follow-up render"
+            settled_render_count,
+            "zero geometry should not keep scheduling follow-up renders"
         );
         assert!(
             cx.debug_bounds("zero-height-scroll-area-scrollbar")
