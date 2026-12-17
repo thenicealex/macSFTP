@@ -5,13 +5,14 @@
 use gpui_kit::Action;
 
 use crate::app_actions::{
-    CancelAllTransfers, CloseTab, CopyPath, DeleteSelection, DownloadSelection, FilterPane,
-    FocusLeftPane, FocusRightPane, GoToPath, MoveTabToOppositePane, NavigateBack, NavigateForward,
-    NewFolder, NewTab, OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry,
-    OpenSettings, ParentDirectory, ReconnectTab, RefreshPane, RenameEntry, ShowAbout, ShowInFinder,
-    ShowTransferDrawer, SortByDateModifiedAscending, SortByDateModifiedDescending,
-    SortByNameAscending, SortByNameDescending, SortBySizeAscending, SortBySizeDescending,
-    SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection,
+    CancelAllTransfers, CloseTab, CompareSelectedFiles, CopyPath, DeleteSelection,
+    DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, GoToPath, MoveTabToOppositePane,
+    NavigateBack, NavigateForward, NewFolder, NewTab, OpenCommandPalette, OpenLogFolder,
+    OpenProfiles, OpenSelectedEntry, OpenSettings, ParentDirectory, ReconnectTab, RefreshPane,
+    RenameEntry, ShowAbout, ShowInFinder, ShowTransferDrawer, SortByDateModifiedAscending,
+    SortByDateModifiedDescending, SortByNameAscending, SortByNameDescending, SortBySizeAscending,
+    SortBySizeDescending, SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile,
+    UploadSelection,
 };
 
 /// Coarse availability predicate for a palette entry.
@@ -23,6 +24,7 @@ pub enum PaletteWhen {
     FocusedRemoteConnected,
     CanTransferBetweenPanes,
     LocalRemoteTransferReady,
+    CanCompareSelectedFiles,
 }
 
 /// One command exposed in the command palette.
@@ -45,6 +47,7 @@ pub struct PaletteContext {
     pub focused_remote_connected: bool,
     pub can_transfer_between_panes: bool,
     pub local_remote_transfer_ready: bool,
+    pub can_compare_selected_files: bool,
 }
 
 static PALETTE_COMMANDS: &[PaletteCommand] = &[
@@ -150,6 +153,14 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         keybinding: Some("⌘D"),
         when: PaletteWhen::LocalRemoteTransferReady,
         action: || Box::new(DownloadSelection),
+    },
+    PaletteCommand {
+        id: "CompareSelectedFiles",
+        title: "Compare Selected Files",
+        keywords: &["diff", "compare", "side by side", "two panes"],
+        keybinding: Some("⌘⇧D"),
+        when: PaletteWhen::CanCompareSelectedFiles,
+        action: || Box::new(CompareSelectedFiles),
     },
     PaletteCommand {
         id: "CancelAllTransfers",
@@ -413,6 +424,7 @@ fn when_matches(when: PaletteWhen, ctx: &PaletteContext) -> bool {
         PaletteWhen::FocusedRemoteConnected => ctx.focused_remote_connected,
         PaletteWhen::CanTransferBetweenPanes => ctx.can_transfer_between_panes,
         PaletteWhen::LocalRemoteTransferReady => ctx.local_remote_transfer_ready,
+        PaletteWhen::CanCompareSelectedFiles => ctx.can_compare_selected_files,
     }
 }
 
@@ -438,6 +450,7 @@ mod tests {
             focused_remote_connected: false,
             can_transfer_between_panes: false,
             local_remote_transfer_ready: false,
+            can_compare_selected_files: false,
         };
         let hits = filter_palette_commands("new ta", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewTab"));
@@ -451,11 +464,14 @@ mod tests {
             focused_remote_connected: false,
             can_transfer_between_panes: false,
             local_remote_transfer_ready: false,
+            can_compare_selected_files: false,
         };
         let hits = filter_palette_commands("download", &ctx);
         assert!(!hits.iter().any(|c| c.id == "DownloadSelection"));
         let edited_hits = filter_palette_commands("edited", &ctx);
         assert!(!edited_hits.iter().any(|c| c.id == "UploadEditedFile"));
+        let compare_hits = filter_palette_commands("compare", &ctx);
+        assert!(!compare_hits.iter().any(|c| c.id == "CompareSelectedFiles"));
     }
 
     #[test]
@@ -466,6 +482,7 @@ mod tests {
             focused_remote_connected: false,
             can_transfer_between_panes: false,
             local_remote_transfer_ready: false,
+            can_compare_selected_files: false,
         };
         let hits = filter_palette_commands("", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewTab"));
@@ -473,6 +490,7 @@ mod tests {
         assert!(!hits.iter().any(|c| c.id == "RefreshPane"));
         assert!(!hits.iter().any(|c| c.id == "DownloadSelection"));
         assert!(!hits.iter().any(|c| c.id == "TransferSelection"));
+        assert!(!hits.iter().any(|c| c.id == "CompareSelectedFiles"));
     }
 
     #[test]
@@ -483,9 +501,11 @@ mod tests {
             focused_remote_connected: false,
             can_transfer_between_panes: true,
             local_remote_transfer_ready: false,
+            can_compare_selected_files: true,
         };
         let hits = filter_palette_commands("", &ctx);
         assert!(hits.iter().any(|c| c.id == "TransferSelection"));
+        assert!(hits.iter().any(|c| c.id == "CompareSelectedFiles"));
         assert!(!hits.iter().any(|c| c.id == "UploadSelection"));
         assert!(!hits.iter().any(|c| c.id == "DownloadSelection"));
     }
@@ -498,9 +518,12 @@ mod tests {
             focused_remote_connected: true,
             can_transfer_between_panes: true,
             local_remote_transfer_ready: true,
+            can_compare_selected_files: true,
         };
         let hits = filter_palette_commands("mkdir", &ctx);
         assert!(hits.iter().any(|c| c.id == "NewFolder"));
+        let diff_hits = filter_palette_commands("diff", &ctx);
+        assert!(diff_hits.iter().any(|c| c.id == "CompareSelectedFiles"));
         let profile_hits = filter_palette_commands("credentials", &ctx);
         assert!(profile_hits.iter().any(|c| c.id == "OpenProfiles"));
     }
@@ -524,6 +547,7 @@ mod tests {
             ("UploadSelection", Some("⌘U")),
             ("UploadEditedFile", Some("⌘⇧U")),
             ("DownloadSelection", Some("⌘D")),
+            ("CompareSelectedFiles", Some("⌘⇧D")),
             ("ShowTransferDrawer", Some("⌘J")),
             ("OpenSettings", Some("⌘,")),
             ("OpenProfiles", None),

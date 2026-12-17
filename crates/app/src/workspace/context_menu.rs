@@ -15,11 +15,11 @@ use macsftp_platform::OpenWithApplications;
 use tracing::{debug, warn};
 
 use crate::app_actions::{
-    CloseTabContextAction, ConnectRecent, CopyFiles, CopyPath, CopyRecentEndpoint, DeleteSelection,
-    DownloadSelection, ForgetRecent, MoveTabContextAction, NewFolder, NewTabInSlotAction,
-    OpenSelectedEntry, OpenWithApplicationContextAction, OpenWithOtherContextAction, PasteFiles,
-    RefreshPane, RenameEntry, ShowInFinder, SwitchTabToLocalAction, ToggleHiddenFiles,
-    TransferSelection, UploadSelection,
+    CloseTabContextAction, CompareSelectedFiles, ConnectRecent, CopyFiles, CopyPath,
+    CopyRecentEndpoint, DeleteSelection, DownloadSelection, ForgetRecent, MoveTabContextAction,
+    NewFolder, NewTabInSlotAction, OpenSelectedEntry, OpenWithApplicationContextAction,
+    OpenWithOtherContextAction, PasteFiles, RefreshPane, RenameEntry, ShowInFinder,
+    SwitchTabToLocalAction, ToggleHiddenFiles, TransferSelection, UploadSelection,
 };
 use crate::workspace::Workspace;
 use crate::workspace::helpers::connected_transfer_session;
@@ -115,6 +115,7 @@ pub(crate) fn file_context_menu(
     can_paste: bool,
     show_hidden_files: bool,
     open_with: Option<OpenWithMenuContext<'_>>,
+    can_compare_selected: bool,
 ) -> RichMenu {
     let hidden_label = if show_hidden_files {
         "Hide Hidden Files"
@@ -158,6 +159,16 @@ pub(crate) fn file_context_menu(
                     Box::new(UploadSelection),
                 )
             };
+            let menu = if kind == FileKind::File {
+                menu.action_with_options(
+                    "Compare Selected Files",
+                    !can_compare_selected,
+                    None,
+                    Box::new(CompareSelectedFiles),
+                )
+            } else {
+                menu
+            };
             menu.separator()
                 .action("Rename…", Box::new(RenameEntry))
                 .action("New Folder…", Box::new(NewFolder))
@@ -199,6 +210,16 @@ pub(crate) fn file_context_menu(
                     None,
                     Box::new(DownloadSelection),
                 )
+            };
+            let menu = if kind == FileKind::File {
+                menu.action_with_options(
+                    "Compare Selected Files",
+                    !can_compare_selected,
+                    None,
+                    Box::new(CompareSelectedFiles),
+                )
+            } else {
+                menu
             };
             menu.separator()
                 .action_with_options("Rename…", !self_connected, None, Box::new(RenameEntry))
@@ -362,6 +383,7 @@ impl Workspace {
             .active_tab(slot.opposite())
             .and_then(|opposite| opposite.fs_side());
         let can_paste = self.can_paste_into_slot(slot);
+        let can_compare_selected = self.can_compare_selected_files();
         Some(file_context_menu(
             side,
             target,
@@ -371,6 +393,7 @@ impl Workspace {
             can_paste,
             show_hidden_files,
             open_with,
+            can_compare_selected,
         ))
     }
 
@@ -643,6 +666,7 @@ mod tests {
             true,
             false,
             None,
+            false,
         );
         assert_eq!(
             rich_layout(&menu.items),
@@ -697,14 +721,17 @@ mod tests {
                 file_path: "/tmp/notes.txt",
                 apps: &apps,
             }),
+            true,
         );
         let items = rich_layout(&menu.items);
         assert_eq!(items[0], (Some("Open"), false));
         assert_eq!(items[1], (Some("Open With"), false));
         assert_eq!(items[2], (None, false));
         assert_eq!(items[3], (Some("Upload"), false));
+        assert_eq!(items[4], (Some("Compare Selected Files"), false));
         assert_rich_action::<OpenSelectedEntry>(&menu, "Open");
         assert_rich_action::<UploadSelection>(&menu, "Upload");
+        assert_rich_action::<CompareSelectedFiles>(&menu, "Compare Selected Files");
         assert!(find_submenu(&menu, "Open With").is_some());
     }
 
@@ -829,6 +856,7 @@ mod tests {
                 true,
                 false,
                 open_with,
+                false,
             );
             assert!(
                 find_submenu(&menu, "Open With").is_some(),
@@ -846,6 +874,7 @@ mod tests {
                 true,
                 false,
                 open_with,
+                false,
             );
             assert!(
                 find_submenu(&menu, "Open With").is_none(),
@@ -869,6 +898,7 @@ mod tests {
                 true,
                 false,
                 open_with,
+                false,
             );
             assert!(
                 find_submenu(&menu, "Open With").is_none(),
@@ -885,6 +915,7 @@ mod tests {
             true,
             false,
             open_with,
+            false,
         );
         assert!(find_submenu(&local_bg, "Open With").is_none());
     }
@@ -900,13 +931,19 @@ mod tests {
             true,
             false,
             None,
+            true,
         );
         assert_eq!(rich_layout(&menu.items)[0], (Some("Open"), false));
         assert_eq!(
             rich_layout(&menu.items)[2],
             (Some("Copy to Opposite Pane"), false)
         );
+        assert_eq!(
+            rich_layout(&menu.items)[3],
+            (Some("Compare Selected Files"), false)
+        );
         assert_rich_action::<TransferSelection>(&menu, "Copy to Opposite Pane");
+        assert_rich_action::<CompareSelectedFiles>(&menu, "Compare Selected Files");
         assert_rich_action::<PasteFiles>(&menu, "Paste");
     }
 
@@ -921,6 +958,7 @@ mod tests {
             true,
             true,
             None,
+            true,
         );
         assert_eq!(
             rich_layout(&menu.items),
@@ -928,6 +966,7 @@ mod tests {
                 (Some("Open for Editing"), false),
                 (None, false),
                 (Some("Download"), false),
+                (Some("Compare Selected Files"), false),
                 (None, false),
                 (Some("Rename…"), false),
                 (Some("New Folder…"), false),
@@ -944,6 +983,7 @@ mod tests {
         );
         assert_rich_action::<OpenSelectedEntry>(&menu, "Open for Editing");
         assert_rich_action::<DownloadSelection>(&menu, "Download");
+        assert_rich_action::<CompareSelectedFiles>(&menu, "Compare Selected Files");
         assert_rich_action::<ToggleHiddenFiles>(&menu, "Hide Hidden Files");
         assert!(
             rich_layout(&menu.items)
@@ -964,6 +1004,7 @@ mod tests {
             true,
             false,
             None,
+            false,
         );
         for (label, disabled) in rich_layout(&menu.items) {
             match label {
@@ -989,6 +1030,7 @@ mod tests {
             true,
             false,
             None,
+            true,
         );
         assert_eq!(
             rich_layout(&enabled.items)[0],
@@ -998,7 +1040,12 @@ mod tests {
             rich_layout(&enabled.items)[2],
             (Some("Transfer to Opposite Pane"), false)
         );
+        assert_eq!(
+            rich_layout(&enabled.items)[3],
+            (Some("Compare Selected Files"), false)
+        );
         assert_rich_action::<TransferSelection>(&enabled, "Transfer to Opposite Pane");
+        assert_rich_action::<CompareSelectedFiles>(&enabled, "Compare Selected Files");
         assert_rich_action::<PasteFiles>(&enabled, "Paste");
 
         let opposite_disconnected = file_context_menu(
@@ -1010,10 +1057,13 @@ mod tests {
             false,
             false,
             None,
+            false,
         );
         for (label, disabled) in rich_layout(&opposite_disconnected.items) {
             match label {
-                Some("Transfer to Opposite Pane") | Some("Paste") => {
+                Some("Transfer to Opposite Pane")
+                | Some("Compare Selected Files")
+                | Some("Paste") => {
                     assert!(
                         disabled,
                         "{label:?} requires opposite Remote pane to be connected / clipboard"
@@ -1039,9 +1089,14 @@ mod tests {
             true,
             false,
             None,
+            false,
         );
         assert_eq!(rich_layout(&disconnected.items)[0], (Some("Open"), false));
         assert_eq!(rich_layout(&disconnected.items)[2], (Some("Upload"), true));
+        assert_eq!(
+            rich_layout(&disconnected.items)[3],
+            (Some("Compare Selected Files"), true)
+        );
     }
 
     #[test]
@@ -1055,6 +1110,7 @@ mod tests {
             false,
             false,
             None,
+            false,
         );
         for (label, disabled) in rich_layout(&menu.items) {
             match label {
@@ -1078,6 +1134,7 @@ mod tests {
             true,
             false,
             None,
+            false,
         );
         assert_eq!(
             rich_layout(&menu.items),
@@ -1102,6 +1159,7 @@ mod tests {
             true,
             true,
             None,
+            false,
         );
         assert_eq!(
             rich_layout(&offline.items),

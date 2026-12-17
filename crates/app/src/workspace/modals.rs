@@ -203,6 +203,7 @@ pub(crate) enum OverlayKind {
     DeleteConfirm,
     InlineEdit,
     LargeEditConfirm,
+    LargeCompareConfirm,
     ConnectProfilePicker,
     ConnectForm,
     KeyboardInteractive,
@@ -214,13 +215,14 @@ impl OverlayKind {
     // Keep in exact reverse of `Workspace::render`'s bottom-to-top paint order
     // (`crates/app/src/workspace.rs`) so `top_overlay`, focus routing, and
     // Escape dismissal always target the visually topmost overlay.
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::CommandPalette,
         Self::TabSwitcher,
         Self::About,
         Self::GoToPath,
         Self::EditConflict,
         Self::LargeEditConfirm,
+        Self::LargeCompareConfirm,
         Self::ProfileDeleteConfirm,
         Self::DeleteConfirm,
         Self::TransferConflict,
@@ -243,6 +245,7 @@ impl OverlayKind {
             | Self::DeleteConfirm
             | Self::InlineEdit
             | Self::LargeEditConfirm
+            | Self::LargeCompareConfirm
             | Self::GoToPath
             | Self::ProfileDeleteConfirm => true,
             Self::CommandPalette | Self::TabSwitcher | Self::About | Self::SettingsSurface => false,
@@ -261,6 +264,7 @@ impl OverlayKind {
             | Self::DeleteConfirm
             | Self::InlineEdit
             | Self::LargeEditConfirm
+            | Self::LargeCompareConfirm
             | Self::ConnectProfilePicker
             | Self::ConnectForm
             | Self::KeyboardInteractive
@@ -280,6 +284,7 @@ impl OverlayKind {
             | Self::DeleteConfirm
             | Self::InlineEdit
             | Self::LargeEditConfirm
+            | Self::LargeCompareConfirm
             | Self::ProfileDeleteConfirm
             | Self::SettingsSurface => true,
             Self::CommandPalette | Self::TabSwitcher | Self::GoToPath | Self::About => false,
@@ -321,6 +326,7 @@ impl crate::workspace::Workspace {
             OverlayKind::DeleteConfirm => self.modal_inputs.delete_confirm.is_some(),
             OverlayKind::InlineEdit => self.modal_inputs.inline_edit.is_some(),
             OverlayKind::LargeEditConfirm => self.modal_inputs.large_edit_confirm.is_some(),
+            OverlayKind::LargeCompareConfirm => self.modal_inputs.large_compare_confirm.is_some(),
             OverlayKind::ConnectProfilePicker => self
                 .connect_form_ui
                 .form
@@ -408,6 +414,7 @@ impl crate::workspace::Workspace {
                 | OverlayKind::EditConflict
                 | OverlayKind::DeleteConfirm
                 | OverlayKind::LargeEditConfirm
+                | OverlayKind::LargeCompareConfirm
                 | OverlayKind::KeyboardInteractive
                 | OverlayKind::HostKeyTrust
                 | OverlayKind::TransferConflict,
@@ -857,6 +864,10 @@ impl crate::workspace::Workspace {
             }
             OverlayKind::LargeEditConfirm => {
                 self.cancel_large_edit(cx);
+                self.restore_focus_after_modal(window, cx);
+            }
+            OverlayKind::LargeCompareConfirm => {
+                self.cancel_large_compare(cx);
                 self.restore_focus_after_modal(window, cx);
             }
             OverlayKind::ConnectProfilePicker => {

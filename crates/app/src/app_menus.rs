@@ -18,11 +18,11 @@ use gpui_kit::{Menu, MenuItem, OsAction, SystemMenuType};
 
 use crate::APP_NAME;
 use crate::app_actions::{
-    BringAllToFront, CancelAllTransfers, CloseTab, CloseWindow, CopyVersionInfo, DeleteSelection,
-    DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, GoToPath, HideApplication,
-    HideOtherApplications, MinimizeWindow, MoveTabToOppositePane, NewFolder, NewTab, NewWindow,
-    OpenLogFolder, OpenSettings, Quit, ReconnectTab, RefreshPane, RenameEntry, ShowAbout,
-    ShowAllApplications, ShowTransferDrawer, SortByDateModifiedAscending,
+    BringAllToFront, CancelAllTransfers, CloseTab, CloseWindow, CompareSelectedFiles,
+    CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane,
+    GoToPath, HideApplication, HideOtherApplications, MinimizeWindow, MoveTabToOppositePane,
+    NewFolder, NewTab, NewWindow, OpenLogFolder, OpenSettings, Quit, ReconnectTab, RefreshPane,
+    RenameEntry, ShowAbout, ShowAllApplications, ShowTransferDrawer, SortByDateModifiedAscending,
     SortByDateModifiedDescending, SortByNameAscending, SortByNameDescending, SortBySizeAscending,
     SortBySizeDescending, SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile,
     UploadSelection, ZoomWindow,
@@ -77,6 +77,7 @@ fn file_menu() -> Menu {
             MenuItem::action("Upload", UploadSelection),
             MenuItem::action("Upload Edited File", UploadEditedFile),
             MenuItem::action("Download", DownloadSelection),
+            MenuItem::action("Compare Selected Files", CompareSelectedFiles),
             MenuItem::action("Cancel All Transfers", CancelAllTransfers),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
@@ -275,6 +276,12 @@ mod tests {
                 Box::new(DownloadSelection),
                 Some("cmd-d"),
                 Some("DownloadSelection"),
+            ),
+            (
+                "File ▸ Compare Selected Files".to_string(),
+                Box::new(CompareSelectedFiles),
+                Some("cmd-shift-d"),
+                Some("CompareSelectedFiles"),
             ),
             (
                 "File ▸ Cancel All Transfers".to_string(),

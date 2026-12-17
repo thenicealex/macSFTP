@@ -7,13 +7,15 @@ use gpui_kit::{
     div, px,
 };
 use macsftp_core::{
-    AppCommand, ConnectionState, EntryPath, FileKind, FsCommand, FsEntryRef, FsOp, FsPath, FsScope,
-    PaneSlot, PaneTarget, TabId, UserFacingError, is_bidi_or_control,
+    AppCommand, CompareSide, ConnectionKey, ConnectionState, EntryPath, FileKind, FsCommand,
+    FsEntryRef, FsOp, FsPath, FsScope, LocalPath, PaneSlot, PaneTarget, ProfileId, RemotePath,
+    TabId, TransferDirection, TransferEndpoint, UserFacingError, is_bidi_or_control,
 };
 use macsftp_platform::{create_directory, delete_entry, local_fs_error, rename_entry};
-use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, icon};
+use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, format_size, icon};
 
 use crate::resources::ActiveResources;
+use crate::workspace::helpers::{append_local_name, connected_transfer_session};
 use crate::workspace::modals::{NativeModalButtonRole, native_modal_button, native_modal_card};
 use crate::workspace::overlay::OverlayFade;
 use crate::workspace::*;
@@ -86,7 +88,403 @@ pub(crate) struct InlineEditState {
     pub error: Option<SharedString>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum CompareEndpointSelection {
+    Local(LocalPath),
+    Remote {
+        tab_id: TabId,
+        session_epoch: u64,
+        profile_id: ProfileId,
+        connection_key: Option<ConnectionKey>,
+        path: RemotePath,
+        size: Option<u64>,
+    },
+}
+
+/// Pending dual-pane file comparison waiting on the large-file confirmation sheet.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingFileCompare {
+    pub(crate) left: CompareEndpointSelection,
+    pub(crate) right: CompareEndpointSelection,
+    pub(crate) total_remote_bytes: u64,
+    pub(crate) remote_file_count: usize,
+}
+
+impl PendingFileCompare {
+    pub(crate) fn references_tab(&self, tab_id: TabId) -> bool {
+        matches!(
+            &self.left,
+            CompareEndpointSelection::Remote { tab_id: left_id, .. } if *left_id == tab_id
+        ) || matches!(
+            &self.right,
+            CompareEndpointSelection::Remote { tab_id: right_id, .. } if *right_id == tab_id
+        )
+    }
+}
+
 impl crate::workspace::Workspace {
+    fn single_selected_file(&self, slot: PaneSlot) -> Option<CompareEndpointSelection> {
+        let tab = self.active_tab(slot)?;
+        if tab.selection.selected_paths.len() != 1 {
+            return None;
+        }
+        let selected = tab.selection.selected_paths.first()?;
+        match (&tab.target, selected) {
+            (PaneTarget::Local(local), EntryPath::Local(path)) => {
+                let entry = local.entries.iter().find(|entry| &entry.path == path)?;
+                (entry.kind == FileKind::File)
+                    .then(|| CompareEndpointSelection::Local(path.clone()))
+            }
+            (PaneTarget::Remote(remote), EntryPath::Remote(path)) => {
+                let (session_epoch, profile_id) = connected_transfer_session(tab)?;
+                let entry = remote
+                    .pane
+                    .entries
+                    .iter()
+                    .find(|entry| &entry.path == path)?;
+                (entry.kind == FileKind::File).then(|| CompareEndpointSelection::Remote {
+                    tab_id: tab.id,
+                    session_epoch,
+                    profile_id,
+                    connection_key: remote.connection_key.as_deref().cloned(),
+                    path: path.clone(),
+                    size: entry.size,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_compare_selected_files(&self) -> bool {
+        self.single_selected_file(PaneSlot::Left).is_some()
+            && self.single_selected_file(PaneSlot::Right).is_some()
+    }
+
+    pub(crate) fn compare_selected_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::event_coordinator::detected_diff_tool_name().is_none() {
+            self.show_status(
+                "No supported diff tool found (/usr/bin/opendiff or code).".into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let Some(left) = self.single_selected_file(PaneSlot::Left) else {
+            let message = if self.active_tab(PaneSlot::Left).is_some_and(|tab| {
+                tab.remote().is_some() && connected_transfer_session(tab).is_none()
+            }) {
+                "Connect to the server before comparing files."
+            } else {
+                "Select one file in each pane to compare."
+            };
+            self.show_status(message.into(), cx);
+            cx.notify();
+            return;
+        };
+        let Some(right) = self.single_selected_file(PaneSlot::Right) else {
+            let message = if self.active_tab(PaneSlot::Right).is_some_and(|tab| {
+                tab.remote().is_some() && connected_transfer_session(tab).is_none()
+            }) {
+                "Connect to the server before comparing files."
+            } else {
+                "Select one file in each pane to compare."
+            };
+            self.show_status(message.into(), cx);
+            cx.notify();
+            return;
+        };
+
+        let mut total_remote_bytes: u64 = 0;
+        let mut remote_file_count: usize = 0;
+        for endpoint in [&left, &right] {
+            if let CompareEndpointSelection::Remote { size, .. } = endpoint {
+                remote_file_count += 1;
+                total_remote_bytes = total_remote_bytes.saturating_add(size.unwrap_or(0));
+            }
+        }
+        let pending = PendingFileCompare {
+            left,
+            right,
+            total_remote_bytes,
+            remote_file_count,
+        };
+        if total_remote_bytes > crate::workspace::remote_edit::EDIT_SIZE_WARN_THRESHOLD {
+            self.modal_inputs.large_compare_confirm = Some(pending);
+            window.focus(&self.modal_focus, cx);
+            cx.notify();
+            return;
+        }
+        self.start_file_compare(pending, cx);
+    }
+
+    pub(crate) fn confirm_large_compare(&mut self, cx: &mut Context<Self>) {
+        let Some(mut pending) = self.modal_inputs.large_compare_confirm.take() else {
+            return;
+        };
+        if crate::event_coordinator::detected_diff_tool_name().is_none() {
+            self.show_status(
+                "No supported diff tool found (/usr/bin/opendiff or code).".into(),
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        for endpoint in [&mut pending.left, &mut pending.right] {
+            if let CompareEndpointSelection::Remote {
+                tab_id,
+                session_epoch,
+                profile_id,
+                connection_key,
+                ..
+            } = endpoint
+            {
+                let Some(tab) = self.state.find_tab(*tab_id) else {
+                    self.show_status("Connect to the server before comparing files.".into(), cx);
+                    cx.notify();
+                    return;
+                };
+                let Some((live_epoch, live_profile_id)) = connected_transfer_session(tab) else {
+                    self.show_status("Connect to the server before comparing files.".into(), cx);
+                    cx.notify();
+                    return;
+                };
+                *session_epoch = live_epoch;
+                *profile_id = live_profile_id;
+                *connection_key = tab
+                    .remote()
+                    .and_then(|remote| remote.connection_key.as_deref().cloned());
+            }
+        }
+        self.start_file_compare(pending, cx);
+    }
+
+    pub(crate) fn cancel_large_compare(&mut self, cx: &mut Context<Self>) {
+        self.modal_inputs.large_compare_confirm = None;
+        cx.notify();
+    }
+
+    fn start_file_compare(&mut self, pending: PendingFileCompare, cx: &mut Context<Self>) {
+        if let (CompareEndpointSelection::Local(left), CompareEndpointSelection::Local(right)) =
+            (&pending.left, &pending.right)
+        {
+            let request_id = cx.resources_mut().compare_sessions.allocate_request_id();
+            let left_path = std::path::PathBuf::from(left.as_str());
+            let right_path = std::path::PathBuf::from(right.as_str());
+            self.show_status("Opening comparison…".into(), cx);
+            cx.notify();
+            let launch_task = crate::event_coordinator::spawn_file_compare_launch(
+                request_id, left_path, right_path, None, cx,
+            );
+            cx.spawn(async move |workspace, cx| {
+                let message = match launch_task.await {
+                    Ok(ok_message) => ok_message,
+                    Err(error_message) => error_message,
+                };
+                let _ = workspace.update(cx, |workspace, cx| {
+                    workspace.show_status(message.into(), cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(owner_tab_id) = self
+            .focused_tab()
+            .map(|tab| tab.id)
+            .or_else(|| self.active_tab(PaneSlot::Left).map(|tab| tab.id))
+            .or_else(|| self.active_tab(PaneSlot::Right).map(|tab| tab.id))
+        else {
+            return;
+        };
+        let metadata_policy = cx.resources().config.config().metadata_policy.clone();
+        let (request_id, cleanup_dir) = {
+            let store = &mut cx.resources_mut().compare_sessions;
+            let request_id = store.allocate_request_id();
+            let cleanup_dir = store.request_dir(request_id);
+            (request_id, cleanup_dir)
+        };
+
+        let mut pending_destinations = Vec::new();
+        let mut commands = Vec::new();
+        let mut resolved_paths = Vec::with_capacity(2);
+        for (side, endpoint) in [
+            (CompareSide::Left, pending.left),
+            (CompareSide::Right, pending.right),
+        ] {
+            match endpoint {
+                CompareEndpointSelection::Local(path) => {
+                    resolved_paths.push(path);
+                }
+                CompareEndpointSelection::Remote {
+                    tab_id,
+                    session_epoch,
+                    profile_id,
+                    connection_key,
+                    path,
+                    ..
+                } => {
+                    let side_dir =
+                        LocalPath::new(format!("{}/{}", cleanup_dir.as_str(), side.as_str()));
+                    let destination = match append_local_name(&side_dir, &path) {
+                        Ok(destination) => destination,
+                        Err(message) => {
+                            self.show_status(message.into(), cx);
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    pending_destinations.push(destination.clone());
+                    resolved_paths.push(destination.clone());
+                    commands.push(AppCommand::StartTransfer(
+                        macsftp_core::StartTransferCommand {
+                            tab_id,
+                            session_epoch,
+                            profile_id,
+                            remote_connection_key: connection_key,
+                            destination_remote: None,
+                            direction: TransferDirection::Download,
+                            sources: vec![TransferEndpoint::Remote(path)],
+                            destination: TransferEndpoint::Local(destination),
+                            metadata_policy: metadata_policy.clone(),
+                            conflict_policy: Default::default(),
+                        },
+                    ));
+                }
+            }
+        }
+        let left_local = resolved_paths[0].clone();
+        let right_local = resolved_paths[1].clone();
+
+        if !cx.resources_mut().compare_sessions.register(
+            request_id,
+            owner_tab_id,
+            cleanup_dir.clone(),
+            left_local,
+            right_local,
+            pending_destinations,
+        ) {
+            return;
+        }
+        for command in commands {
+            if !self.send_command(command, cx) {
+                if let Some(dir) = cx
+                    .resources_mut()
+                    .compare_sessions
+                    .cancel_request(request_id)
+                {
+                    crate::event_coordinator::cleanup_comparison_dir_in_background(
+                        request_id, dir, cx,
+                    );
+                }
+                self.show_status("Could not start comparison download. Try again.".into(), cx);
+                cx.notify();
+                return;
+            }
+        }
+        self.show_status("Preparing comparison…".into(), cx);
+        cx.notify();
+    }
+
+    pub(crate) fn render_large_compare_modal(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::AnyElement> {
+        let open = self.modal_inputs.large_compare_confirm.is_some();
+        let fade = OverlayFade::sample("large-compare", open, window, cx);
+        let pending = self.modal_inputs.large_compare_confirm.as_ref()?;
+        let theme = cx.theme().clone();
+        let formatted_size = format_size(Some(pending.total_remote_bytes));
+        let (title, body) = if pending.remote_file_count <= 1 {
+            (
+                "Compare Large File?",
+                format!("This will download a large file ({formatted_size}) to compare. Continue?"),
+            )
+        } else {
+            (
+                "Compare Large Files?",
+                format!("These files total {formatted_size} to download for comparison. Continue?"),
+            )
+        };
+
+        let card = native_modal_card(&theme, 300.0)
+            .items_center()
+            .key_context("LargeCompareConfirmModal")
+            .track_focus(&self.modal_focus)
+            .child(
+                icon(IconName::File, theme.colors.text_muted)
+                    .w(px(36.0))
+                    .h(px(36.0)),
+            )
+            .child(
+                div()
+                    .mt(px(14.0))
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_role(&theme, theme.typography.title)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(theme.colors.text)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .w_full()
+                    .text_center()
+                    .text_role(&theme, theme.typography.body)
+                    .text_color(theme.colors.text_muted)
+                    .child(body),
+            )
+            .child(
+                div()
+                    .mt(px(20.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        native_modal_button(
+                            "large-compare-cancel",
+                            "Cancel",
+                            NativeModalButtonRole::Secondary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
+                                workspace.cancel_large_compare(cx);
+                                workspace.restore_focus_after_modal(window, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        native_modal_button(
+                            "large-compare-confirm",
+                            "Compare",
+                            NativeModalButtonRole::Primary,
+                            &theme,
+                        )
+                        .flex_1()
+                        .min_w_0()
+                        .on_click(cx.listener(
+                            |workspace, _event, window, cx| {
+                                workspace.confirm_large_compare(cx);
+                                workspace.restore_focus_after_modal(window, cx);
+                            },
+                        )),
+                    ),
+            );
+
+        Some(
+            crate::workspace::modals::modal_scrim("large-compare-scrim", &theme, fade.opacity())
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn selected_fs_entries(&self, slot: PaneSlot) -> Vec<FsEntryRef> {
         let Some(tab) = self.active_tab(slot) else {
             return Vec::new();

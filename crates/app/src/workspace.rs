@@ -183,8 +183,8 @@ pub(crate) fn present_rich_menu(
 
 use crate::app_actions::{
     ActivateNextTab, ActivatePrevTab, CancelActiveModal, CancelAllTransfers, CloseTab,
-    CloseTabContextAction, ConfirmTabSwitcher, ConnectRecent, CopyFiles, CopyPath,
-    CopyRecentEndpoint, CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane,
+    CloseTabContextAction, CompareSelectedFiles, ConfirmTabSwitcher, ConnectRecent, CopyFiles,
+    CopyPath, CopyRecentEndpoint, CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane,
     FocusLeftPane, FocusRightPane, ForgetRecent, GoToPath, MinimizeWindow, MoveTabContextAction,
     MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab, NewTabInSlotAction,
     OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings,
@@ -808,6 +808,15 @@ impl Workspace {
             .is_some_and(|pending| pending.tab_id == tab_id)
         {
             self.modal_inputs.large_edit_confirm = None;
+            cleared = true;
+        }
+        if self
+            .modal_inputs
+            .large_compare_confirm
+            .as_ref()
+            .is_some_and(|pending| pending.references_tab(tab_id))
+        {
+            self.modal_inputs.large_compare_confirm = None;
             cleared = true;
         }
         if self
@@ -1979,6 +1988,14 @@ impl Render for Workspace {
                     workspace.download_selection(cx);
                 }),
             )
+            .on_action(
+                cx.listener(|workspace, _: &CompareSelectedFiles, window, cx| {
+                    if workspace.pane_input_blocked(cx) {
+                        return;
+                    }
+                    workspace.compare_selected_files(window, cx);
+                }),
+            )
             .on_action(cx.listener(|workspace, _: &ReconnectTab, window, cx| {
                 if workspace.pane_input_blocked(cx) {
                     return;
@@ -2322,6 +2339,7 @@ impl Render for Workspace {
             .children(self.render_transfer_conflict_modal(window, cx))
             .children(self.render_delete_confirm_modal(window, cx))
             .children(self.render_profile_delete_confirm_modal(window, cx))
+            .children(self.render_large_compare_modal(window, cx))
             .children(self.render_large_edit_modal(window, cx))
             .children(self.render_edit_conflict_modal(window, cx))
             .children(self.render_go_to_path_modal(window, cx))

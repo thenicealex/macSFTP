@@ -52,6 +52,7 @@ pub struct AppPaths {
     pub log_file: LocalPath,
     pub crash_marker_file: LocalPath,
     pub edits_dir: LocalPath,
+    pub comparisons_dir: LocalPath,
 }
 
 impl AppPaths {
@@ -73,6 +74,7 @@ impl AppPaths {
             log_file: LocalPath::new(format!("{log_dir}/macsftp.log")),
             crash_marker_file: LocalPath::new(format!("{log_dir}/last-crash.txt")),
             edits_dir: LocalPath::new(format!("{app_support_dir}/edits")),
+            comparisons_dir: LocalPath::new(format!("{app_support_dir}/comparisons")),
         }
     }
 
@@ -391,49 +393,65 @@ pub fn create_directory(parent: &LocalPath, name: &str) -> std::io::Result<Local
     Ok(path)
 }
 
-/// Delete the entire edits directory and recreate it empty. Startup calls this
-/// to discard edit sessions from the previous run (sessions do not persist
-/// across launches). NotFound is treated as success.
-pub fn clear_edits_dir(edits_dir: &LocalPath) -> std::io::Result<()> {
-    let p = std::path::Path::new(edits_dir.as_str());
-    if edits_dir.as_str().is_empty()
-        || p.parent().is_none()
-        || edits_dir.as_str() == "/"
-        || p.components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+fn validate_temp_dir_path(path: &LocalPath, label: &str) -> std::io::Result<()> {
+    let as_path = std::path::Path::new(path.as_str());
+    if path.as_str().is_empty()
+        || as_path.parent().is_none()
+        || path.as_str() == "/"
+        || as_path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
     {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "invalid edits directory path",
+            format!("invalid {label} directory path"),
         ));
     }
-    match std::fs::remove_dir_all(edits_dir.as_str()) {
+    Ok(())
+}
+
+/// Delete a managed temporary root directory and recreate it empty with 0700
+/// permissions. NotFound is treated as success.
+pub fn clear_temp_subdir(dir: &LocalPath, label: &str) -> std::io::Result<()> {
+    validate_temp_dir_path(dir, label)?;
+    match std::fs::remove_dir_all(dir.as_str()) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    std::fs::create_dir_all(edits_dir.as_str())?;
-    std::fs::set_permissions(edits_dir.as_str(), std::fs::Permissions::from_mode(0o700))
+    std::fs::create_dir_all(dir.as_str())?;
+    std::fs::set_permissions(dir.as_str(), std::fs::Permissions::from_mode(0o700))
 }
 
-/// Remove one remote-edit session's temp directory (`<edits>/<run>/<id>/`).
+/// Delete the entire edits directory and recreate it empty. Startup calls this
+/// to discard edit sessions from the previous run (sessions do not persist
+/// across launches). NotFound is treated as success.
+pub fn clear_edits_dir(edits_dir: &LocalPath) -> std::io::Result<()> {
+    clear_temp_subdir(edits_dir, "edits")
+}
+
+/// Delete the entire comparisons directory and recreate it empty. Startup and
+/// quit call this to discard temporary snapshots from file comparisons.
+pub fn clear_comparisons_dir(comparisons_dir: &LocalPath) -> std::io::Result<()> {
+    clear_temp_subdir(comparisons_dir, "comparisons")
+}
+
+/// Remove one managed temporary session directory (`<root>/<run>/<id>/`).
 /// NotFound is treated as success so callers can best-effort clean up without
 /// distinguishing "already gone" from a real error. Any other failure is
 /// returned so the caller can log or record a residual (audit APP-EDIT-003).
 pub fn cleanup_edit_session_dir(session_dir: &LocalPath) -> std::io::Result<()> {
-    let p = std::path::Path::new(session_dir.as_str());
-    if session_dir.as_str().is_empty()
-        || p.parent().is_none()
-        || session_dir.as_str() == "/"
-        || p.components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid session directory path",
-        ));
-    }
-    match std::fs::remove_dir_all(session_dir.as_str()) {
+    cleanup_temp_subdir(session_dir, "session")
+}
+
+/// Remove one failed or cancelled comparison request directory.
+pub fn cleanup_comparison_dir(comparison_dir: &LocalPath) -> std::io::Result<()> {
+    cleanup_temp_subdir(comparison_dir, "comparison")
+}
+
+fn cleanup_temp_subdir(dir: &LocalPath, label: &str) -> std::io::Result<()> {
+    validate_temp_dir_path(dir, label)?;
+    match std::fs::remove_dir_all(dir.as_str()) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -1202,6 +1220,38 @@ mod tests {
         super::clear_edits_dir(&edits).expect("clear edits dir");
         assert!(base.exists());
         assert_eq!(std::fs::read_dir(&base).expect("read edits dir").count(), 0);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn clear_comparisons_dir_and_validation_guard_invalid_paths() {
+        let base = unique_temp_dir("comparisons-clear");
+        let comparisons = LocalPath::new(base.to_string_lossy().to_string());
+        std::fs::create_dir_all(base.join("run-1/1/left")).expect("create comparison dir");
+        std::fs::write(base.join("run-1/1/left/a.txt"), b"left").expect("write snapshot");
+        super::clear_comparisons_dir(&comparisons).expect("clear comparisons dir");
+        assert!(base.exists());
+        assert_eq!(
+            std::fs::read_dir(&base)
+                .expect("read comparisons dir")
+                .count(),
+            0
+        );
+        let paths = super::AppPaths::from_home_dir("/Users/example");
+        assert_eq!(
+            paths.comparisons_dir.as_str(),
+            "/Users/example/Library/Application Support/macSFTP/comparisons"
+        );
+        for invalid in ["", "/", "/tmp/../escape"] {
+            assert!(
+                super::clear_comparisons_dir(&LocalPath::new(invalid)).is_err(),
+                "must reject invalid comparison dir {invalid:?}"
+            );
+            assert!(
+                super::cleanup_comparison_dir(&LocalPath::new(invalid)).is_err(),
+                "must reject invalid comparison cleanup dir {invalid:?}"
+            );
+        }
         std::fs::remove_dir_all(&base).ok();
     }
 

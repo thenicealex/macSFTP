@@ -416,6 +416,8 @@ pub(crate) struct ModalInputsUi {
     pub(crate) inline_edit: Option<crate::workspace::file_ops::InlineEditState>,
     /// Confirmation before opening very large remote files for edit.
     pub(crate) large_edit_confirm: Option<crate::workspace::remote_edit::PendingEdit>,
+    /// Confirmation before downloading very large remote files for comparison.
+    pub(crate) large_compare_confirm: Option<crate::workspace::file_ops::PendingFileCompare>,
     pub(crate) keyboard_interactive: std::collections::HashMap<
         macsftp_core::KeyboardInteractiveRequestId,
         KeyboardInteractiveUi,
@@ -443,6 +445,7 @@ impl ModalInputsUi {
             delete_confirm: None,
             inline_edit: None,
             large_edit_confirm: None,
+            large_compare_confirm: None,
             keyboard_interactive: std::collections::HashMap::new(),
             about_open: false,
             conflict_compare_loading: false,

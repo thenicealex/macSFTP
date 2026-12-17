@@ -21,6 +21,7 @@ actions!(
         UploadSelection,
         UploadEditedFile,
         DownloadSelection,
+        CompareSelectedFiles,
         CancelAllTransfers,
         CopyFiles,
         PasteFiles,
@@ -140,6 +141,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
         // bindings on the same chord leave the second one unreachable.
         KeyBinding::new("cmd-shift-u", UploadEditedFile, Some("Workspace")),
         KeyBinding::new("cmd-d", DownloadSelection, Some("Workspace")),
+        KeyBinding::new("cmd-shift-d", CompareSelectedFiles, Some("Workspace")),
         // macOS's standard "cancel", so the chord users already reach for while
         // something is running stops every transfer rather than only the
         // focused one.
@@ -180,6 +182,11 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CancelActiveModal, Some("HostKeyModal")),
         KeyBinding::new("escape", CancelActiveModal, Some("TransferConflictModal")),
         KeyBinding::new("escape", CancelActiveModal, Some("EditConflictModal")),
+        KeyBinding::new(
+            "escape",
+            CancelActiveModal,
+            Some("LargeCompareConfirmModal"),
+        ),
         KeyBinding::new("escape", CancelActiveModal, Some("DeleteConfirmModal")),
         KeyBinding::new(
             "escape",

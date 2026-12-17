@@ -9,6 +9,9 @@ based on Keep a Changelog, and releases use semantic versioning.
 
 - **Finder External Drag & Drop**:
   - Added support for dragging files and folders from Finder or other macOS apps directly onto a connected remote pane to start an upload plan, or onto a local pane to start an offline local copy, with non-shifting drag-over highlight, path sanitization, and clear status prompts when dropped onto an empty or disconnected pane.
+- **Dual-Pane File Comparison (`Compare Selected Files`, `⌘⇧D`)**:
+  - Added quick external diff comparison across the two active panes (`Local ↔ Local`, `Local ↔ Remote`, and `Remote ↔ Remote`) via the File menu, Command Palette, file context menu, and `⌘⇧D`, reusing the detected macOS diff tool (`/usr/bin/opendiff` or `code --diff`).
+  - Isolated remote comparison snapshots under a dedicated `comparisons` temp directory (`<run-id>/<request-id>/{left,right}/<name>`) separate from `RemoteEditLifecycle`, skipped macOS quarantine tagging on comparison downloads, cleaned up failed/cancelled downloads immediately, and added a 100 MiB large-file confirmation modal (`LargeCompareConfirm`).
 
 ## [0.9.0] - 2026-12-15
 

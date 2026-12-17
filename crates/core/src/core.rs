@@ -4,6 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+mod file_compare;
+pub use file_compare::*;
 mod remote_edit;
 pub use remote_edit::*;
 

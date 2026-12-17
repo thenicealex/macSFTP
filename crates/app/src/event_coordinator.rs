@@ -1,11 +1,11 @@
 use gpui_kit::base::Root;
 use gpui_kit::{AnyWindowHandle, App, Context, Global, Task, Window, WindowHandle};
 use macsftp_core::{
-    AppCommand, AppEvent, ConflictRequest, EditCheckEvent, EditCheckOutcome, EditCheckResult,
-    EditEffect, EditNotice, EditPhase, EditSessionId, EditTransferFinished, LocalFileFacts,
-    LocalPath, ProcessEvent, RemotePath, RemoteSnapshot, RoutedEvent, TabId, Timestamp,
-    TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferEvent, TransferId,
-    TransferPlanId, WindowEvent,
+    AppCommand, AppEvent, CompareAdvance, CompareRequestId, ConflictRequest, EditCheckEvent,
+    EditCheckOutcome, EditCheckResult, EditEffect, EditNotice, EditPhase, EditSessionId,
+    EditTransferFinished, LocalFileFacts, LocalPath, ProcessEvent, RemotePath, RemoteSnapshot,
+    RoutedEvent, TabId, Timestamp, TransferConflictPrompt, TransferDirection, TransferEndpoint,
+    TransferEvent, TransferId, TransferPlanId, WindowEvent,
 };
 use macsftp_sftp::EventReceiver;
 use tracing::warn;
@@ -49,6 +49,146 @@ pub(crate) fn set_edit_opener(opener: EditorOpener) {
 /// request to reopen the same active edit.
 pub(crate) fn open_edit_temp(temp: &LocalPath, editor: Option<&str>) -> std::io::Result<()> {
     edit_opener()(temp, editor)
+}
+
+#[cfg(test)]
+pub(crate) type DiffLauncher = fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>;
+
+#[cfg(test)]
+thread_local! {
+    static DIFF_TOOL_NAME_OVERRIDE: std::cell::Cell<Option<Option<&'static str>>> =
+        const { std::cell::Cell::new(None) };
+    static DIFF_LAUNCHER: std::cell::Cell<Option<DiffLauncher>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct DiffToolOverrideGuard {
+    previous_tool_name: Option<Option<&'static str>>,
+    previous_launcher: Option<DiffLauncher>,
+}
+
+#[cfg(test)]
+impl Drop for DiffToolOverrideGuard {
+    fn drop(&mut self) {
+        DIFF_TOOL_NAME_OVERRIDE.with(|cell| cell.set(self.previous_tool_name));
+        DIFF_LAUNCHER.with(|cell| cell.set(self.previous_launcher));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_diff_tool_override(
+    tool_name: Option<Option<&'static str>>,
+    launcher: Option<DiffLauncher>,
+) -> DiffToolOverrideGuard {
+    let previous_tool_name = DIFF_TOOL_NAME_OVERRIDE.with(|cell| cell.replace(tool_name));
+    let previous_launcher = DIFF_LAUNCHER.with(|cell| cell.replace(launcher));
+    DiffToolOverrideGuard {
+        previous_tool_name,
+        previous_launcher,
+    }
+}
+
+pub(crate) fn detected_diff_tool_name() -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(override_name) = DIFF_TOOL_NAME_OVERRIDE.with(|cell| cell.get()) {
+        return override_name;
+    }
+    macsftp_platform::detect_default_diff_tool().map(|tool| tool.name())
+}
+
+#[derive(Clone, Copy)]
+struct CapturedDiffLauncher {
+    #[cfg(test)]
+    tool_name: Option<&'static str>,
+    #[cfg(test)]
+    launcher: Option<DiffLauncher>,
+}
+
+impl CapturedDiffLauncher {
+    fn capture() -> Self {
+        Self {
+            #[cfg(test)]
+            tool_name: detected_diff_tool_name(),
+            #[cfg(test)]
+            launcher: DIFF_LAUNCHER.with(|cell| cell.get()),
+        }
+    }
+
+    fn launch(
+        self,
+        left: &std::path::Path,
+        right: &std::path::Path,
+    ) -> Result<&'static str, String> {
+        #[cfg(test)]
+        if let Some(launcher) = self.launcher {
+            let name = self.tool_name.unwrap_or("Diff Tool");
+            return launcher(left, right)
+                .map(|()| name)
+                .map_err(|error| format!("Could not launch {name}: {error}"));
+        }
+        let Some(tool) = macsftp_platform::detect_default_diff_tool() else {
+            return Err("No supported diff tool found (/usr/bin/opendiff or code).".to_string());
+        };
+        let name = tool.name();
+        tool.launch(left, right)
+            .map(|()| name)
+            .map_err(|error| format!("Could not launch {name}: {error}"))
+    }
+}
+
+/// Validate both comparison files and spawn the external diff tool on the
+/// background executor. Captures any test hook on the foreground thread first.
+///
+/// Only removes `cleanup_dir` on failure; successful launches leave snapshots
+/// in place because `opendiff` and `code --diff` read them asynchronously
+/// after `spawn()` returns. Startup and quit clear `comparisons_dir`.
+pub(crate) fn spawn_file_compare_launch(
+    request_id: CompareRequestId,
+    left: std::path::PathBuf,
+    right: std::path::PathBuf,
+    cleanup_dir: Option<LocalPath>,
+    cx: &App,
+) -> Task<Result<String, String>> {
+    let captured = CapturedDiffLauncher::capture();
+    cx.background_executor().spawn(async move {
+        if !left.is_file() || !right.is_file() {
+            if let Some(dir) = cleanup_dir.as_ref()
+                && let Err(error) = macsftp_platform::cleanup_comparison_dir(dir)
+            {
+                warn!(request_id = request_id.0, error = %error, "could not remove comparison temp dir");
+            }
+            return Err(
+                "The comparison copy is missing. Try Compare Selected Files again.".to_string(),
+            );
+        }
+        match captured.launch(&left, &right) {
+            Ok(tool_name) => Ok(format!("Opening comparison in {tool_name}…")),
+            Err(message) => {
+                if let Some(dir) = cleanup_dir.as_ref()
+                    && let Err(error) = macsftp_platform::cleanup_comparison_dir(dir)
+                {
+                    warn!(request_id = request_id.0, error = %error, "could not remove comparison temp dir");
+                }
+                warn!(request_id = request_id.0, "could not launch diff tool for file comparison");
+                Err(message)
+            }
+        }
+    })
+}
+
+pub(crate) fn cleanup_comparison_dir_in_background(
+    request_id: CompareRequestId,
+    cleanup_dir: LocalPath,
+    cx: &App,
+) {
+    cx.background_executor()
+        .spawn(async move {
+            if let Err(error) = macsftp_platform::cleanup_comparison_dir(&cleanup_dir) {
+                warn!(request_id = request_id.0, error = %error, "could not remove comparison temp dir");
+            }
+        })
+        .detach();
 }
 
 /// Owns the sole runtime event consumer for the process.
@@ -201,6 +341,7 @@ fn dispatch_transfer_event(event: &TransferEvent, cx: &mut App) {
     }
     advance_edit_sessions(event, cx);
     advance_conflict_compare(event, cx);
+    advance_file_compare(event, cx);
     reload_panes_for_finished_plan(event, cx);
     quarantine_completed_download(event, cx);
 }
@@ -243,7 +384,9 @@ fn quarantine_completed_download(event: &TransferEvent, cx: &mut App) {
     // "open for editing" of an executable file, for no gain: the file is not
     // reachable from the local pane.
     let edits_dir = std::path::Path::new(cx.resources().app_paths.edits_dir.as_str());
-    if std::path::Path::new(path.as_str()).starts_with(edits_dir) {
+    let comparisons_dir = std::path::Path::new(cx.resources().app_paths.comparisons_dir.as_str());
+    let destination_path = std::path::Path::new(path.as_str());
+    if destination_path.starts_with(edits_dir) || destination_path.starts_with(comparisons_dir) {
         return;
     }
     cx.background_executor()
@@ -735,6 +878,112 @@ fn handle_local_edit_modified(session_id: EditSessionId, temp_path: &str, cx: &m
         .record_local_modified(session_id, &path, facts)
     {
         cx.refresh_windows();
+    }
+}
+
+fn show_status_in_owning_window(tab_id: TabId, message: String, cx: &mut App) {
+    for window in workspace_windows(cx) {
+        if let Err(error) = window.update(cx, |workspace, _window, cx| {
+            if workspace.owns_tab(tab_id) {
+                workspace.show_status(message.clone().into(), cx);
+                cx.notify();
+            }
+        }) {
+            warn!(error = %error, "could not deliver comparison status to window");
+        }
+    }
+}
+
+fn advance_file_compare(event: &TransferEvent, cx: &mut App) {
+    let (dest_path, outcome) = match event {
+        TransferEvent::Completed { transfer_id } => {
+            let Some(dest_path) = compare_destination_for_transfer(*transfer_id, cx) else {
+                return;
+            };
+            (dest_path, Ok(()))
+        }
+        TransferEvent::Failed(failure) => {
+            let Some(dest_path) = compare_destination_for_transfer(failure.transfer_id, cx) else {
+                return;
+            };
+            (
+                dest_path,
+                Err("Download of file for comparison failed.".to_string()),
+            )
+        }
+        TransferEvent::PlanFailed { plan_id, error } => {
+            let Some(dest_path) = compare_destination_for_plan(*plan_id, cx) else {
+                return;
+            };
+            (
+                dest_path,
+                Err(format!(
+                    "Could not download file for comparison: {}",
+                    error.title
+                )),
+            )
+        }
+        TransferEvent::PlanCancelled { plan_id } => {
+            let Some(dest_path) = compare_destination_for_plan(*plan_id, cx) else {
+                return;
+            };
+            (
+                dest_path,
+                Err("Comparison download was cancelled.".to_string()),
+            )
+        }
+        TransferEvent::Skipped { transfer_id } => {
+            let Some(dest_path) = compare_destination_for_transfer(*transfer_id, cx) else {
+                return;
+            };
+            (
+                dest_path,
+                Err("Comparison download was cancelled.".to_string()),
+            )
+        }
+        _ => return,
+    };
+
+    let advance = cx
+        .resources_mut()
+        .compare_sessions
+        .on_destination_finished(&dest_path, outcome);
+    match advance {
+        CompareAdvance::NotMatched | CompareAdvance::Waiting => {}
+        CompareAdvance::Failed {
+            request_id,
+            owner_tab_id,
+            message,
+            cleanup_dir,
+        } => {
+            cleanup_comparison_dir_in_background(request_id, cleanup_dir, cx);
+            show_status_in_owning_window(owner_tab_id, message, cx);
+        }
+        CompareAdvance::ReadyToLaunch {
+            request_id,
+            owner_tab_id,
+            left_path,
+            right_path,
+            cleanup_dir,
+        } => {
+            let launch_task = spawn_file_compare_launch(
+                request_id,
+                std::path::PathBuf::from(left_path.as_str()),
+                std::path::PathBuf::from(right_path.as_str()),
+                Some(cleanup_dir),
+                cx,
+            );
+            cx.spawn(async move |cx| {
+                let message = match launch_task.await {
+                    Ok(ok_message) => ok_message,
+                    Err(error_message) => error_message,
+                };
+                cx.update(|cx| {
+                    show_status_in_owning_window(owner_tab_id, message, cx);
+                });
+            })
+            .detach();
+        }
     }
 }
 
@@ -3536,6 +3785,319 @@ mod reload_tests {
             reloaded_tabs,
             vec![(tab_a, RemotePath::new("/tmp"))],
             "only Server A's tab may be reloaded; Server B ({tab_b:?}) must stay untouched"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_file_compare_download_is_not_quarantined(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        install_globals(cx, "quarantine-compare");
+        let comparisons_dir = cx.update(|cx| cx.resources().app_paths.comparisons_dir.clone());
+        let request_dir = std::path::PathBuf::from(comparisons_dir.as_str()).join("run-1/1/left");
+        let _ = std::fs::remove_dir_all(&request_dir);
+        std::fs::create_dir_all(&request_dir).expect("create comparison side dir");
+        let script = request_dir.join("deploy.sh");
+        std::fs::write(&script, b"#!/bin/sh\n").expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        let destination = LocalPath::new(script.to_string_lossy().into_owned());
+
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(71),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv/deploy.sh")),
+                destination: TransferEndpoint::Local(destination.clone()),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferCompleted {
+                    transfer_id: TransferId(71),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let status = std::process::Command::new("/usr/bin/xattr")
+            .arg("-p")
+            .arg("com.apple.quarantine")
+            .arg(destination.as_str())
+            .output()
+            .expect("query quarantine attribute");
+        assert!(
+            !status.status.success(),
+            "a file-comparison download must not be tagged with com.apple.quarantine"
+        );
+        let _ = std::fs::remove_dir_all(comparisons_dir.as_str());
+    }
+
+    #[gpui_kit::test]
+    fn dual_remote_file_compare_waits_for_both_and_launches_once_without_edit_session(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::{Mutex, OnceLock};
+
+        static LAUNCHED: OnceLock<Mutex<Vec<(std::path::PathBuf, std::path::PathBuf)>>> =
+            OnceLock::new();
+        fn recording_launcher(
+            left: &std::path::Path,
+            right: &std::path::Path,
+        ) -> std::io::Result<()> {
+            LAUNCHED
+                .get_or_init(|| Mutex::new(Vec::new()))
+                .lock()
+                .expect("lock launched pairs")
+                .push((left.to_path_buf(), right.to_path_buf()));
+            Ok(())
+        }
+        LAUNCHED
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .expect("clear launched pairs")
+            .clear();
+        let _guard = set_diff_tool_override(Some(Some("MockDiff")), Some(recording_launcher));
+
+        install_globals(cx, "dual-remote-compare");
+        let (window, _channels) = connected_window(cx);
+        let owner_tab_id = window
+            .read_with(cx, |workspace, _cx| {
+                workspace.left_tab().expect("left tab").id
+            })
+            .expect("read left tab");
+
+        let (cleanup_dir, left_dest, right_dest) = cx.update(|cx| {
+            let store = &mut cx.resources_mut().compare_sessions;
+            let request_id = store.allocate_request_id();
+            let cleanup_dir = store.request_dir(request_id);
+            let left_dest =
+                store.side_path(request_id, macsftp_core::CompareSide::Left, "app.conf");
+            let right_dest =
+                store.side_path(request_id, macsftp_core::CompareSide::Right, "app.conf");
+            assert!(store.register(
+                request_id,
+                owner_tab_id,
+                cleanup_dir.clone(),
+                left_dest.clone(),
+                right_dest.clone(),
+                vec![left_dest.clone(), right_dest.clone()],
+            ));
+            (cleanup_dir, left_dest, right_dest)
+        });
+
+        let left_path = std::path::PathBuf::from(left_dest.as_str());
+        let right_path = std::path::PathBuf::from(right_dest.as_str());
+        std::fs::create_dir_all(left_path.parent().expect("left parent")).expect("left dir");
+        std::fs::create_dir_all(right_path.parent().expect("right parent")).expect("right dir");
+        std::fs::write(&left_path, b"left=1").expect("write left snapshot");
+        std::fs::write(&right_path, b"right=2").expect("write right snapshot");
+
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(81),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv-a/app.conf")),
+                destination: TransferEndpoint::Local(left_dest.clone()),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(82),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv-b/app.conf")),
+                destination: TransferEndpoint::Local(right_dest.clone()),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+
+        // First side completes: must still wait and not launch yet.
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferCompleted {
+                    transfer_id: TransferId(81),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            LAUNCHED
+                .get()
+                .expect("launched mutex")
+                .lock()
+                .expect("lock")
+                .is_empty(),
+            "must not launch diff tool before both remote downloads finish"
+        );
+
+        // Second side completes: launches once with both paths, keeps snapshots,
+        // and never creates a RemoteEdit session.
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferCompleted {
+                    transfer_id: TransferId(82),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        let launched = LAUNCHED
+            .get()
+            .expect("launched mutex")
+            .lock()
+            .expect("lock")
+            .clone();
+        assert_eq!(launched, vec![(left_path.clone(), right_path.clone())]);
+        assert!(
+            left_path.is_file() && right_path.is_file(),
+            "snapshots must stay on disk while the external diff tool reads them"
+        );
+        cx.update(|cx| {
+            assert_eq!(
+                cx.resources().edit_sessions.sessions().count(),
+                0,
+                "file comparison must never register a remote-edit session"
+            );
+            assert_eq!(cx.resources().compare_sessions.active_count(), 0);
+        });
+        let _ = std::fs::remove_dir_all(cleanup_dir.as_str());
+    }
+
+    #[gpui_kit::test]
+    fn failed_file_compare_cleans_temp_dir_and_ignores_late_peer_completion(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn counting_launcher(
+            _left: &std::path::Path,
+            _right: &std::path::Path,
+        ) -> std::io::Result<()> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        CALLS.store(0, Ordering::SeqCst);
+        let _guard = set_diff_tool_override(Some(Some("MockDiff")), Some(counting_launcher));
+
+        install_globals(cx, "failed-remote-compare");
+        let (window, _channels) = connected_window(cx);
+        let owner_tab_id = window
+            .read_with(cx, |workspace, _cx| {
+                workspace.left_tab().expect("left tab").id
+            })
+            .expect("read left tab");
+
+        let (cleanup_dir, left_dest, right_dest) = cx.update(|cx| {
+            let store = &mut cx.resources_mut().compare_sessions;
+            let request_id = store.allocate_request_id();
+            let cleanup_dir = store.request_dir(request_id);
+            let left_dest = store.side_path(request_id, macsftp_core::CompareSide::Left, "a.txt");
+            let right_dest = store.side_path(request_id, macsftp_core::CompareSide::Right, "b.txt");
+            assert!(store.register(
+                request_id,
+                owner_tab_id,
+                cleanup_dir.clone(),
+                left_dest.clone(),
+                right_dest.clone(),
+                vec![left_dest.clone(), right_dest.clone()],
+            ));
+            (cleanup_dir, left_dest, right_dest)
+        });
+
+        let left_path = std::path::PathBuf::from(left_dest.as_str());
+        std::fs::create_dir_all(left_path.parent().expect("left parent")).expect("left dir");
+        std::fs::write(&left_path, b"partial").expect("write left snapshot");
+
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(91),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv-a/a.txt")),
+                destination: TransferEndpoint::Local(left_dest.clone()),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+        start_plan(
+            cx,
+            TransferJob {
+                id: TransferId(92),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new("/srv-b/b.txt")),
+                destination: TransferEndpoint::Local(right_dest.clone()),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            },
+        );
+
+        // First side fails with PlanFailed -> cleans up temp dir & surfaces error.
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferPlanFailed {
+                    plan_id: TransferPlanId(91),
+                    error: macsftp_core::UserFacingError::new(
+                        macsftp_core::ErrorCode::PermissionDenied,
+                        "Permission Denied",
+                        "Cannot read a.txt",
+                    ),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        assert!(
+            !std::path::Path::new(cleanup_dir.as_str()).exists(),
+            "failed comparison must remove its temporary directory"
+        );
+
+        // Late completion from the peer side must be ignored and never launch diff.
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferCompleted {
+                    transfer_id: TransferId(92),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
+
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            0,
+            "late peer completion after failure must never launch the diff tool"
         );
     }
 }

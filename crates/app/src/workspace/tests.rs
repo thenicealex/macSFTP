@@ -16796,3 +16796,373 @@ fn external_drop_filters_unsafe_paths_and_respects_overlays_and_settings(cx: &mu
     });
     assert!(channels.command_rx.try_recv().is_err());
 }
+
+#[gpui_kit::test]
+fn compare_selected_files_gates_selection_connection_and_diff_tool(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    // 1. Missing diff tool surfaces an actionable status and emits no transfer.
+    {
+        let _guard = crate::event_coordinator::set_diff_tool_override(Some(None), None);
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.compare_selected_files(window, cx);
+            assert!(
+                workspace
+                    .status_message
+                    .as_ref()
+                    .is_some_and(|line| line.message.contains("No supported diff tool")),
+                "missing diff tool must surface clear status"
+            );
+        });
+        assert!(channels.command_rx.try_recv().is_err());
+    }
+
+    // 2. With a diff tool available, Empty right pane or non-file selection is rejected.
+    let _guard = crate::event_coordinator::set_diff_tool_override(Some(Some("MockDiff")), None);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left = workspace.left_tab_mut().expect("left tab");
+        left.local_mut().expect("local").entries = vec![
+            macsftp_core::LocalEntry {
+                name: "dir".into(),
+                path: LocalPath::new("/tmp/dir"),
+                kind: FileKind::Directory,
+                size: None,
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            },
+            macsftp_core::LocalEntry {
+                name: "a.txt".into(),
+                path: LocalPath::new("/tmp/a.txt"),
+                kind: FileKind::File,
+                size: Some(12),
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+                is_hidden: false,
+            },
+        ];
+        left.selection.selected_paths = vec![EntryPath::Local(LocalPath::new("/tmp/dir"))];
+        assert!(
+            !workspace.can_compare_selected_files(),
+            "directory selection must not enable CompareSelectedFiles"
+        );
+        let left = workspace.left_tab_mut().expect("left tab");
+        left.selection.selected_paths = vec![EntryPath::Local(LocalPath::new("/tmp/a.txt"))];
+        assert!(
+            !workspace.can_compare_selected_files(),
+            "Empty opposite pane must not enable CompareSelectedFiles"
+        );
+        workspace.compare_selected_files(window, cx);
+        assert!(
+            workspace
+                .status_message
+                .as_ref()
+                .is_some_and(|line| line.message.contains("Select one file in each pane")),
+            "empty right pane must prompt to select one file in each pane"
+        );
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+
+    // 3. Disconnected remote pane on the right blocks comparison.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        assert!(!workspace.can_compare_selected_files());
+        workspace.compare_selected_files(window, cx);
+        assert!(
+            workspace
+                .status_message
+                .as_ref()
+                .is_some_and(|line| line.message.contains("Connect to the server")),
+            "disconnected remote pane must prompt to connect"
+        );
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn compare_selected_local_files_launches_diff_directly_without_transfers(cx: &mut TestAppContext) {
+    use std::sync::{Mutex, OnceLock};
+
+    static LOCAL_PAIR: OnceLock<Mutex<Vec<(std::path::PathBuf, std::path::PathBuf)>>> =
+        OnceLock::new();
+    fn recording_launcher(left: &std::path::Path, right: &std::path::Path) -> std::io::Result<()> {
+        LOCAL_PAIR
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .expect("lock local pair")
+            .push((left.to_path_buf(), right.to_path_buf()));
+        Ok(())
+    }
+    LOCAL_PAIR
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .expect("clear local pair")
+        .clear();
+    let _guard = crate::event_coordinator::set_diff_tool_override(
+        Some(Some("MockDiff")),
+        Some(recording_launcher),
+    );
+
+    let dir = unique_temp_dir("compare-local-pair");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let file_a = dir.join("left.txt");
+    let file_b = dir.join("right.txt");
+    std::fs::write(&file_a, b"alpha").expect("write left");
+    std::fs::write(&file_b, b"beta").expect("write right");
+    let left_local = LocalPath::new(file_a.to_string_lossy().into_owned());
+    let right_local = LocalPath::new(file_b.to_string_lossy().into_owned());
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let left = workspace.left_tab_mut().expect("left tab");
+        left.local_mut().expect("local").entries = vec![macsftp_core::LocalEntry {
+            name: "left.txt".into(),
+            path: left_local.clone(),
+            kind: FileKind::File,
+            size: Some(5),
+            permissions: None,
+            modified_at: None,
+            link_target: None,
+            is_hidden: false,
+        }];
+        left.selection.selected_paths = vec![EntryPath::Local(left_local.clone())];
+
+        let right = workspace.right_tab_mut().expect("right tab");
+        right.switch_to_local(
+            "Right",
+            Some(LocalPath::new(dir.to_string_lossy().as_ref())),
+            false,
+        );
+        right.local_mut().expect("right local").entries = vec![macsftp_core::LocalEntry {
+            name: "right.txt".into(),
+            path: right_local.clone(),
+            kind: FileKind::File,
+            size: Some(4),
+            permissions: None,
+            modified_at: None,
+            link_target: None,
+            is_hidden: false,
+        }];
+        right.selection.selected_paths = vec![EntryPath::Local(right_local.clone())];
+        assert!(workspace.can_compare_selected_files());
+        assert!(workspace.palette_context().can_compare_selected_files);
+        cx.notify();
+    });
+
+    cx.dispatch_action(crate::app_actions::CompareSelectedFiles);
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "Local-to-Local comparison must not issue any StartTransfer command"
+    );
+    let launched = LOCAL_PAIR
+        .get()
+        .expect("launched mutex")
+        .lock()
+        .expect("lock")
+        .clone();
+    assert_eq!(launched, vec![(file_a, file_b)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[gpui_kit::test]
+fn compare_selected_remote_files_isolates_identical_names_into_left_and_right_dirs(
+    cx: &mut TestAppContext,
+) {
+    let _guard = crate::event_coordinator::set_diff_tool_override(Some(Some("MockDiff")), None);
+    let (workspace, mut cx, channels) = init_workspace(cx);
+
+    let mut left_settings = test_settings();
+    left_settings.host = "left.example.com".to_string();
+    let mut right_settings = test_settings();
+    right_settings.host = "right.example.com".to_string();
+
+    let (left_id, right_id) = workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        let right_id = workspace.right_tab().expect("right").id;
+        workspace.connect_tab_with(left_id, left_settings, Some(ProfileId(1)), window, cx);
+        workspace.connect_tab_with(right_id, right_settings, Some(ProfileId(2)), window, cx);
+        (left_id, right_id)
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        for (tab_id, session_id, path) in [
+            (left_id, SessionId(1), "/etc/nginx/nginx.conf"),
+            (right_id, SessionId(2), "/etc/nginx/nginx.conf"),
+        ] {
+            workspace.handle_window_event(
+                WindowEvent::TabConnected(RemoteScoped::new(
+                    RemoteEventScope::new(tab_id, session_id, 1),
+                    TabConnected {
+                        remote_root: RemotePath::new("/etc/nginx"),
+                    },
+                )),
+                window,
+                cx,
+            );
+            let tab = workspace.state.find_tab_mut(tab_id).expect("tab");
+            tab.remote_mut().expect("remote").pane.entries = vec![RemoteEntry {
+                name: "nginx.conf".into(),
+                path: RemotePath::new(path),
+                kind: FileKind::File,
+                size: Some(256),
+                permissions: None,
+                modified_at: None,
+                link_target: None,
+            }];
+            tab.selection.selected_paths = vec![EntryPath::Remote(RemotePath::new(path))];
+        }
+        assert!(workspace.can_compare_selected_files());
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    cx.dispatch_action(crate::app_actions::CompareSelectedFiles);
+    cx.run_until_parked();
+
+    let first = channels
+        .command_rx
+        .try_recv()
+        .expect("first remote comparison download");
+    let second = channels
+        .command_rx
+        .try_recv()
+        .expect("second remote comparison download");
+    assert!(channels.command_rx.try_recv().is_err());
+
+    let extract_dest = |cmd: AppCommand| match cmd {
+        AppCommand::StartTransfer(transfer) => {
+            assert_eq!(transfer.direction, TransferDirection::Download);
+            match transfer.destination {
+                TransferEndpoint::Local(path) => path,
+                other => panic!("expected Local destination, got {other:?}"),
+            }
+        }
+        other => panic!("expected StartTransfer, got {other:?}"),
+    };
+    let dest_left = extract_dest(first);
+    let dest_right = extract_dest(second);
+    assert!(
+        dest_left.as_str().ends_with("/left/nginx.conf"),
+        "left download must land under /left/nginx.conf, got {}",
+        dest_left.as_str()
+    );
+    assert!(
+        dest_right.as_str().ends_with("/right/nginx.conf"),
+        "right download must land under /right/nginx.conf, got {}",
+        dest_right.as_str()
+    );
+    assert_ne!(dest_left, dest_right);
+}
+
+#[gpui_kit::test]
+fn compare_large_remote_file_prompts_modal_and_handles_cancel_confirm_and_tab_clear(
+    cx: &mut TestAppContext,
+) {
+    let _guard = crate::event_coordinator::set_diff_tool_override(Some(Some("MockDiff")), None);
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left = workspace.left_tab_mut().expect("left");
+        left.local_mut().expect("local").entries = vec![macsftp_core::LocalEntry {
+            name: "baseline.bin".into(),
+            path: LocalPath::new("/tmp/baseline.bin"),
+            kind: FileKind::File,
+            size: Some(1024),
+            permissions: None,
+            modified_at: None,
+            link_target: None,
+            is_hidden: false,
+        }];
+        left.selection.selected_paths = vec![EntryPath::Local(LocalPath::new("/tmp/baseline.bin"))];
+        connect_right_with(workspace, test_settings(), None, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
+    let huge_size = crate::workspace::remote_edit::EDIT_SIZE_WARN_THRESHOLD + 1;
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope,
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+        let right = workspace.right_tab_mut().expect("right");
+        right.remote_mut().expect("remote").pane.entries = vec![RemoteEntry {
+            name: "dump.bin".into(),
+            path: RemotePath::new(format!("{TEST_REMOTE_ROOT}/dump.bin")),
+            kind: FileKind::File,
+            size: Some(huge_size),
+            permissions: None,
+            modified_at: None,
+            link_target: None,
+        }];
+        right.selection.selected_paths = vec![EntryPath::Remote(RemotePath::new(format!(
+            "{TEST_REMOTE_ROOT}/dump.bin"
+        )))];
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. Triggering CompareSelectedFiles opens LargeCompareConfirm without downloading yet.
+    cx.dispatch_action(crate::app_actions::CompareSelectedFiles);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::LargeCompareConfirm)
+        );
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "large comparison must wait for user confirmation"
+    );
+
+    // 2. Escape (CancelActiveModal) dismisses the modal without downloading.
+    cx.dispatch_action(CancelActiveModal);
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+    assert!(channels.command_rx.try_recv().is_err());
+
+    // 3. Re-opening and clearing overlays for the remote tab drops the pending modal.
+    cx.dispatch_action(crate::app_actions::CompareSelectedFiles);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        assert!(workspace.clear_overlays_for_tab(DEFAULT_REMOTE_TAB_ID, cx));
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+
+    // 4. Re-opening and confirming dispatches the remote download.
+    cx.dispatch_action(crate::app_actions::CompareSelectedFiles);
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.confirm_large_compare(cx);
+        assert_eq!(workspace.top_overlay(cx), None);
+    });
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("confirming large compare must enqueue download")
+    {
+        AppCommand::StartTransfer(transfer) => {
+            assert_eq!(transfer.direction, TransferDirection::Download);
+        }
+        other => panic!("expected StartTransfer, got {other:?}"),
+    }
+}
