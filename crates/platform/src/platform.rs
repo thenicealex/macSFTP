@@ -499,47 +499,53 @@ pub fn build_open_command(temp: &LocalPath, editor: Option<&str>) -> std::proces
     cmd
 }
 
-fn spawn_and_reap_editor(mut command: std::process::Command) -> std::io::Result<()> {
+fn spawn_and_reap_editor(
+    mut command: std::process::Command,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     let (spawn_tx, spawn_rx) = std::sync::mpsc::sync_channel(1);
-    let (reaped_tx, reaped_rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("macsftp-editor-reaper".into())
-        .spawn(move || {
-            let mut child = match command.spawn() {
-                Ok(child) => {
-                    if let Err(error) = spawn_tx.send(Ok(())) {
-                        tracing::warn!(%error, "editor launch result receiver was dropped");
-                    }
-                    child
+        .spawn(move || match command.spawn() {
+            Ok(mut child) => {
+                if let Err(error) = spawn_tx.send(Ok(())) {
+                    tracing::warn!(%error, "editor launch result receiver was dropped");
                 }
-                Err(error) => {
-                    if let Err(send_error) = spawn_tx.send(Err(error)) {
-                        tracing::warn!(%send_error, "editor launch result receiver was dropped");
+                match child.wait() {
+                    Ok(status) if status.success() => {}
+                    Ok(status) => {
+                        tracing::warn!(%status, "editor open process exited unsuccessfully")
                     }
-                    return;
+                    Err(error) => tracing::warn!(%error, "editor open process could not be reaped"),
                 }
-            };
-            let result = child.wait();
-            match &result {
-                Ok(status) if status.success() => {}
-                Ok(status) => tracing::warn!(%status, "editor open process exited unsuccessfully"),
-                Err(error) => tracing::warn!(%error, "editor open process could not be reaped"),
             }
-            if let Err(error) = reaped_tx.send(result.map(|_| ())) {
-                tracing::warn!(%error, "editor reap result receiver was dropped");
+            Err(error) => {
+                if let Err(send_error) = spawn_tx.send(Err(error)) {
+                    tracing::warn!(%send_error, "editor launch result receiver was dropped");
+                }
             }
         })?;
-    spawn_rx.recv().map_err(|error| {
-        std::io::Error::other(format!("editor launch worker stopped: {error}"))
-    })??;
-    reaped_rx
-        .recv()
-        .map_err(|error| std::io::Error::other(format!("editor reaper worker stopped: {error}")))?
+    match spawn_rx.recv() {
+        Ok(Ok(())) => Ok(worker),
+        Ok(Err(error)) => {
+            if worker.join().is_err() {
+                tracing::warn!("editor reaper worker panicked after launch failure");
+            }
+            Err(error)
+        }
+        Err(error) => {
+            if worker.join().is_err() {
+                tracing::warn!("editor reaper worker panicked before launch acknowledgment");
+            }
+            Err(std::io::Error::other(format!(
+                "editor launch worker stopped: {error}"
+            )))
+        }
+    }
 }
 
 /// Open a temporary file for editing and reap the `/usr/bin/open` process off the UI thread.
 pub fn open_in_editor(temp: &LocalPath, editor: Option<&str>) -> std::io::Result<()> {
-    spawn_and_reap_editor(build_open_command(temp, editor))
+    spawn_and_reap_editor(build_open_command(temp, editor)).map(drop)
 }
 
 /// External diff tools supported for visual conflict resolution.
@@ -928,7 +934,7 @@ mod tests {
         std::fs::create_dir_all(&directory)
             .expect("test temp directory should be created for editor reaper files");
         let script_path = directory.join("fake-open.sh");
-        let script = "#!/bin/sh\n/bin/sleep 0.05\n: > \"$MACSFTP_REAPER_MARKER\"\n".to_owned();
+        let script = "#!/bin/sh\n/bin/sleep 0.5\n: > \"$MACSFTP_REAPER_MARKER\"\n".to_owned();
         std::fs::write(&script_path, script).expect("fake open command should be written");
         let mut permissions = std::fs::metadata(&script_path)
             .expect("fake open metadata should be readable")
@@ -940,10 +946,25 @@ mod tests {
         let mut command = std::process::Command::new(&script_path);
         let marker_path = directory.join("worker-finished");
         command.env("MACSFTP_REAPER_MARKER", &marker_path);
-        spawn_and_reap_editor(command).expect("worker should wait for and reap the launched child");
-        assert!(marker_path.exists(), "worker test marker should exist");
-        std::fs::remove_dir_all(&directory)
-            .expect("test temp directory should be removed after assertions");
+        let start = std::time::Instant::now();
+        let worker =
+            spawn_and_reap_editor(command).expect("worker should report successful child spawn");
+        let returned_after = start.elapsed();
+        assert!(
+            returned_after < std::time::Duration::from_millis(400),
+            "open helper must return before the slow child exits; returned after {returned_after:?}"
+        );
+        assert!(
+            !marker_path.exists(),
+            "slow child should not have completed when open helper returns"
+        );
+        worker
+            .join()
+            .expect("one-shot reaper worker should exit after waiting for child");
+        assert!(
+            marker_path.exists(),
+            "child should complete before worker exits"
+        );
     }
 
     #[test]
