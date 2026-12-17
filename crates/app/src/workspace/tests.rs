@@ -3149,6 +3149,25 @@ fn full_command_channel_does_not_fake_cancel_connect(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn new_transfer_conflict_resets_apply_to_all(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let prompt = TransferConflictPrompt {
+        request_id: ConflictRequestId(70),
+        plan_id: TransferPlanId(30),
+        transfer_id: TransferId(90),
+        source: TransferEndpoint::Local(LocalPath::new("/tmp/source.txt")),
+        destination: TransferEndpoint::Remote(RemotePath::new("/srv/existing.txt")),
+        source_size: None,
+        source_modified_at: None,
+    };
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.modal_inputs.conflict_apply_to_all = true;
+        workspace.present_transfer_conflict(prompt, window, cx);
+        assert!(!workspace.modal_inputs.conflict_apply_to_all);
+    });
+}
+
+#[gpui_kit::test]
 fn custom_conflict_rename_validates_and_sends_plan_scoped_decision(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     let prompt = TransferConflictPrompt {
@@ -8656,6 +8675,53 @@ fn temp_local_fixture(label: &str) -> (std::path::PathBuf, LocalPath) {
         dir.clone(),
         LocalPath::new(dir.to_string_lossy().into_owned()),
     )
+}
+
+#[gpui_kit::test]
+fn upload_pasted_directory_after_source_pane_navigates_uses_directory_root(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let (fixture, base) = temp_local_fixture("upload-navigated-source");
+    let source = fixture.join("bundle");
+    std::fs::create_dir_all(&source).expect("source directory fixture");
+    let source_path = LocalPath::new(source.to_string_lossy().into_owned());
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        set_left_local_path(workspace, base, window, cx);
+        connect_right_with(workspace, test_settings(), None, window, cx);
+        let right_id = workspace.right_tab().expect("right tab").id;
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                RemoteEventScope::new(right_id, SessionId(1), 1),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+        workspace.state.focused_slot = PaneSlot::Left;
+        workspace.begin_upload_between(
+            DEFAULT_LOCAL_TAB_ID,
+            right_id,
+            vec![source_path.clone()],
+            cx,
+        );
+    });
+    let command = std::iter::from_fn(|| channels.command_rx.try_recv().ok())
+        .find_map(|command| match command {
+            AppCommand::StartTransfer(command) => Some(command),
+            _ => None,
+        })
+        .expect("upload command");
+    assert_eq!(
+        command.destination,
+        TransferEndpoint::Remote(RemotePath::new(TEST_REMOTE_ROOT))
+    );
+    assert!(
+        matches!(command.sources.as_slice(), [TransferEndpoint::Local(path)] if path == &source_path)
+    );
+    let _result = std::fs::remove_dir_all(fixture);
 }
 
 #[gpui_kit::test]

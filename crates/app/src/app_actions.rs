@@ -179,6 +179,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-m", MinimizeWindow, Some("Workspace")),
         KeyBinding::new("escape", CancelActiveModal, Some("HostKeyModal")),
         KeyBinding::new("escape", CancelActiveModal, Some("TransferConflictModal")),
+        KeyBinding::new("escape", CancelActiveModal, Some("EditConflictModal")),
         KeyBinding::new("escape", CancelActiveModal, Some("DeleteConfirmModal")),
         KeyBinding::new(
             "escape",
@@ -208,6 +209,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
 #[action(namespace = macsftp, no_json)]
 pub(crate) struct ConnectRecent {
     pub(crate) id: u64,
+    pub(crate) slot: PaneSlot,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, gpui_kit::Action)]

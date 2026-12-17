@@ -272,6 +272,8 @@ impl ConnectForm {
 
 impl crate::workspace::Workspace {
     pub(crate) fn prepare_connect_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let profile_picker_is_top = self.top_overlay(cx)
+            == Some(crate::workspace::modals::OverlayKind::ConnectProfilePicker);
         let Some(form) = self.connect_form_ui.form.as_mut() else {
             return;
         };
@@ -377,8 +379,8 @@ impl crate::workspace::Workspace {
             });
             input.sync(&value, window, cx);
         }
-        if fresh || form.profile_picker_open || self.connect_form_ui.focus.is_focused(window) {
-            let field = if form.profile_picker_open {
+        if fresh || self.connect_form_ui.focus.is_focused(window) {
+            let field = if profile_picker_is_top {
                 ConnectField::ProfileFilter
             } else {
                 form.focused_field

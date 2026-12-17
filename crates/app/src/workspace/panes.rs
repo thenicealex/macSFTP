@@ -498,6 +498,9 @@ impl crate::workspace::Workspace {
                         let (path, size, modified_at) =
                             (entry.path.clone(), entry.size, entry.modified_at);
                         self.begin_edit_for_tab(tab_id, path, size, modified_at, cx);
+                        if self.modal_inputs.large_edit_confirm.is_some() {
+                            window.focus(&self.modal_focus, cx);
+                        }
                     }
                 }
             }

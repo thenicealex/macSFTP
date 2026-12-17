@@ -554,6 +554,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
         let open = self.modal_inputs.large_edit_confirm.is_some();
+        if open && !self.modal_focus.is_focused(window) {
+            window.focus(&self.modal_focus, cx);
+        }
         let fade = OverlayFade::sample("large-edit", open, window, cx);
         let size = self.modal_inputs.large_edit_confirm.as_ref()?.size;
         let theme = cx.theme().clone();

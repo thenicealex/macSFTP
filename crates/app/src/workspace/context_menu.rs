@@ -479,7 +479,13 @@ impl Workspace {
     ) {
         self.context_menu_request_id = self.context_menu_request_id.wrapping_add(1);
         let menu = NativeMenu::new()
-            .menu("Connect", Box::new(ConnectRecent { id: recent_id }))
+            .menu(
+                "Connect",
+                Box::new(ConnectRecent {
+                    id: recent_id,
+                    slot: self.state.focused_slot,
+                }),
+            )
             .menu(
                 "Copy user@host:port",
                 Box::new(CopyRecentEndpoint { id: recent_id }),

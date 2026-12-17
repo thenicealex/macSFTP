@@ -1743,9 +1743,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(target_tab_id) = self.state.pane(self.state.focused_slot).active_tab_id() else {
+        self.open_recent_connection_in_slot(recent_id, self.state.focused_slot, window, cx);
+    }
+
+    pub(crate) fn open_recent_connection_in_slot(
+        &mut self,
+        recent_id: u64,
+        slot: PaneSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_tab_id) = self.state.pane(slot).active_tab_id() else {
             return;
         };
+        self.state.focused_slot = slot;
         self.open_recent_connection_for_tab(target_tab_id, recent_id, window, cx);
     }
 
@@ -2121,7 +2132,7 @@ impl Render for Workspace {
             ))
             .on_action(
                 cx.listener(|workspace, action: &ConnectRecent, window, cx| {
-                    workspace.open_recent_connection(action.id, window, cx);
+                    workspace.open_recent_connection_in_slot(action.id, action.slot, window, cx);
                 }),
             )
             .on_action(
@@ -2276,9 +2287,10 @@ impl Render for Workspace {
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|workspace, _: &ShowAbout, _window, cx| {
+            .on_action(cx.listener(|workspace, _: &ShowAbout, window, cx| {
                 if workspace.can_switch_surface(cx) {
                     workspace.modal_inputs.about_open = true;
+                    window.focus(&workspace.modal_focus, cx);
                     cx.notify();
                 }
             }))

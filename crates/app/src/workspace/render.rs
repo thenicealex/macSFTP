@@ -1249,6 +1249,9 @@ impl crate::workspace::Workspace {
                                                                       event: &gpui_kit::MouseUpEvent,
                                                                       window,
                                                                       cx| {
+                                                                    cx.stop_propagation();
+                                                                    workspace.state.focused_slot = slot;
+                                                                    workspace.focus_pane(slot, window, cx);
                                                                     workspace
                                                                         .show_recent_context_menu(
                                                                             id,
@@ -2043,6 +2046,7 @@ impl crate::workspace::Workspace {
                 .p(px(16.0))
                 .bg(theme.scrim())
                 .opacity(fade.opacity())
+                .track_focus(&self.modal_focus)
                 .child(
                     div()
                         .w_full()

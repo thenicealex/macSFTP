@@ -232,12 +232,16 @@ impl crate::workspace::Workspace {
         }
 
         let source_is_dir = sources.len() == 1
-            && local_tab.local().is_some_and(|local| {
-                local
-                    .entries
-                    .iter()
-                    .any(|entry| entry.path == sources[0] && entry.kind == FileKind::Directory)
-            });
+            && local_tab
+                .local()
+                .and_then(|local| local.entries.iter().find(|entry| entry.path == sources[0]))
+                .map(|entry| entry.kind == FileKind::Directory)
+                .or_else(|| {
+                    std::fs::symlink_metadata(sources[0].as_str())
+                        .ok()
+                        .map(|metadata| metadata.file_type().is_dir())
+                })
+                .unwrap_or(false);
         let destination = if sources.len() == 1 && !source_is_dir {
             match append_remote_name(&remote_directory, &sources[0]) {
                 Some(path) => path,

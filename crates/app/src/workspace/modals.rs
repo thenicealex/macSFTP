@@ -438,6 +438,7 @@ impl crate::workspace::Workspace {
             .modals
             .active
             .push(ModalRequest::TransferConflict(prompt));
+        self.modal_inputs.conflict_apply_to_all = false;
         self.modal_inputs.conflict_rename.set_value(default_rename);
         self.modal_inputs.conflict_rename_error = None;
         self.modal_inputs.conflict_rename_expanded = false;
