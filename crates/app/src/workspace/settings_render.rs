@@ -244,6 +244,11 @@ impl crate::workspace::Workspace {
             .config()
             .transfer_exclude_patterns
             .clone();
+        let transfer_notifications_enabled = cx
+            .resources()
+            .config
+            .config()
+            .transfer_notifications_enabled;
 
         let appearance_tile = |id: &'static str,
                                label: &'static str,
@@ -293,7 +298,9 @@ impl crate::workspace::Workspace {
         let on_preserve_mtime =
             settings_toggle_handler(weak.clone(), Workspace::set_metadata_preserve_mtime);
         let on_preserve_permissions =
-            settings_toggle_handler(weak, Workspace::set_metadata_preserve_permissions);
+            settings_toggle_handler(weak.clone(), Workspace::set_metadata_preserve_permissions);
+        let on_transfer_notifications =
+            settings_toggle_handler(weak, Workspace::set_transfer_notifications_enabled);
 
         let form = settings_page_shell(
             &self.workspace_focus,
@@ -408,6 +415,15 @@ impl crate::workspace::Workspace {
                             None,
                             preserve_permissions,
                             on_preserve_permissions,
+                            &theme,
+                        ),
+                        settings_inset_divider(&theme),
+                        settings_switch_row(
+                            "settings-transfer-notifications",
+                            "Notify on background transfers",
+                            Some("Show macOS notifications when transfers finish, fail, or need attention while no window is active."),
+                            transfer_notifications_enabled,
+                            on_transfer_notifications,
                             &theme,
                         ),
                         settings_inset_divider(&theme),
@@ -620,6 +636,16 @@ impl crate::workspace::Workspace {
     ) {
         self.update_config_setting("metadata preserve_permissions", cx, |config| {
             config.set_metadata_preserve_permissions(preserve_permissions)
+        });
+    }
+
+    pub(crate) fn set_transfer_notifications_enabled(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_config_setting("transfer_notifications_enabled", cx, |config| {
+            config.set_transfer_notifications_enabled(enabled)
         });
     }
 

@@ -774,6 +774,81 @@ pub fn open_in_editor(temp: &LocalPath, editor: Option<&str>) -> std::io::Result
     spawn_and_reap_editor(build_open_command(temp, editor)).map(drop)
 }
 
+/// Sanitize text passed to a macOS system notification: strip control and Bidi
+/// override characters, collapse whitespace/newlines, and truncate on char bounds.
+pub fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = String::with_capacity(raw.len().min(max_chars));
+    let mut last_was_space = false;
+    for ch in raw.chars() {
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            if !last_was_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        if is_bidi_or_control(ch) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_was_space && !cleaned.is_empty() {
+                cleaned.push(' ');
+                last_was_space = true;
+            }
+            continue;
+        }
+        cleaned.push(ch);
+        last_was_space = false;
+        if cleaned.chars().count() >= max_chars {
+            break;
+        }
+    }
+    cleaned.trim().to_string()
+}
+
+/// Build an `/usr/bin/osascript` command that displays a macOS notification by
+/// passing sanitized title and body strictly as `argv` parameters (never
+/// string-interpolated into AppleScript source).
+pub(crate) fn build_notification_command(title: &str, body: &str) -> std::process::Command {
+    let safe_title = sanitize_notification_text(title, 120);
+    let safe_body = sanitize_notification_text(body, 240);
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    cmd.args([
+        "-e",
+        "on run argv",
+        "-e",
+        "display notification (item 2 of argv) with title (item 1 of argv)",
+        "-e",
+        "end run",
+        "--",
+        &safe_title,
+        &safe_body,
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+    cmd
+}
+
+/// Deliver a macOS system notification via `/usr/bin/osascript` using safe `argv`
+/// passing. Intended to be called from a background executor thread.
+#[cfg(target_os = "macos")]
+pub fn send_system_notification(title: &str, body: &str) -> std::io::Result<()> {
+    let status = build_notification_command(title, body).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "osascript notification exited with status {status}"
+        )))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn send_system_notification(_title: &str, _body: &str) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Open a file in macOS Quick Look via `/usr/bin/qlmanage -p` without blocking
 /// the UI thread or leaving a zombie process.
 pub fn launch_quick_look(path: &std::path::Path) -> std::io::Result<()> {
@@ -1993,5 +2068,32 @@ mod tests {
             "a document is not quarantined: it has nothing to launch"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_command_passes_sanitized_argv_without_interpolation() {
+        let cmd = super::build_notification_command(
+            "-Upload\u{202E} Complete\n",
+            "\"quoted\" \t 3 items\x00 finished",
+        );
+        assert_eq!(cmd.get_program(), "/usr/bin/osascript");
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                "-Upload Complete",
+                "\"quoted\" 3 items finished",
+            ]
+        );
     }
 }

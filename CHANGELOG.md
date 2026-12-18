@@ -18,6 +18,9 @@ based on Keep a Changelog, and releases use semantic versioning.
 - **Remote & Local Permissions (`Permissions…`, `⌘⇧I`)**:
   - Added POSIX 9-bit `chmod` support (`000`–`777`, accepting `755` or `0755`) for both remote SFTP and local panes via the File menu, Command Palette, file context menus, and `⌘⇧I`.
   - Added a permissions modal (`ChmodModal`) with live two-way sync between the 3×3 Owner/Group/Others R/W/X matrix and octal input, plus an optional recursive toggle for directories that iterates safely without following symlinks and guards against modifying root `/`.
+- **Background Transfer macOS System Notifications**:
+  - Added zero-`unsafe` macOS system notifications via `/usr/bin/osascript` with strict `on run argv` parameter passing (no AppleScript string interpolation, sanitized control/Bidi characters, executed off the UI thread) for transfer plan completions, failures, and conflict prompts when no macSFTP window is active.
+  - Added a **Notify on background transfers** toggle in `Settings → General → Transfers` (`transfer_notifications_enabled` in `config.json`, enabled by default), emitting one redacted summary per user-initiated plan while skipping internal edit/compare/preview downloads.
 - **Transfer Exclusion Rules**:
   - Added configurable folder-transfer exclusion patterns in `Settings → General → Transfers` (persisted in `config.json` as `transfer_exclude_patterns`, empty by default with one-click presets such as `.DS_Store`, `node_modules/`, `.git/`, `target/`, `__pycache__/`, `*.log`, and `*.tmp`).
   - Matching uses linear-time case-insensitive `*`/`?` glob syntax (trailing `/` restricts to directories) and prunes excluded subtrees during recursive planning across uploads, downloads, local copies, and remote relays, while leaving explicitly selected top-level items and internal edit/compare/preview transfers unaffected.

@@ -6,7 +6,7 @@ use macsftp_core::{
     EditTransferFinished, LocalFileFacts, LocalPath, PreviewAdvance, PreviewRequestId,
     ProcessEvent, RemotePath, RemoteSnapshot, RoutedEvent, TabId, Timestamp,
     TransferConflictPrompt, TransferDirection, TransferEndpoint, TransferEvent, TransferId,
-    TransferPlanId, WindowEvent,
+    TransferPlanId, TransferPlanState, WindowEvent,
 };
 use macsftp_sftp::EventReceiver;
 use tracing::warn;
@@ -438,6 +438,73 @@ fn dispatch_window_event(event: WindowEvent, cx: &mut App) {
     }
 }
 
+#[cfg(test)]
+pub(crate) type NotificationSender = fn(&str, &str);
+
+#[cfg(test)]
+thread_local! {
+    static NOTIFICATION_SENDER: std::cell::Cell<Option<NotificationSender>> =
+        const { std::cell::Cell::new(None) };
+    static NOTIFICATION_BACKGROUND_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct NotificationTestGuard {
+    previous_sender: Option<NotificationSender>,
+    previous_background: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for NotificationTestGuard {
+    fn drop(&mut self) {
+        NOTIFICATION_SENDER.with(|cell| cell.set(self.previous_sender));
+        NOTIFICATION_BACKGROUND_OVERRIDE.with(|cell| cell.set(self.previous_background));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_notification_test_hooks(
+    sender: Option<NotificationSender>,
+    background_override: Option<bool>,
+) -> NotificationTestGuard {
+    let previous_sender = NOTIFICATION_SENDER.with(|cell| cell.replace(sender));
+    let previous_background =
+        NOTIFICATION_BACKGROUND_OVERRIDE.with(|cell| cell.replace(background_override));
+    NotificationTestGuard {
+        previous_sender,
+        previous_background,
+    }
+}
+
+fn is_app_in_background_for_notifications(cx: &App) -> bool {
+    #[cfg(test)]
+    if let Some(override_bg) = NOTIFICATION_BACKGROUND_OVERRIDE.with(|cell| cell.get()) {
+        return override_bg;
+    }
+    cx.active_window().is_none()
+}
+
+fn deliver_system_notification(title: String, body: String, cx: &App) {
+    #[cfg(test)]
+    {
+        if let Some(sender) = NOTIFICATION_SENDER.with(|cell| cell.get()) {
+            sender(&title, &body);
+        }
+        let _ = cx;
+    }
+    #[cfg(not(test))]
+    {
+        cx.background_executor()
+            .spawn(async move {
+                if let Err(error) = macsftp_platform::send_system_notification(&title, &body) {
+                    warn!(error = %error, "could not deliver macOS system notification");
+                }
+            })
+            .detach();
+    }
+}
+
 fn dispatch_transfer_event(event: &TransferEvent, cx: &mut App) {
     cx.apply_transfer_event(event, Timestamp(std::time::SystemTime::now()));
     if matches!(event, TransferEvent::Conflict(_)) {
@@ -448,7 +515,105 @@ fn dispatch_transfer_event(event: &TransferEvent, cx: &mut App) {
     advance_file_compare(event, cx);
     advance_file_preview(event, cx);
     reload_panes_for_finished_plan(event, cx);
+    notify_for_transfer_event(event, cx);
     quarantine_completed_download(event, cx);
+}
+
+fn is_internal_temp_endpoint(endpoint: &TransferEndpoint, cx: &App) -> bool {
+    let TransferEndpoint::Local(local_path) = endpoint else {
+        return false;
+    };
+    let path = std::path::Path::new(local_path.as_str());
+    let paths = &cx.resources().app_paths;
+    path.starts_with(paths.edits_dir.as_str())
+        || path.starts_with(paths.comparisons_dir.as_str())
+        || path.starts_with(paths.previews_dir.as_str())
+}
+
+/// Emit a redacted macOS system notification when a user-initiated transfer plan
+/// completes, fails, or hits a conflict while no macSFTP window is active.
+fn notify_for_transfer_event(event: &TransferEvent, cx: &App) {
+    if !cx
+        .resources()
+        .config
+        .config()
+        .transfer_notifications_enabled
+    {
+        return;
+    }
+    if !is_app_in_background_for_notifications(cx) {
+        return;
+    }
+
+    if matches!(event, TransferEvent::Conflict(_)) {
+        deliver_system_notification(
+            "Transfer Needs Attention".to_string(),
+            "A file conflict needs your choice in macSFTP.".to_string(),
+            cx,
+        );
+        return;
+    }
+
+    let plan_id = match event {
+        TransferEvent::Completed { .. }
+        | TransferEvent::Skipped { .. }
+        | TransferEvent::Failed(_) => {
+            let Some(plan_id) = cx.transfers().just_finished_plan else {
+                return;
+            };
+            plan_id
+        }
+        TransferEvent::PlanFailed { plan_id, .. } => *plan_id,
+        _ => return,
+    };
+
+    let Some(plan) = cx.transfers().find_plan(plan_id) else {
+        return;
+    };
+    if is_internal_temp_endpoint(&plan.destination_root, cx)
+        || is_internal_temp_endpoint(&plan.source_root, cx)
+    {
+        return;
+    }
+
+    let direction = cx
+        .transfers()
+        .find_job(plan.root_job_id)
+        .or_else(|| {
+            plan.child_jobs
+                .first()
+                .and_then(|id| cx.transfers().find_job(*id))
+        })
+        .map(|job| job.direction);
+    let direction_label = match direction {
+        Some(TransferDirection::Upload) => "Upload",
+        Some(TransferDirection::Download) => "Download",
+        Some(TransferDirection::LocalCopy) => "Copy",
+        Some(TransferDirection::RemoteTransfer) | None => "Transfer",
+    };
+
+    match &plan.state {
+        TransferPlanState::Completed => {
+            let count = plan.planned_count.max(plan.child_jobs.len()).max(1);
+            let item_word = if count == 1 { "item" } else { "items" };
+            deliver_system_notification(
+                format!("{direction_label} Complete"),
+                format!("{count} {item_word} finished."),
+                cx,
+            );
+        }
+        TransferPlanState::Failed { .. } => {
+            deliver_system_notification(
+                format!("{direction_label} Failed"),
+                "One or more transfers failed. Open macSFTP for details.".to_string(),
+                cx,
+            );
+        }
+        TransferPlanState::Queued
+        | TransferPlanState::Planning
+        | TransferPlanState::Paused
+        | TransferPlanState::Cancelled => {}
+    }
 }
 
 /// Feed one event through the same routing path as production. Tests use this
@@ -4558,5 +4723,260 @@ mod reload_tests {
             !std::path::Path::new(cleanup_dir.as_str()).exists(),
             "failed preview must remove its temporary directory"
         );
+    }
+
+    #[gpui_kit::test]
+    fn background_transfer_notifications_fire_for_plan_complete_fail_and_conflict(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static CAPTURED: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+        }
+        fn record(title: &str, body: &str) {
+            CAPTURED.with(|list| {
+                list.borrow_mut()
+                    .push((title.to_string(), body.to_string()))
+            });
+        }
+        CAPTURED.with(|list| list.borrow_mut().clear());
+
+        install_globals(cx, "bg-notifications");
+
+        // 1. Background + enabled: plan completion emits once with redacted text.
+        {
+            let _guard = super::set_notification_test_hooks(Some(record), Some(true));
+            let plan_id = TransferPlanId(501);
+            let root_id = TransferId(501);
+            let child_a = TransferId(502);
+            let child_b = TransferId(503);
+            let root_job = TransferJob {
+                id: root_id,
+                direction: TransferDirection::Upload,
+                source: TransferEndpoint::Local(LocalPath::new("/Users/secret/project")),
+                destination: TransferEndpoint::Remote(RemotePath::new("/srv/secret/project")),
+                state: TransferState::Planning,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::OverwriteAll,
+                warnings: Vec::new(),
+                created_at: Timestamp::from_secs_since_epoch(1),
+            };
+            let job_a = TransferJob {
+                id: child_a,
+                state: TransferState::Queued,
+                ..root_job.clone()
+            };
+            let job_b = TransferJob {
+                id: child_b,
+                state: TransferState::Queued,
+                ..root_job.clone()
+            };
+            cx.update(|cx| {
+                dispatch_event(
+                    AppEvent::TransferPlanStarted(Box::new(TransferPlanSnapshot {
+                        plan: TransferPlan {
+                            id: plan_id,
+                            root_job_id: root_id,
+                            remote_connection_key: None,
+                            source_root: root_job.source.clone(),
+                            destination_root: root_job.destination.clone(),
+                            state: TransferPlanState::Planning,
+                            planned_count: 2,
+                            total_bytes: Some(200),
+                            child_jobs: Vec::new(),
+                            conflict_policy: ConflictPolicy::OverwriteAll,
+                        },
+                        root_job,
+                    })),
+                    cx,
+                );
+                dispatch_event(
+                    AppEvent::TransferPlanProgress(macsftp_core::TransferPlanProgress {
+                        plan_id,
+                        planned_count: 2,
+                        total_bytes: Some(200),
+                        child_jobs: vec![job_a, job_b],
+                    }),
+                    cx,
+                );
+                dispatch_event(AppEvent::TransferPlanCompleted { plan_id }, cx);
+                dispatch_event(
+                    AppEvent::TransferCompleted {
+                        transfer_id: child_a,
+                    },
+                    cx,
+                );
+                dispatch_event(
+                    AppEvent::TransferCompleted {
+                        transfer_id: child_b,
+                    },
+                    cx,
+                );
+            });
+            CAPTURED.with(|list| {
+                let items = list.borrow();
+                assert_eq!(items.len(), 1, "multi-file plan must notify exactly once");
+                assert_eq!(items[0].0, "Upload Complete");
+                assert_eq!(items[0].1, "2 items finished.");
+                assert!(!items[0].1.contains("secret"));
+            });
+
+            // 2. Transfer conflict notifies immediately while in background.
+            CAPTURED.with(|list| list.borrow_mut().clear());
+            cx.update(|cx| {
+                dispatch_event(
+                    AppEvent::TransferConflict(TransferConflictPrompt {
+                        request_id: macsftp_core::ConflictRequestId(1),
+                        plan_id,
+                        transfer_id: child_a,
+                        source: TransferEndpoint::Local(LocalPath::new("/Users/secret/a.txt")),
+                        destination: TransferEndpoint::Remote(RemotePath::new("/srv/secret/a.txt")),
+                        source_size: Some(10),
+                        source_modified_at: None,
+                    }),
+                    cx,
+                );
+            });
+            CAPTURED.with(|list| {
+                let items = list.borrow();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].0, "Transfer Needs Attention");
+                assert!(!items[0].1.contains("secret"));
+            });
+
+            // 3. Plan failure notifies once.
+            CAPTURED.with(|list| list.borrow_mut().clear());
+            start_plan(
+                cx,
+                TransferJob {
+                    id: TransferId(510),
+                    direction: TransferDirection::Download,
+                    source: TransferEndpoint::Remote(RemotePath::new("/srv/secret/fail.bin")),
+                    destination: TransferEndpoint::Local(LocalPath::new("/tmp/fail.bin")),
+                    state: TransferState::Queued,
+                    metadata_policy: MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::default(),
+                    warnings: Vec::new(),
+                    created_at: Timestamp::from_secs_since_epoch(2),
+                },
+            );
+            cx.update(|cx| {
+                dispatch_event(
+                    AppEvent::TransferPlanFailed {
+                        plan_id: TransferPlanId(510),
+                        error: macsftp_core::UserFacingError::new(
+                            macsftp_core::ErrorCode::PermissionDenied,
+                            "Permission Denied",
+                            "Cannot read file",
+                        ),
+                    },
+                    cx,
+                );
+            });
+            CAPTURED.with(|list| {
+                let items = list.borrow();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].0, "Download Failed");
+            });
+
+            // 4. Internal preview/edit temp download never notifies.
+            CAPTURED.with(|list| list.borrow_mut().clear());
+            let preview_dest = cx.update(|cx| {
+                LocalPath::new(format!(
+                    "{}/req/file.txt",
+                    cx.resources().app_paths.previews_dir.as_str()
+                ))
+            });
+            start_plan(
+                cx,
+                TransferJob {
+                    id: TransferId(520),
+                    direction: TransferDirection::Download,
+                    source: TransferEndpoint::Remote(RemotePath::new("/srv/file.txt")),
+                    destination: TransferEndpoint::Local(preview_dest),
+                    state: TransferState::Queued,
+                    metadata_policy: MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::OverwriteAll,
+                    warnings: Vec::new(),
+                    created_at: Timestamp::from_secs_since_epoch(3),
+                },
+            );
+            cx.update(|cx| {
+                dispatch_event(
+                    AppEvent::TransferCompleted {
+                        transfer_id: TransferId(520),
+                    },
+                    cx,
+                );
+            });
+            CAPTURED.with(|list| {
+                assert!(
+                    list.borrow().is_empty(),
+                    "internal preview downloads must never trigger system notifications"
+                );
+            });
+        }
+
+        // 5. Foreground window active suppresses notifications.
+        CAPTURED.with(|list| list.borrow_mut().clear());
+        {
+            let _guard = super::set_notification_test_hooks(Some(record), Some(false));
+            cx.update(|cx| {
+                dispatch_event(
+                    AppEvent::TransferConflict(TransferConflictPrompt {
+                        request_id: macsftp_core::ConflictRequestId(2),
+                        plan_id: TransferPlanId(501),
+                        transfer_id: TransferId(502),
+                        source: TransferEndpoint::Local(LocalPath::new("/tmp/a")),
+                        destination: TransferEndpoint::Remote(RemotePath::new("/srv/a")),
+                        source_size: Some(1),
+                        source_modified_at: None,
+                    }),
+                    cx,
+                );
+            });
+            CAPTURED.with(|list| {
+                assert!(
+                    list.borrow().is_empty(),
+                    "foreground window must suppress system notifications"
+                );
+            });
+        }
+
+        // 6. Disabling transfer_notifications_enabled suppresses notifications even in background.
+        CAPTURED.with(|list| list.borrow_mut().clear());
+        {
+            let _guard = super::set_notification_test_hooks(Some(record), Some(true));
+            cx.update(|cx| {
+                let config_parent =
+                    std::path::Path::new(cx.resources().app_paths.config_file.as_str())
+                        .parent()
+                        .expect("config file parent");
+                std::fs::create_dir_all(config_parent).expect("create temp config dir");
+                cx.resources_mut()
+                    .config
+                    .set_transfer_notifications_enabled(false)
+                    .expect("disable notifications");
+                dispatch_event(
+                    AppEvent::TransferConflict(TransferConflictPrompt {
+                        request_id: macsftp_core::ConflictRequestId(3),
+                        plan_id: TransferPlanId(501),
+                        transfer_id: TransferId(502),
+                        source: TransferEndpoint::Local(LocalPath::new("/tmp/a")),
+                        destination: TransferEndpoint::Remote(RemotePath::new("/srv/a")),
+                        source_size: Some(1),
+                        source_modified_at: None,
+                    }),
+                    cx,
+                );
+            });
+            CAPTURED.with(|list| {
+                assert!(
+                    list.borrow().is_empty(),
+                    "disabled setting must suppress system notifications"
+                );
+            });
+        }
     }
 }

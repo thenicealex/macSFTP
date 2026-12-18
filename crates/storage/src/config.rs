@@ -42,6 +42,10 @@ pub struct AppConfig {
     /// user-initiated transfers (trailing `/` matches directories only).
     #[serde(default)]
     pub transfer_exclude_patterns: Vec<String>,
+    /// When true, show macOS system notifications for background transfer
+    /// completions, failures, and conflict prompts when no window is active.
+    #[serde(default)]
+    pub transfer_notifications_enabled: bool,
 }
 
 impl AppConfig {
@@ -84,6 +88,7 @@ impl Default for AppConfig {
             metadata_policy: macsftp_core::MetadataPolicy::default(),
             transfer_bandwidth_limits: macsftp_core::TransferBandwidthLimitConfig::default(),
             transfer_exclude_patterns: Vec::new(),
+            transfer_notifications_enabled: true,
         }
     }
 }
@@ -302,6 +307,10 @@ impl ConfigStore {
     ) -> Result<(), ConfigError> {
         macsftp_core::sanitize_exclude_patterns(&mut patterns);
         self.modify(|config| config.transfer_exclude_patterns = patterns)
+    }
+
+    pub fn set_transfer_notifications_enabled(&mut self, enabled: bool) -> Result<(), ConfigError> {
+        self.modify(|config| config.transfer_notifications_enabled = enabled)
     }
 
     fn save(&self) -> Result<(), ConfigError> {
@@ -718,6 +727,25 @@ mod tests {
             reloaded.config().transfer_exclude_patterns,
             vec![".DS_Store", "node_modules/", "*.log"]
         );
+        cleanup(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
+    }
+
+    #[test]
+    fn transfer_notifications_enabled_defaults_true_and_round_trips() {
+        let path = temp_config_path("transfer-notifications");
+        let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
+        cleanup(&path);
+
+        let mut store = ConfigStore::open(path.clone()).expect("open default config");
+        assert!(store.config().transfer_notifications_enabled);
+
+        store
+            .set_transfer_notifications_enabled(false)
+            .expect("disable notifications");
+        let reloaded = ConfigStore::open(path.clone()).expect("reload disabled config");
+        assert!(!reloaded.config().transfer_notifications_enabled);
+
         cleanup(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
     }
