@@ -44,6 +44,8 @@ embedded_icons!(
     "eye.svg",
     "eye_off.svg",
     "sliders.svg",
+    "pause.svg",
+    "play.svg",
 );
 
 impl AssetSource for Assets {
@@ -96,6 +98,8 @@ mod tests {
             IconName::Eye,
             IconName::EyeOff,
             IconName::Sliders,
+            IconName::Pause,
+            IconName::Play,
         ];
 
         for icon in icons {

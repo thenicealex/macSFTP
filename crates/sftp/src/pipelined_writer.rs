@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use macsftp_core::{AppEvent, ErrorCode, TransferId, TransferProgress, UserFacingError};
 use russh_sftp::client::RawSftpSession;
@@ -6,6 +8,8 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::bandwidth::{BandwidthDirection, BandwidthLimiter};
+use crate::pipelined_reader::advance_contiguous_offset;
 use crate::runtime::ProgressThrottle;
 
 pub const TARGET_PIPELINE_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
@@ -85,6 +89,7 @@ async fn emit_transfer_progress(
 }
 
 struct WriteChunkResult {
+    offset: u64,
     len: u32,
     result: Result<(), UserFacingError>,
 }
@@ -95,6 +100,9 @@ pub struct PipelinedUploadWriter {
     chunk_size: u32,
     window_capacity: usize,
     bytes_total: Option<u64>,
+    start_offset: u64,
+    bandwidth: Option<Arc<BandwidthLimiter>>,
+    committed_offset: Option<Arc<AtomicU64>>,
 }
 
 impl PipelinedUploadWriter {
@@ -109,6 +117,9 @@ impl PipelinedUploadWriter {
             chunk_size: DEFAULT_CHUNK_SIZE,
             window_capacity: DEFAULT_WINDOW_CAPACITY,
             bytes_total,
+            start_offset: 0,
+            bandwidth: None,
+            committed_offset: None,
         }
     }
 
@@ -119,6 +130,21 @@ impl PipelinedUploadWriter {
 
     pub fn with_window_capacity(mut self, window_capacity: usize) -> Self {
         self.window_capacity = window_capacity.max(1);
+        self
+    }
+
+    pub fn with_start_offset(mut self, start_offset: u64) -> Self {
+        self.start_offset = start_offset;
+        self
+    }
+
+    pub(crate) fn with_bandwidth_limiter(mut self, limiter: Arc<BandwidthLimiter>) -> Self {
+        self.bandwidth = Some(limiter);
+        self
+    }
+
+    pub fn with_committed_offset(mut self, tracker: Arc<AtomicU64>) -> Self {
+        self.committed_offset = Some(tracker);
         self
     }
 
@@ -173,11 +199,22 @@ impl PipelinedUploadWriter {
             let len = buffer.len() as u32;
             *current_offset += u64::from(len);
 
+            if let Some(limiter) = &self.bandwidth
+                && limiter
+                    .acquire(BandwidthDirection::Upload, u64::from(len), cancel)
+                    .await
+                    .is_err()
+            {
+                in_flight.abort_all();
+                return Err(cancelled_transfer_error());
+            }
+
             let raw = self.raw.clone();
             let handle = self.file_handle.clone();
             in_flight.spawn(async move {
                 let result = raw.write(handle, offset, buffer).await;
                 WriteChunkResult {
+                    offset,
                     len,
                     result: match result {
                         Ok(status)
@@ -230,11 +267,17 @@ impl PipelinedUploadWriter {
             return Ok(0);
         }
 
-        let mut current_offset: u64 = 0;
+        let mut current_offset: u64 = self.start_offset;
         let mut eof_reached = false;
         let mut in_flight = tokio::task::JoinSet::new();
-        let mut bytes_done: u64 = 0;
+        let mut bytes_done: u64 = self.start_offset;
+        let mut contiguous_offset: u64 = self.start_offset;
+        let mut completed_ranges: BTreeMap<u64, u64> = BTreeMap::new();
         let mut throttle = ProgressThrottle::new(10);
+
+        if let Some(tracker) = &self.committed_offset {
+            tracker.store(contiguous_offset, Ordering::Release);
+        }
 
         loop {
             if cancel.is_cancelled() {
@@ -289,6 +332,15 @@ impl PipelinedUploadWriter {
             }
 
             bytes_done += u64::from(chunk.len);
+            advance_contiguous_offset(
+                &mut completed_ranges,
+                &mut contiguous_offset,
+                chunk.offset,
+                chunk.offset + u64::from(chunk.len),
+            );
+            if let Some(tracker) = &self.committed_offset {
+                tracker.store(contiguous_offset, Ordering::Release);
+            }
 
             // Immediately replenish the in-flight pipeline before waiting for progress events.
             // This ensures network writes stay pipelined across the SSH channel without

@@ -24,6 +24,8 @@ pub enum IconName {
     Eye,
     EyeOff,
     Sliders,
+    Pause,
+    Play,
 }
 
 impl IconName {
@@ -49,6 +51,8 @@ impl IconName {
             Self::Eye => "icons/eye.svg",
             Self::EyeOff => "icons/eye_off.svg",
             Self::Sliders => "icons/sliders.svg",
+            Self::Pause => "icons/pause.svg",
+            Self::Play => "icons/play.svg",
         }
     }
 }

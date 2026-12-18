@@ -1,4 +1,6 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use macsftp_core::{
     AppEvent, ErrorCode, TransferDirection, TransferId, TransferProgress, UserFacingError,
@@ -8,6 +10,7 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::bandwidth::{BandwidthDirection, BandwidthLimiter};
 use crate::runtime::ProgressThrottle;
 
 pub const TARGET_PIPELINE_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
@@ -286,6 +289,9 @@ pub struct PipelinedDownloadReader {
     chunk_size: u32,
     window_capacity: usize,
     bytes_total: Option<u64>,
+    start_offset: u64,
+    bandwidth: Option<Arc<BandwidthLimiter>>,
+    committed_offset: Option<Arc<AtomicU64>>,
 }
 
 impl PipelinedDownloadReader {
@@ -300,6 +306,9 @@ impl PipelinedDownloadReader {
             chunk_size: DEFAULT_CHUNK_SIZE,
             window_capacity: DEFAULT_WINDOW_CAPACITY,
             bytes_total,
+            start_offset: 0,
+            bandwidth: None,
+            committed_offset: None,
         }
     }
 
@@ -316,13 +325,29 @@ impl PipelinedDownloadReader {
         self
     }
 
-    fn spawn_read_requests(
+    pub fn with_start_offset(mut self, start_offset: u64) -> Self {
+        self.start_offset = start_offset;
+        self
+    }
+
+    pub(crate) fn with_bandwidth_limiter(mut self, limiter: Arc<BandwidthLimiter>) -> Self {
+        self.bandwidth = Some(limiter);
+        self
+    }
+
+    pub fn with_committed_offset(mut self, tracker: Arc<AtomicU64>) -> Self {
+        self.committed_offset = Some(tracker);
+        self
+    }
+
+    async fn spawn_read_requests(
         &self,
         in_flight: &mut tokio::task::JoinSet<ReadChunkResult>,
         retry_ranges: &mut std::collections::VecDeque<(u64, u32)>,
         next_request_offset: &mut u64,
         eof_reached: bool,
-    ) {
+        cancel: &CancellationToken,
+    ) -> Result<(), UserFacingError> {
         while in_flight.len() < self.window_capacity {
             let (offset, read_len) = if let Some((offset, len)) = retry_ranges.pop_front() {
                 // Retried tails stay eligible even after an empty read
@@ -348,6 +373,16 @@ impl PipelinedDownloadReader {
                 (offset, self.chunk_size)
             };
 
+            if let Some(limiter) = &self.bandwidth
+                && limiter
+                    .acquire(BandwidthDirection::Download, u64::from(read_len), cancel)
+                    .await
+                    .is_err()
+            {
+                in_flight.abort_all();
+                return Err(cancelled_transfer_error());
+            }
+
             let raw = self.raw.clone();
             let handle = self.file_handle.clone();
             in_flight.spawn(async move {
@@ -372,6 +407,7 @@ impl PipelinedDownloadReader {
                 }
             });
         }
+        Ok(())
     }
 
     pub async fn download_to<W>(
@@ -398,7 +434,7 @@ impl PipelinedDownloadReader {
             return Ok(0);
         }
 
-        let mut next_request_offset: u64 = 0;
+        let mut next_request_offset: u64 = self.start_offset;
         // Ranges the server answered with fewer bytes than requested. They are
         // retried before the cursor moves on so a short read cannot leave a
         // hole in the file.
@@ -406,13 +442,20 @@ impl PipelinedDownloadReader {
             std::collections::VecDeque::new();
         let mut eof_reached = false;
         let mut in_flight = tokio::task::JoinSet::new();
-        let mut bytes_done: u64 = 0;
+        let mut bytes_done: u64 = self.start_offset;
+        let mut contiguous_offset: u64 = self.start_offset;
+        let mut completed_ranges: BTreeMap<u64, u64> = BTreeMap::new();
         let mut current_offset: Option<u64> = None;
         let mut throttle = ProgressThrottle::new(10);
+
+        if let Some(tracker) = &self.committed_offset {
+            tracker.store(contiguous_offset, Ordering::Release);
+        }
 
         loop {
             if cancel.is_cancelled() {
                 in_flight.abort_all();
+                let _ = destination.flush().await;
                 return Err(cancelled_transfer_error());
             }
 
@@ -421,7 +464,9 @@ impl PipelinedDownloadReader {
                 &mut retry_ranges,
                 &mut next_request_offset,
                 eof_reached,
-            );
+                cancel,
+            )
+            .await?;
 
             if in_flight.is_empty() {
                 break;
@@ -430,6 +475,7 @@ impl PipelinedDownloadReader {
             let next_result = tokio::select! {
                 _ = cancel.cancelled() => {
                     in_flight.abort_all();
+                    let _ = destination.flush().await;
                     return Err(cancelled_transfer_error());
                 }
                 res = in_flight.join_next() => res,
@@ -501,13 +547,16 @@ impl PipelinedDownloadReader {
                 &mut retry_ranges,
                 &mut next_request_offset,
                 eof_reached,
-            );
+                cancel,
+            )
+            .await?;
 
             if !data.is_empty() {
                 if current_offset != Some(chunk.offset) {
                     tokio::select! {
                         _ = cancel.cancelled() => {
                             in_flight.abort_all();
+                            let _ = destination.flush().await;
                             return Err(cancelled_transfer_error());
                         }
                         seek_res = destination.seek(std::io::SeekFrom::Start(chunk.offset)) => {
@@ -522,6 +571,7 @@ impl PipelinedDownloadReader {
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         in_flight.abort_all();
+                        let _ = destination.flush().await;
                         return Err(cancelled_transfer_error());
                     }
                     write_res = destination.write_all(&data) => {
@@ -534,6 +584,15 @@ impl PipelinedDownloadReader {
 
                 current_offset = Some(chunk.offset + received);
                 bytes_done += received;
+                advance_contiguous_offset(
+                    &mut completed_ranges,
+                    &mut contiguous_offset,
+                    chunk.offset,
+                    chunk.offset + received,
+                );
+                if let Some(tracker) = &self.committed_offset {
+                    tracker.store(contiguous_offset, Ordering::Release);
+                }
                 if throttle.should_send(std::time::Instant::now()) {
                     emit_transfer_progress(event_tx, transfer_id, bytes_done, self.bytes_total)
                         .await?;
@@ -563,6 +622,30 @@ impl PipelinedDownloadReader {
         emit_transfer_progress(event_tx, transfer_id, bytes_done, self.bytes_total).await?;
 
         Ok(bytes_done)
+    }
+}
+
+pub(crate) fn advance_contiguous_offset(
+    completed_ranges: &mut BTreeMap<u64, u64>,
+    contiguous_offset: &mut u64,
+    start: u64,
+    end: u64,
+) {
+    if end <= *contiguous_offset {
+        return;
+    }
+    completed_ranges
+        .entry(start)
+        .and_modify(|existing_end| *existing_end = (*existing_end).max(end))
+        .or_insert(end);
+    while let Some((&range_start, &range_end)) = completed_ranges.first_key_value() {
+        if range_start > *contiguous_offset {
+            break;
+        }
+        completed_ranges.pop_first();
+        if range_end > *contiguous_offset {
+            *contiguous_offset = range_end;
+        }
     }
 }
 

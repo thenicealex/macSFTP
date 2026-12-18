@@ -738,6 +738,44 @@ impl crate::workspace::Workspace {
         }
     }
 
+    pub(crate) fn pause_transfer_job(
+        &mut self,
+        transfer_id: macsftp_core::TransferId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plan_id) = cx.transfers().plan_id_for_job(transfer_id) else {
+            return;
+        };
+        if self.send_command(AppCommand::PauseTransferPlan { plan_id }, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn resume_transfer_job(
+        &mut self,
+        transfer_id: macsftp_core::TransferId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(plan_id) = cx.transfers().plan_id_for_job(transfer_id) else {
+            return;
+        };
+        if self.send_command(AppCommand::ResumeTransferPlan { plan_id }, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pause_all_transfers(&mut self, cx: &mut Context<Self>) {
+        if self.send_command(AppCommand::PauseAllTransfers, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn resume_all_transfers(&mut self, cx: &mut Context<Self>) {
+        if self.send_command(AppCommand::ResumeAllTransfers, cx) {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn retry_failed_transfers(&mut self, cx: &mut Context<Self>) {
         let job_ids = cx.transfers().retryable_visible_job_ids();
         for id in job_ids {

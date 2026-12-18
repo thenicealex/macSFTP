@@ -22,6 +22,8 @@ actions!(
         UploadEditedFile,
         DownloadSelection,
         CompareSelectedFiles,
+        PauseAllTransfers,
+        ResumeAllTransfers,
         CancelAllTransfers,
         CopyFiles,
         PasteFiles,

@@ -1,24 +1,26 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
 use macsftp_core::{
     AppEvent, ConflictDecision, ConflictPolicy, ConflictRequestId, ConnectionKey, ErrorCode,
-    StartTransferCommand, TabId, Timestamp, TransferDirection, TransferEndpoint, TransferFailure,
-    TransferId, TransferJob, TransferPlanId, TransferPlanSnapshot, UserFacingError,
+    StartTransferCommand, TabId, Timestamp, TransferBandwidthLimits, TransferDirection,
+    TransferEndpoint, TransferFailure, TransferId, TransferJob, TransferPlanId,
+    TransferPlanSnapshot, UserFacingError,
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+use crate::bandwidth::BandwidthLimiter;
 use crate::pool::{ConnectionManager, IdleChannelLease, SharedConnection, TransferChannelBudget};
 use crate::session_actor::RemoteSessionRequest;
 use crate::transfer_job::{
-    ConflictResolution, ConflictWaiter, PlanTransferFacts, TransferConflictContext,
-    TransferJobOutcome, TransferSessionSlot, open_transfer_session, run_local_copy_job,
-    run_remote_relay_job, run_transfer_job,
+    ConflictResolution, ConflictWaiter, PlanTransferFacts, ResumeCheckpoint, STOP_REASON_CANCEL,
+    STOP_REASON_NONE, STOP_REASON_PAUSE, TransferConflictContext, TransferJobOutcome,
+    TransferSessionSlot, cleanup_paused_local_part, cleanup_paused_remote_part, is_pause_requested,
+    open_transfer_session, run_local_copy_job, run_remote_relay_job, run_transfer_job,
 };
 use crate::transfer_planner::{new_plan, plan_local_copy, plan_local_upload};
 
@@ -58,6 +60,15 @@ pub(crate) enum TransferManagerRequest {
     Retry {
         transfer_id: TransferId,
     },
+    PausePlan {
+        plan_id: TransferPlanId,
+    },
+    ResumePlan {
+        plan_id: TransferPlanId,
+    },
+    PauseAll,
+    ResumeAll,
+    SetBandwidthLimits(TransferBandwidthLimits),
     ResolveConflict {
         request_id: ConflictRequestId,
         decision: ConflictDecision,
@@ -67,6 +78,7 @@ pub(crate) enum TransferManagerRequest {
 struct PlanningPlan {
     root_job_id: TransferId,
     cancel: CancellationToken,
+    paused: bool,
     cancelled_children: HashSet<TransferId>,
     retry_command: StartTransferCommand,
 }
@@ -123,6 +135,19 @@ pub(crate) struct QueuedTransfer {
 struct RunningTransfer {
     plan_id: TransferPlanId,
     cancel: CancellationToken,
+    stop_reason: Arc<AtomicU8>,
+}
+
+struct PausedJob {
+    target: RetryConnection,
+    job: TransferJob,
+    checkpoint: Option<ResumeCheckpoint>,
+}
+
+#[derive(Default)]
+struct PausedPlan {
+    planning_command: Option<StartTransferCommand>,
+    jobs: Vec<PausedJob>,
 }
 
 /// An open transfer SFTP session cached for reuse by later jobs of the same
@@ -163,6 +188,8 @@ struct CompletedTransfer {
     /// carrying `(old_root, new_root)` so queued children can be rewritten
     /// before any of them start.
     renamed_root: Option<(TransferEndpoint, TransferEndpoint)>,
+    /// Set when the job stopped cooperatively due to `PausePlan` / `PauseAll`.
+    paused_job: Option<PausedJob>,
 }
 
 struct RetryRoute {
@@ -214,6 +241,9 @@ pub(crate) struct TransferManager {
     plan_facts: HashMap<TransferPlanId, PlanTransferFacts>,
     plan_policies: Arc<Mutex<HashMap<TransferPlanId, ConflictPolicy>>>,
     conflict_waiters: Arc<Mutex<HashMap<ConflictRequestId, ConflictWaiter>>>,
+    bandwidth: Arc<BandwidthLimiter>,
+    paused_plans: HashMap<TransferPlanId, PausedPlan>,
+    resume_checkpoints: HashMap<TransferId, ResumeCheckpoint>,
 }
 
 impl TransferManager {
@@ -249,6 +279,9 @@ impl TransferManager {
             plan_facts: HashMap::new(),
             plan_policies: Arc::new(Mutex::new(HashMap::new())),
             conflict_waiters: Arc::new(Mutex::new(HashMap::new())),
+            bandwidth: Arc::new(BandwidthLimiter::unlimited()),
+            paused_plans: HashMap::new(),
+            resume_checkpoints: HashMap::new(),
         }
     }
 
@@ -277,7 +310,24 @@ impl TransferManager {
             planning.cancel.cancel();
         }
         for running in self.running.values() {
+            running
+                .stop_reason
+                .store(STOP_REASON_CANCEL, Ordering::Release);
             running.cancel.cancel();
+        }
+        let paused: Vec<PausedPlan> = self.paused_plans.drain().map(|(_, plan)| plan).collect();
+        for plan in paused {
+            for job in plan.jobs {
+                if let Some(checkpoint) = job.checkpoint {
+                    self.cleanup_paused_checkpoint(
+                        &job.target,
+                        job.job.direction,
+                        job.job.id,
+                        checkpoint,
+                    )
+                    .await;
+                }
+            }
         }
     }
 
@@ -387,6 +437,7 @@ impl TransferManager {
                     trimmed_channel_cap: None,
                     reusable_sessions: Vec::new(),
                     renamed_root: None,
+                    paused_job: None,
                 });
             }
         }
@@ -417,6 +468,20 @@ impl TransferManager {
                     self.cancel_plan(plan_id).await;
                     return;
                 }
+                if let Some(target_plan_id) = plan_id
+                    .filter(|id| self.paused_plans.contains_key(id))
+                    .or_else(|| {
+                        self.paused_plans
+                            .iter()
+                            .find(|(_, paused)| {
+                                paused.jobs.iter().any(|entry| entry.job.id == transfer_id)
+                            })
+                            .map(|(id, _)| *id)
+                    })
+                {
+                    self.cancel_plan(target_plan_id).await;
+                    return;
+                }
                 if let Some(position) = self
                     .pending
                     .iter()
@@ -434,8 +499,41 @@ impl TransferManager {
                         self.cleanup_plan_if_idle(plan_id);
                     }
                 } else if let Some(running) = self.running.get(&transfer_id) {
+                    running
+                        .stop_reason
+                        .store(STOP_REASON_CANCEL, Ordering::Release);
                     running.cancel.cancel();
                 }
+            }
+            TransferManagerRequest::PausePlan { plan_id } => {
+                self.pause_plan(plan_id).await;
+            }
+            TransferManagerRequest::ResumePlan { plan_id } => {
+                self.resume_plan(plan_id, spawn_planning).await;
+            }
+            TransferManagerRequest::PauseAll => {
+                let mut plan_ids: Vec<TransferPlanId> = self
+                    .planning_plans
+                    .keys()
+                    .chain(self.pending_per_plan.keys())
+                    .chain(self.running_per_plan.keys())
+                    .copied()
+                    .collect();
+                plan_ids.sort_unstable_by_key(|id| id.0);
+                plan_ids.dedup();
+                for plan_id in plan_ids {
+                    self.pause_plan(plan_id).await;
+                }
+            }
+            TransferManagerRequest::ResumeAll => {
+                let mut plan_ids: Vec<TransferPlanId> = self.paused_plans.keys().copied().collect();
+                plan_ids.sort_unstable_by_key(|id| id.0);
+                for plan_id in plan_ids {
+                    self.resume_plan(plan_id, spawn_planning).await;
+                }
+            }
+            TransferManagerRequest::SetBandwidthLimits(limits) => {
+                self.bandwidth.set_limits(limits);
             }
             TransferManagerRequest::Retry { transfer_id } => {
                 if let Some(command) = self.planning_retries.remove(&transfer_id) {
@@ -618,6 +716,7 @@ impl TransferManager {
             PlanningPlan {
                 root_job_id,
                 cancel: planning_cancel.clone(),
+                paused: false,
                 cancelled_children: HashSet::new(),
                 retry_command: command.clone(),
             },
@@ -789,6 +888,13 @@ impl TransferManager {
             return;
         };
         let plan_id = finished.plan_id;
+        if planning.paused {
+            self.paused_plans
+                .entry(plan_id)
+                .or_default()
+                .planning_command = Some(planning.retry_command);
+            return;
+        }
         match finished.outcome {
             PlanningOutcome::Cancelled => {
                 emit_plan_cancelled(&self.event_tx, plan_id).await;
@@ -927,12 +1033,36 @@ impl TransferManager {
             .collect();
         for transfer_id in &cancelled_running {
             if let Some(running) = self.running.get(transfer_id) {
+                running
+                    .stop_reason
+                    .store(STOP_REASON_CANCEL, Ordering::Release);
                 running.cancel.cancel();
             }
         }
-        let interrupted = !cancelled_pending.is_empty() || !cancelled_running.is_empty();
+        let cancelled_paused = self.paused_plans.remove(&plan_id);
+        if let Some(paused) = &cancelled_paused {
+            for job in &paused.jobs {
+                self.resume_checkpoints.remove(&job.job.id);
+            }
+        }
+        let interrupted = !cancelled_pending.is_empty()
+            || !cancelled_running.is_empty()
+            || cancelled_paused.is_some();
         if !interrupted {
             return;
+        }
+        if let Some(paused) = cancelled_paused {
+            for entry in paused.jobs {
+                if let Some(checkpoint) = entry.checkpoint {
+                    self.cleanup_paused_checkpoint(
+                        &entry.target,
+                        entry.job.direction,
+                        entry.job.id,
+                        checkpoint,
+                    )
+                    .await;
+                }
+            }
         }
         // One plan-level event covers every job the store already knows
         // about; it also must be applied before any per-job terminal event,
@@ -950,6 +1080,227 @@ impl TransferManager {
         self.plan_children_started.remove(&plan_id);
         self.plan_facts.remove(&plan_id);
         self.cleanup_plan_if_idle(plan_id);
+    }
+
+    async fn pause_plan(&mut self, plan_id: TransferPlanId) {
+        if let Some(planning) = self.planning_plans.get_mut(&plan_id) {
+            if !planning.paused {
+                planning.paused = true;
+                planning.cancel.cancel();
+                let _ = self
+                    .event_tx
+                    .send_async(AppEvent::TransferPlanPaused { plan_id })
+                    .await;
+            }
+            return;
+        }
+
+        let mut moved_pending = Vec::new();
+        let mut kept_pending = VecDeque::with_capacity(self.pending.len());
+        while let Some(queued) = self.pending.pop_front() {
+            if queued.plan_id == plan_id {
+                self.pending_roots.remove(&queued.job.id);
+                let checkpoint = self.resume_checkpoints.remove(&queued.job.id);
+                moved_pending.push(PausedJob {
+                    target: retry_connection_from_target(&queued.target),
+                    job: queued.job,
+                    checkpoint,
+                });
+            } else {
+                kept_pending.push_back(queued);
+            }
+        }
+        self.pending = kept_pending;
+        self.pending_per_plan.remove(&plan_id);
+
+        let running_ids: Vec<TransferId> = self
+            .running
+            .iter()
+            .filter(|(_, running)| running.plan_id == plan_id)
+            .map(|(transfer_id, _)| *transfer_id)
+            .collect();
+        for transfer_id in &running_ids {
+            if let Some(running) = self.running.get(transfer_id) {
+                running
+                    .stop_reason
+                    .store(STOP_REASON_PAUSE, Ordering::Release);
+                running.cancel.cancel();
+            }
+        }
+
+        // Immediately release all idle transfer channels for this plan so paused
+        // plans never hold SSH server `MaxSessions` slots idle.
+        self.idle_sessions.remove(&plan_id);
+
+        if moved_pending.is_empty() && running_ids.is_empty() {
+            return;
+        }
+
+        let entry = self.paused_plans.entry(plan_id).or_default();
+        entry.jobs.extend(moved_pending);
+        if let Err(error) = self
+            .event_tx
+            .send_async(AppEvent::TransferPlanPaused { plan_id })
+            .await
+        {
+            warn!(error = %error, "plan pause event dropped");
+        }
+    }
+
+    async fn resume_plan(&mut self, plan_id: TransferPlanId, spawn_planning: bool) {
+        let Some(paused) = self.paused_plans.remove(&plan_id) else {
+            return;
+        };
+        if let Some(command) = paused.planning_command {
+            let _ = self
+                .event_tx
+                .send_async(AppEvent::TransferPlanResumed { plan_id })
+                .await;
+            self.start_transfer(command, spawn_planning).await;
+            return;
+        }
+        if paused.jobs.is_empty() {
+            return;
+        }
+
+        let mut resolved_jobs = Vec::with_capacity(paused.jobs.len());
+        let mut unresolved = Vec::new();
+        for entry in paused.jobs {
+            if let Some(target) = self.resolve_retry_connection(&entry.target) {
+                resolved_jobs.push((target, entry.job, entry.checkpoint));
+            } else {
+                unresolved.push(entry);
+            }
+        }
+
+        if !unresolved.is_empty() {
+            // Connection(s) dropped while paused; keep the plan paused and surface
+            // a retryable error on the first affected job so the user knows to reconnect.
+            let first_id = unresolved[0].job.id;
+            self.paused_plans.insert(
+                plan_id,
+                PausedPlan {
+                    planning_command: None,
+                    jobs: unresolved,
+                },
+            );
+            let _ = self
+                .event_tx
+                .send_async(AppEvent::TransferFailed(TransferFailure {
+                    transfer_id: first_id,
+                    error: UserFacingError::new(
+                        ErrorCode::ChannelClosed,
+                        "Reconnect before resuming",
+                        "The previous connection is no longer available. Reconnect and resume the transfer.",
+                    )
+                    .with_retryable(true),
+                }))
+                .await;
+            return;
+        }
+
+        let _ = self
+            .event_tx
+            .send_async(AppEvent::TransferPlanResumed { plan_id })
+            .await;
+
+        for (target, job, checkpoint) in resolved_jobs {
+            if let Some(cp) = checkpoint {
+                self.resume_checkpoints.insert(job.id, cp);
+            }
+            self.push_pending(QueuedTransfer {
+                target,
+                plan_id,
+                job,
+                backoff_retries: 0,
+            });
+        }
+    }
+
+    fn resolve_retry_connection(&self, target: &RetryConnection) -> Option<TransferTarget> {
+        match target {
+            RetryConnection::LocalOnly => Some(TransferTarget::LocalOnly),
+            RetryConnection::Remote {
+                connection_key,
+                connection,
+            } => connection
+                .upgrade()
+                .filter(|connection| !connection.connection_lost.is_cancelled())
+                .or_else(|| self.connection_manager.connected(connection_key))
+                .map(TransferTarget::Remote),
+            RetryConnection::DualRemote {
+                source_key,
+                source,
+                destination_key,
+                destination,
+            } => {
+                let resolved_source = source
+                    .upgrade()
+                    .filter(|connection| !connection.connection_lost.is_cancelled())
+                    .or_else(|| self.connection_manager.connected(source_key))?;
+                let resolved_destination = destination
+                    .upgrade()
+                    .filter(|connection| !connection.connection_lost.is_cancelled())
+                    .or_else(|| self.connection_manager.connected(destination_key))?;
+                Some(TransferTarget::DualRemote {
+                    source: resolved_source,
+                    destination: resolved_destination,
+                })
+            }
+        }
+    }
+
+    async fn cleanup_paused_checkpoint(
+        &self,
+        target: &RetryConnection,
+        direction: TransferDirection,
+        transfer_id: TransferId,
+        checkpoint: ResumeCheckpoint,
+    ) {
+        match direction {
+            TransferDirection::Download | TransferDirection::LocalCopy => {
+                cleanup_paused_local_part(&checkpoint.part_path, transfer_id, &self.event_tx).await;
+            }
+            TransferDirection::Upload => {
+                if let RetryConnection::Remote {
+                    connection_key,
+                    connection,
+                } = target
+                    && let Some(conn) = connection
+                        .upgrade()
+                        .filter(|c| !c.connection_lost.is_cancelled())
+                        .or_else(|| self.connection_manager.connected(connection_key))
+                {
+                    cleanup_paused_remote_part(
+                        &conn,
+                        &checkpoint.part_path,
+                        transfer_id,
+                        &self.event_tx,
+                    )
+                    .await;
+                }
+            }
+            TransferDirection::RemoteTransfer => {
+                if let RetryConnection::DualRemote {
+                    destination_key,
+                    destination,
+                    ..
+                } = target
+                    && let Some(conn) = destination
+                        .upgrade()
+                        .filter(|c| !c.connection_lost.is_cancelled())
+                        .or_else(|| self.connection_manager.connected(destination_key))
+                {
+                    cleanup_paused_remote_part(
+                        &conn,
+                        &checkpoint.part_path,
+                        transfer_id,
+                        &self.event_tx,
+                    )
+                    .await;
+                }
+            }
+        }
     }
 
     fn handle_completed(&mut self, completed: CompletedTransfer) {
@@ -980,9 +1331,56 @@ impl TransferManager {
         {
             self.rewrite_pending_plan_destinations(plan_id, &old_root, &new_root);
         }
+        if let (Some(plan_id), Some(paused_job)) = (completed_plan_id, completed.paused_job) {
+            if let Some(paused) = self.paused_plans.get_mut(&plan_id) {
+                paused.jobs.push(paused_job);
+            } else if let Some(checkpoint) = paused_job.checkpoint {
+                // The plan was cancelled while this paused worker was draining:
+                // clean up its retained `.macsftp-part-*` file immediately.
+                let event_tx = self.event_tx.clone();
+                let direction = paused_job.job.direction;
+                let transfer_id = paused_job.job.id;
+                let target = paused_job.target;
+                let connection_manager = self.connection_manager.clone();
+                std::mem::drop(tokio::spawn(async move {
+                    match direction {
+                        TransferDirection::Download | TransferDirection::LocalCopy => {
+                            cleanup_paused_local_part(
+                                &checkpoint.part_path,
+                                transfer_id,
+                                &event_tx,
+                            )
+                            .await;
+                        }
+                        TransferDirection::Upload => {
+                            if let RetryConnection::Remote {
+                                connection_key,
+                                connection,
+                            } = target
+                                && let Some(conn) = connection
+                                    .upgrade()
+                                    .filter(|c| !c.connection_lost.is_cancelled())
+                                    .or_else(|| connection_manager.connected(&connection_key))
+                            {
+                                cleanup_paused_remote_part(
+                                    &conn,
+                                    &checkpoint.part_path,
+                                    transfer_id,
+                                    &event_tx,
+                                )
+                                .await;
+                            }
+                        }
+                        TransferDirection::RemoteTransfer => {}
+                    }
+                }));
+            }
+        }
         if let Some(plan_id) = completed_plan_id {
-            for session in completed.reusable_sessions {
-                self.return_idle_session(plan_id, session);
+            if !self.paused_plans.contains_key(&plan_id) {
+                for session in completed.reusable_sessions {
+                    self.return_idle_session(plan_id, session);
+                }
             }
             self.cleanup_plan_if_idle(plan_id);
         }
@@ -1090,7 +1488,8 @@ impl TransferManager {
     fn cleanup_plan_if_idle(&mut self, plan_id: TransferPlanId) {
         let has_pending = self.pending_per_plan.contains_key(&plan_id);
         let has_running = self.running_per_plan.contains_key(&plan_id);
-        let has_retry = if has_pending || has_running {
+        let has_paused = self.paused_plans.contains_key(&plan_id);
+        let has_retry = if has_pending || has_running || has_paused {
             false
         } else {
             self.retry_routes
@@ -1104,12 +1503,13 @@ impl TransferManager {
         }
         if !has_pending
             && !has_running
+            && !has_paused
             && !has_retry
             && let Ok(mut policies) = self.plan_policies.lock()
         {
             policies.remove(&plan_id);
         }
-        if !has_pending && !has_running && !has_retry {
+        if !has_pending && !has_running && !has_paused && !has_retry {
             self.plan_root_jobs.remove(&plan_id);
             self.plan_cancel_roots.remove(&plan_id);
             self.plan_children_started.remove(&plan_id);
@@ -1455,11 +1855,15 @@ impl TransferManager {
             let may_clear_destination =
                 self.take_destination_clear_permission(queued.plan_id, transfer_id);
             let cancel = CancellationToken::new();
+            let stop_reason = Arc::new(AtomicU8::new(STOP_REASON_NONE));
+            let resume_checkpoint = self.resume_checkpoints.remove(&transfer_id);
+            let bandwidth = Arc::clone(&self.bandwidth);
             self.running.insert(
                 transfer_id,
                 RunningTransfer {
                     plan_id: queued.plan_id,
                     cancel: cancel.clone(),
+                    stop_reason: Arc::clone(&stop_reason),
                 },
             );
             *self.running_per_plan.entry(queued.plan_id).or_insert(0) += 1;
@@ -1481,6 +1885,7 @@ impl TransferManager {
                             plan_id,
                             event_tx.clone(),
                             cancel.clone(),
+                            Arc::clone(&stop_reason),
                             conflict_context,
                             facts,
                             may_clear_destination,
@@ -1509,6 +1914,7 @@ impl TransferManager {
                                     trimmed_channel_cap: None,
                                     reusable_sessions: Vec::new(),
                                     renamed_root: None,
+                                    paused_job: None,
                                 }
                             }
                             TransferJobOutcome::Completed { renamed_root } => CompletedTransfer {
@@ -1518,6 +1924,20 @@ impl TransferManager {
                                 trimmed_channel_cap: None,
                                 reusable_sessions: Vec::new(),
                                 renamed_root,
+                                paused_job: None,
+                            },
+                            TransferJobOutcome::Paused { checkpoint, .. } => CompletedTransfer {
+                                transfer_id,
+                                retry_route: None,
+                                auto_requeue: None,
+                                trimmed_channel_cap: None,
+                                reusable_sessions: Vec::new(),
+                                renamed_root: None,
+                                paused_job: Some(PausedJob {
+                                    target: RetryConnection::LocalOnly,
+                                    job: retry_job,
+                                    checkpoint,
+                                }),
                             },
                             TransferJobOutcome::Skipped { .. } => CompletedTransfer {
                                 transfer_id,
@@ -1526,6 +1946,7 @@ impl TransferManager {
                                 trimmed_channel_cap: None,
                                 reusable_sessions: Vec::new(),
                                 renamed_root: None,
+                                paused_job: None,
                             },
                         }
                     });
@@ -1572,6 +1993,37 @@ impl TransferManager {
                                 }
                                 Err(error) if error.code == ErrorCode::Cancelled => {
                                     std::mem::drop(channel_lease);
+                                    if is_pause_requested(&stop_reason) {
+                                        let _ = event_tx
+                                            .send_async(AppEvent::TransferPaused {
+                                                transfer_id,
+                                                bytes_done: resume_checkpoint
+                                                    .as_ref()
+                                                    .map_or(0, |cp| cp.committed_offset),
+                                                bytes_total: resume_checkpoint
+                                                    .as_ref()
+                                                    .map(|cp| cp.source_size),
+                                            })
+                                            .await;
+                                        return CompletedTransfer {
+                                            transfer_id,
+                                            retry_route: None,
+                                            auto_requeue: None,
+                                            trimmed_channel_cap: None,
+                                            reusable_sessions: Vec::new(),
+                                            renamed_root: None,
+                                            paused_job: Some(PausedJob {
+                                                target: RetryConnection::Remote {
+                                                    connection_key: retry_connection
+                                                        .connection_key
+                                                        .clone(),
+                                                    connection: Arc::downgrade(&retry_connection),
+                                                },
+                                                job: retry_job,
+                                                checkpoint: resume_checkpoint,
+                                            }),
+                                        };
+                                    }
                                     if let Err(send_error) = event_tx
                                         .send_async(AppEvent::TransferSkipped { transfer_id })
                                         .await
@@ -1588,6 +2040,7 @@ impl TransferManager {
                                         trimmed_channel_cap: None,
                                         reusable_sessions: Vec::new(),
                                         renamed_root: None,
+                                        paused_job: None,
                                     };
                                 }
                                 Err(error) => {
@@ -1612,6 +2065,9 @@ impl TransferManager {
                             plan_id,
                             event_tx.clone(),
                             cancel.clone(),
+                            Arc::clone(&stop_reason),
+                            resume_checkpoint,
+                            Arc::clone(&bandwidth),
                             conflict_context,
                             connection_key,
                             may_clear_destination,
@@ -1646,6 +2102,29 @@ impl TransferManager {
                                     trimmed_channel_cap: None,
                                     reusable_sessions: vec![pooled],
                                     renamed_root,
+                                    paused_job: None,
+                                }
+                            }
+                            TransferJobOutcome::Paused { checkpoint, .. } => {
+                                // Drop session and channel lease immediately so paused transfers
+                                // release SSH server `MaxSessions` slots right away (ADR-0009).
+                                std::mem::drop(transfer_session);
+                                std::mem::drop(channel_lease);
+                                CompletedTransfer {
+                                    transfer_id,
+                                    retry_route: None,
+                                    auto_requeue: None,
+                                    trimmed_channel_cap: None,
+                                    reusable_sessions: Vec::new(),
+                                    renamed_root: None,
+                                    paused_job: Some(PausedJob {
+                                        target: RetryConnection::Remote {
+                                            connection_key: retry_connection.connection_key.clone(),
+                                            connection: Arc::downgrade(&retry_connection),
+                                        },
+                                        job: retry_job,
+                                        checkpoint,
+                                    }),
                                 }
                             }
                             TransferJobOutcome::Skipped { reusable_session } => {
@@ -1666,6 +2145,7 @@ impl TransferManager {
                                     trimmed_channel_cap: None,
                                     reusable_sessions,
                                     renamed_root: None,
+                                    paused_job: None,
                                 }
                             }
                         }
@@ -1771,6 +2251,35 @@ impl TransferManager {
                                     std::mem::drop(idle_dest_slot);
                                     std::mem::drop(source_lease);
                                     std::mem::drop(dest_lease);
+                                    if is_pause_requested(&stop_reason) {
+                                        let _ = event_tx
+                                            .send_async(AppEvent::TransferPaused {
+                                                transfer_id,
+                                                bytes_done: 0,
+                                                bytes_total: None,
+                                            })
+                                            .await;
+                                        return CompletedTransfer {
+                                            transfer_id,
+                                            retry_route: None,
+                                            auto_requeue: None,
+                                            trimmed_channel_cap: None,
+                                            reusable_sessions: Vec::new(),
+                                            renamed_root: None,
+                                            paused_job: Some(PausedJob {
+                                                target: RetryConnection::DualRemote {
+                                                    source_key: source.connection_key.clone(),
+                                                    source: Arc::downgrade(&source),
+                                                    destination_key: destination
+                                                        .connection_key
+                                                        .clone(),
+                                                    destination: Arc::downgrade(&destination),
+                                                },
+                                                job: retry_job,
+                                                checkpoint: None,
+                                            }),
+                                        };
+                                    }
                                     if let Err(send_error) = event_tx
                                         .send_async(AppEvent::TransferSkipped { transfer_id })
                                         .await
@@ -1787,6 +2296,7 @@ impl TransferManager {
                                         trimmed_channel_cap: None,
                                         reusable_sessions: Vec::new(),
                                         renamed_root: None,
+                                        paused_job: None,
                                     };
                                 }
                                 Err(error) => {
@@ -1830,6 +2340,35 @@ impl TransferManager {
                                     std::mem::drop(source_session);
                                     std::mem::drop(source_lease);
                                     std::mem::drop(dest_lease);
+                                    if is_pause_requested(&stop_reason) {
+                                        let _ = event_tx
+                                            .send_async(AppEvent::TransferPaused {
+                                                transfer_id,
+                                                bytes_done: 0,
+                                                bytes_total: None,
+                                            })
+                                            .await;
+                                        return CompletedTransfer {
+                                            transfer_id,
+                                            retry_route: None,
+                                            auto_requeue: None,
+                                            trimmed_channel_cap: None,
+                                            reusable_sessions: Vec::new(),
+                                            renamed_root: None,
+                                            paused_job: Some(PausedJob {
+                                                target: RetryConnection::DualRemote {
+                                                    source_key: source.connection_key.clone(),
+                                                    source: Arc::downgrade(&source),
+                                                    destination_key: destination
+                                                        .connection_key
+                                                        .clone(),
+                                                    destination: Arc::downgrade(&destination),
+                                                },
+                                                job: retry_job,
+                                                checkpoint: None,
+                                            }),
+                                        };
+                                    }
                                     if let Err(send_error) = event_tx
                                         .send_async(AppEvent::TransferSkipped { transfer_id })
                                         .await
@@ -1846,6 +2385,7 @@ impl TransferManager {
                                         trimmed_channel_cap: None,
                                         reusable_sessions: Vec::new(),
                                         renamed_root: None,
+                                        paused_job: None,
                                     };
                                 }
                                 Err(error) => {
@@ -1875,6 +2415,8 @@ impl TransferManager {
                             plan_id,
                             event_tx.clone(),
                             cancel.clone(),
+                            Arc::clone(&stop_reason),
+                            Arc::clone(&bandwidth),
                             conflict_context,
                             dest_host_port,
                             same_server,
@@ -1921,6 +2463,31 @@ impl TransferManager {
                                         ),
                                     ],
                                     renamed_root,
+                                    paused_job: None,
+                                }
+                            }
+                            TransferJobOutcome::Paused { checkpoint, .. } => {
+                                std::mem::drop(source_session);
+                                std::mem::drop(dest_session);
+                                std::mem::drop(source_lease);
+                                std::mem::drop(dest_lease);
+                                CompletedTransfer {
+                                    transfer_id,
+                                    retry_route: None,
+                                    auto_requeue: None,
+                                    trimmed_channel_cap: None,
+                                    reusable_sessions: Vec::new(),
+                                    renamed_root: None,
+                                    paused_job: Some(PausedJob {
+                                        target: RetryConnection::DualRemote {
+                                            source_key: source.connection_key.clone(),
+                                            source: Arc::downgrade(&source),
+                                            destination_key: destination.connection_key.clone(),
+                                            destination: Arc::downgrade(&destination),
+                                        },
+                                        job: retry_job,
+                                        checkpoint,
+                                    }),
                                 }
                             }
                             TransferJobOutcome::Skipped { reusable_session } => {
@@ -1949,6 +2516,7 @@ impl TransferManager {
                                     trimmed_channel_cap: None,
                                     reusable_sessions,
                                     renamed_root: None,
+                                    paused_job: None,
                                 }
                             }
                         }
@@ -2057,6 +2625,7 @@ async fn finish_failed_transfer(
             trimmed_channel_cap: reduced.or(Some(current_cap)),
             reusable_sessions: Vec::new(),
             renamed_root: None,
+            paused_job: None,
         };
     }
 
@@ -2085,6 +2654,26 @@ async fn finish_failed_transfer(
         trimmed_channel_cap: reduced,
         reusable_sessions: Vec::new(),
         renamed_root: None,
+        paused_job: None,
+    }
+}
+
+fn retry_connection_from_target(target: &TransferTarget) -> RetryConnection {
+    match target {
+        TransferTarget::LocalOnly => RetryConnection::LocalOnly,
+        TransferTarget::Remote(connection) => RetryConnection::Remote {
+            connection_key: connection.connection_key.clone(),
+            connection: Arc::downgrade(connection),
+        },
+        TransferTarget::DualRemote {
+            source,
+            destination,
+        } => RetryConnection::DualRemote {
+            source_key: source.connection_key.clone(),
+            source: Arc::downgrade(source),
+            destination_key: destination.connection_key.clone(),
+            destination: Arc::downgrade(destination),
+        },
     }
 }
 
@@ -2167,6 +2756,7 @@ async fn finish_failed_dual_transfer(
             trimmed_channel_cap: reduced.or(Some(source_cap.min(dest_cap))),
             reusable_sessions: Vec::new(),
             renamed_root: None,
+            paused_job: None,
         };
     }
 
@@ -2197,6 +2787,7 @@ async fn finish_failed_dual_transfer(
         trimmed_channel_cap: reduced,
         reusable_sessions: Vec::new(),
         renamed_root: None,
+        paused_job: None,
     }
 }
 
@@ -2456,6 +3047,7 @@ mod tests {
             RunningTransfer {
                 plan_id: plan_1,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_1, 1);
@@ -2476,6 +3068,7 @@ mod tests {
             RunningTransfer {
                 plan_id: plan_2,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_2, 1);
@@ -2516,6 +3109,7 @@ mod tests {
             RunningTransfer {
                 plan_id,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_id, 1);
@@ -2622,6 +3216,7 @@ mod tests {
             RunningTransfer {
                 plan_id: plan_1,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running.insert(
@@ -2629,6 +3224,7 @@ mod tests {
             RunningTransfer {
                 plan_id: plan_1,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_1, 2);
@@ -2641,6 +3237,7 @@ mod tests {
             trimmed_channel_cap: None,
             reusable_sessions: Vec::new(),
             renamed_root: None,
+            paused_job: None,
         });
 
         assert!(!manager.running.contains_key(&TransferId(1)));
@@ -2662,6 +3259,7 @@ mod tests {
             trimmed_channel_cap: None,
             reusable_sessions: Vec::new(),
             renamed_root: None,
+            paused_job: None,
         });
 
         assert!(!manager.running.contains_key(&TransferId(2)));
@@ -2696,6 +3294,7 @@ mod tests {
             RunningTransfer {
                 plan_id: plan_1,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_1, 1);
@@ -2722,6 +3321,7 @@ mod tests {
             trimmed_channel_cap: None,
             reusable_sessions: Vec::new(),
             renamed_root: None,
+            paused_job: None,
         });
 
         assert!(!manager.running.contains_key(&TransferId(1)));
@@ -2885,6 +3485,7 @@ mod tests {
             PlanningPlan {
                 root_job_id: TransferId(100),
                 cancel: CancellationToken::new(),
+                paused: false,
                 cancelled_children: HashSet::new(),
                 retry_command: dummy_start_command(),
             },
@@ -2951,6 +3552,7 @@ mod tests {
             PlanningPlan {
                 root_job_id: TransferId(100),
                 cancel: CancellationToken::new(),
+                paused: false,
                 cancelled_children: HashSet::new(),
                 retry_command: dummy_start_command(),
             },
@@ -3010,6 +3612,7 @@ mod tests {
             PlanningPlan {
                 root_job_id: TransferId(100),
                 cancel: CancellationToken::new(),
+                paused: false,
                 cancelled_children: HashSet::from([TransferId(101)]),
                 retry_command: dummy_start_command(),
             },
@@ -3320,6 +3923,7 @@ mod tests {
             RunningTransfer {
                 plan_id: plan_download,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_download, 1);
@@ -3344,6 +3948,7 @@ mod tests {
                 RunningTransfer {
                     plan_id: plan_download,
                     cancel: CancellationToken::new(),
+                    stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
                 },
             );
             *manager.running_per_plan.entry(plan_download).or_insert(0) += 1;
@@ -3501,6 +4106,7 @@ mod tests {
             RunningTransfer {
                 plan_id,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_id, 1);
@@ -3511,6 +4117,7 @@ mod tests {
             trimmed_channel_cap: Some(1),
             reusable_sessions: Vec::new(),
             renamed_root: None,
+            paused_job: None,
         });
         assert_eq!(
             manager
@@ -4036,6 +4643,7 @@ mod tests {
             TransferPlanId(9),
             ev_tx,
             cancel,
+            Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             conflict_ctx,
             PlanTransferFacts::default(),
             false,
@@ -4555,6 +5163,7 @@ mod tests {
                 RunningTransfer {
                     plan_id,
                     cancel: CancellationToken::new(),
+                    stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
                 },
             );
             *manager.running_per_plan.entry(plan_id).or_insert(0) += 1;
@@ -4680,6 +5289,7 @@ mod tests {
             RunningTransfer {
                 plan_id,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_id, 1);
@@ -4753,6 +5363,7 @@ mod tests {
             PlanningPlan {
                 root_job_id: TransferId(8890),
                 cancel: CancellationToken::new(),
+                paused: false,
                 cancelled_children: HashSet::new(),
                 retry_command: dummy_start_command(),
             },
@@ -4793,6 +5404,7 @@ mod tests {
             RunningTransfer {
                 plan_id,
                 cancel: CancellationToken::new(),
+                stop_reason: Arc::new(AtomicU8::new(STOP_REASON_NONE)),
             },
         );
         manager.running_per_plan.insert(plan_id, 1);
@@ -4843,6 +5455,7 @@ mod tests {
             PlanningPlan {
                 root_job_id: synthetic_root_id,
                 cancel: CancellationToken::new(),
+                paused: false,
                 cancelled_children: HashSet::new(),
                 retry_command: dummy_start_command(),
             },
@@ -4906,6 +5519,7 @@ mod tests {
             PlanningPlan {
                 root_job_id: synthetic_root_id,
                 cancel: CancellationToken::new(),
+                paused: false,
                 cancelled_children: HashSet::new(),
                 retry_command: dummy_start_command(),
             },

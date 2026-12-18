@@ -1534,6 +1534,8 @@ impl TransferStore {
                 changed
             }
             TransferEvent::PlanCancelled { plan_id } => self.set_plan_cancelled(*plan_id),
+            TransferEvent::PlanPaused { plan_id } => self.set_plan_paused(*plan_id),
+            TransferEvent::PlanResumed { plan_id } => self.set_plan_resumed(*plan_id),
             TransferEvent::PlanFailed { plan_id, error } => self.set_plan_terminal_state(
                 *plan_id,
                 TransferPlanState::Failed {
@@ -1628,6 +1630,29 @@ impl TransferStore {
                     true
                 }
             }
+            TransferEvent::JobPaused {
+                transfer_id,
+                bytes_done,
+                bytes_total,
+            } => {
+                let Some(job_index) = self.find_job_index(*transfer_id) else {
+                    return false;
+                };
+                if is_terminal_or_cancelling(&self.jobs[job_index].state) {
+                    return false;
+                }
+                let state = TransferState::Paused {
+                    bytes_done: *bytes_done,
+                    bytes_total: *bytes_total,
+                };
+                let job = &mut self.jobs[job_index];
+                if job.state == state {
+                    false
+                } else {
+                    job.state = state;
+                    true
+                }
+            }
             TransferEvent::Completed { transfer_id } => {
                 self.set_transfer_terminal(*transfer_id, TransferState::Completed)
             }
@@ -1651,13 +1676,148 @@ impl TransferStore {
         let job = &mut self.jobs[job_index];
         if matches!(
             job.state,
-            TransferState::Queued | TransferState::Running { .. }
+            TransferState::Queued | TransferState::Running { .. } | TransferState::Paused { .. }
         ) {
             job.state = TransferState::Cancelling;
             true
         } else {
             false
         }
+    }
+
+    pub fn has_paused(&self) -> bool {
+        self.plans
+            .iter()
+            .any(|plan| plan.state == TransferPlanState::Paused)
+            || self
+                .jobs
+                .iter()
+                .any(|job| matches!(job.state, TransferState::Paused { .. }))
+    }
+
+    fn set_plan_paused(&mut self, plan_id: TransferPlanId) -> bool {
+        let Some(plan_index) = self.plans.iter().position(|plan| plan.id == plan_id) else {
+            return false;
+        };
+        if matches!(
+            self.plans[plan_index].state,
+            TransferPlanState::Completed
+                | TransferPlanState::Cancelled
+                | TransferPlanState::Failed { .. }
+        ) {
+            return false;
+        }
+        let mut changed = false;
+        if self.plans[plan_index].state != TransferPlanState::Paused {
+            self.plans[plan_index].state = TransferPlanState::Paused;
+            changed = true;
+        }
+        let root_job_id = self.plans[plan_index].root_job_id;
+        let pause_job = |job: &mut TransferJob| -> bool {
+            match job.state {
+                TransferState::Queued | TransferState::Planning => {
+                    job.state = TransferState::Paused {
+                        bytes_done: 0,
+                        bytes_total: None,
+                    };
+                    true
+                }
+                TransferState::Running {
+                    bytes_done,
+                    bytes_total,
+                    ..
+                } => {
+                    job.state = TransferState::Paused {
+                        bytes_done,
+                        bytes_total,
+                    };
+                    true
+                }
+                TransferState::WaitingForConflictDecision { .. } => {
+                    job.state = TransferState::Paused {
+                        bytes_done: 0,
+                        bytes_total: None,
+                    };
+                    true
+                }
+                _ => false,
+            }
+        };
+        if self.plans[plan_index].child_jobs.is_empty() {
+            if let Some(root_idx) = self.find_job_index(root_job_id) {
+                changed |= pause_job(&mut self.jobs[root_idx]);
+            }
+        } else if let Some(range) = self.child_jobs_slice_range(plan_index) {
+            if let Some(root_idx) = self.find_job_index(root_job_id) {
+                changed |= pause_job(&mut self.jobs[root_idx]);
+            }
+            for job in &mut self.jobs[range] {
+                changed |= pause_job(job);
+            }
+        } else {
+            let matcher = IdMatcher::new(&self.plans[plan_index].child_jobs);
+            for job in &mut self.jobs {
+                if job.id == root_job_id || matcher.contains(job.id) {
+                    changed |= pause_job(job);
+                }
+            }
+        }
+        let conflicts_before = self.pending_conflicts.len();
+        self.pending_conflicts
+            .retain(|conflict| conflict.plan_id != plan_id);
+        if self.pending_conflicts.len() != conflicts_before {
+            changed = true;
+        }
+        // Pausing is non-terminal and must never set `just_finished_plan`.
+        changed
+    }
+
+    fn set_plan_resumed(&mut self, plan_id: TransferPlanId) -> bool {
+        let Some(plan_index) = self.plans.iter().position(|plan| plan.id == plan_id) else {
+            return false;
+        };
+        if self.plans[plan_index].state != TransferPlanState::Paused {
+            return false;
+        }
+        let mut changed = true;
+        self.plans[plan_index].state = if self.plans[plan_index].child_jobs.is_empty() {
+            TransferPlanState::Planning
+        } else {
+            TransferPlanState::Queued
+        };
+        let root_job_id = self.plans[plan_index].root_job_id;
+        let resume_job = |job: &mut TransferJob, is_planning_root: bool| -> bool {
+            if matches!(job.state, TransferState::Paused { .. }) {
+                job.state = if is_planning_root {
+                    TransferState::Planning
+                } else {
+                    TransferState::Queued
+                };
+                true
+            } else {
+                false
+            }
+        };
+        if self.plans[plan_index].child_jobs.is_empty() {
+            if let Some(root_idx) = self.find_job_index(root_job_id) {
+                changed |= resume_job(&mut self.jobs[root_idx], true);
+            }
+        } else if let Some(range) = self.child_jobs_slice_range(plan_index) {
+            if let Some(root_idx) = self.find_job_index(root_job_id) {
+                changed |= resume_job(&mut self.jobs[root_idx], false);
+            }
+            for job in &mut self.jobs[range] {
+                changed |= resume_job(job, false);
+            }
+        } else {
+            let matcher = IdMatcher::new(&self.plans[plan_index].child_jobs);
+            for job in &mut self.jobs {
+                if job.id == root_job_id || matcher.contains(job.id) {
+                    changed |= resume_job(job, false);
+                }
+            }
+        }
+        changed
     }
 
     /// Transition a retryable failed job back to `Queued` so subsequent
@@ -2003,6 +2163,7 @@ impl TransferStore {
         if matches!(
             self.plans[plan_index].state,
             TransferPlanState::Planning
+                | TransferPlanState::Paused
                 | TransferPlanState::Completed
                 | TransferPlanState::Cancelled
                 | TransferPlanState::Failed { .. }
@@ -3107,6 +3268,15 @@ pub enum AppCommand {
     RetryTransfer {
         transfer_id: TransferId,
     },
+    PauseTransferPlan {
+        plan_id: TransferPlanId,
+    },
+    ResumeTransferPlan {
+        plan_id: TransferPlanId,
+    },
+    PauseAllTransfers,
+    ResumeAllTransfers,
+    SetTransferBandwidthLimits(TransferBandwidthLimits),
     ResolveTransferConflict(ConflictDecisionCommand),
     AcceptHostKey(HostKeyDecisionCommand),
     RejectHostKey {
@@ -3270,6 +3440,12 @@ pub enum AppEvent {
     TransferPlanCancelled {
         plan_id: TransferPlanId,
     },
+    TransferPlanPaused {
+        plan_id: TransferPlanId,
+    },
+    TransferPlanResumed {
+        plan_id: TransferPlanId,
+    },
     TransferPlanFailed {
         plan_id: TransferPlanId,
         error: UserFacingError,
@@ -3277,6 +3453,11 @@ pub enum AppEvent {
     TransferConflict(TransferConflictPrompt),
     TransferRunning(TransferSnapshot),
     TransferProgress(TransferProgress),
+    TransferPaused {
+        transfer_id: TransferId,
+        bytes_done: u64,
+        bytes_total: Option<u64>,
+    },
     TransferWarning(TransferWarning),
     TransferCompleted {
         transfer_id: TransferId,
@@ -3368,6 +3549,12 @@ pub enum TransferEvent {
     PlanCancelled {
         plan_id: TransferPlanId,
     },
+    PlanPaused {
+        plan_id: TransferPlanId,
+    },
+    PlanResumed {
+        plan_id: TransferPlanId,
+    },
     PlanFailed {
         plan_id: TransferPlanId,
         error: UserFacingError,
@@ -3375,6 +3562,11 @@ pub enum TransferEvent {
     Conflict(TransferConflictPrompt),
     Running(TransferSnapshot),
     Progress(TransferProgress),
+    JobPaused {
+        transfer_id: TransferId,
+        bytes_done: u64,
+        bytes_total: Option<u64>,
+    },
     Warning(TransferWarning),
     Completed {
         transfer_id: TransferId,
@@ -3504,6 +3696,16 @@ impl AppEvent {
                     plan_id,
                 }))
             }
+            Self::TransferPlanPaused { plan_id } => {
+                RoutedEvent::Process(ProcessEvent::Transfer(TransferEvent::PlanPaused {
+                    plan_id,
+                }))
+            }
+            Self::TransferPlanResumed { plan_id } => {
+                RoutedEvent::Process(ProcessEvent::Transfer(TransferEvent::PlanResumed {
+                    plan_id,
+                }))
+            }
             Self::TransferPlanFailed { plan_id, error } => {
                 RoutedEvent::Process(ProcessEvent::Transfer(TransferEvent::PlanFailed {
                     plan_id,
@@ -3519,6 +3721,15 @@ impl AppEvent {
             Self::TransferProgress(progress) => {
                 RoutedEvent::Process(ProcessEvent::Transfer(TransferEvent::Progress(progress)))
             }
+            Self::TransferPaused {
+                transfer_id,
+                bytes_done,
+                bytes_total,
+            } => RoutedEvent::Process(ProcessEvent::Transfer(TransferEvent::JobPaused {
+                transfer_id,
+                bytes_done,
+                bytes_total,
+            })),
             Self::TransferWarning(warning) => {
                 RoutedEvent::Process(ProcessEvent::Transfer(TransferEvent::Warning(warning)))
             }
@@ -4408,10 +4619,51 @@ pub struct TransferPlan {
     pub conflict_policy: ConflictPolicy,
 }
 
+/// Persisted upload/download bandwidth limits in kilobytes per second (`None` = unlimited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransferBandwidthLimitConfig {
+    pub upload_kbps: Option<u64>,
+    pub download_kbps: Option<u64>,
+}
+
+impl TransferBandwidthLimitConfig {
+    /// Normalize `Some(0)` to `None` so unlimited has one canonical representation.
+    pub fn sanitize(&mut self) {
+        if self.upload_kbps == Some(0) {
+            self.upload_kbps = None;
+        }
+        if self.download_kbps == Some(0) {
+            self.download_kbps = None;
+        }
+    }
+
+    pub fn to_limits(self) -> TransferBandwidthLimits {
+        TransferBandwidthLimits {
+            upload_bytes_per_sec: self
+                .upload_kbps
+                .filter(|&kbps| kbps > 0)
+                .map(|kbps| kbps.saturating_mul(1024)),
+            download_bytes_per_sec: self
+                .download_kbps
+                .filter(|&kbps| kbps > 0)
+                .map(|kbps| kbps.saturating_mul(1024)),
+        }
+    }
+}
+
+/// Runtime upload/download bandwidth caps in bytes per second (`None` = unlimited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransferBandwidthLimits {
+    pub upload_bytes_per_sec: Option<u64>,
+    pub download_bytes_per_sec: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransferPlanState {
     Queued,
     Planning,
+    Paused,
     Completed,
     Cancelled,
     Failed { error: UserFacingError },
@@ -4429,6 +4681,10 @@ pub enum TransferState {
         bytes_done: u64,
         bytes_total: Option<u64>,
         started_at: Timestamp,
+    },
+    Paused {
+        bytes_done: u64,
+        bytes_total: Option<u64>,
     },
     Cancelling,
     Completed,
@@ -8494,6 +8750,127 @@ mod tests {
         assert!(
             store.find_plan(plan_id).is_none(),
             "superseded failed planning plan must be removed when retried"
+        );
+    }
+
+    #[test]
+    fn transfer_store_pause_resume_and_bandwidth_config_invariants() {
+        let mut cfg = crate::TransferBandwidthLimitConfig {
+            upload_kbps: Some(0),
+            download_kbps: Some(512),
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.upload_kbps, None);
+        assert_eq!(cfg.download_kbps, Some(512));
+        assert_eq!(
+            cfg.to_limits(),
+            crate::TransferBandwidthLimits {
+                upload_bytes_per_sec: None,
+                download_bytes_per_sec: Some(512 * 1024),
+            }
+        );
+
+        let now = Timestamp::from_secs_since_epoch(10);
+        let plan_id = TransferPlanId(10);
+        let root_id = TransferId(100);
+        let child_id = TransferId(101);
+        let mut store = TransferStore::default();
+        let root_job = TransferJob {
+            id: root_id,
+            direction: TransferDirection::Download,
+            source: TransferEndpoint::Remote(RemotePath::new("/srv/big.bin")),
+            destination: TransferEndpoint::Local(LocalPath::new("/tmp/big.bin")),
+            state: TransferState::Planning,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+            warnings: Vec::new(),
+            created_at: now,
+        };
+        let child_job = TransferJob {
+            id: child_id,
+            state: TransferState::Queued,
+            ..root_job.clone()
+        };
+        store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(crate::TransferPlanSnapshot {
+                plan: TransferPlan {
+                    id: plan_id,
+                    root_job_id: root_id,
+                    source_root: root_job.source.clone(),
+                    destination_root: root_job.destination.clone(),
+                    remote_connection_key: None,
+                    state: TransferPlanState::Planning,
+                    planned_count: 1,
+                    total_bytes: Some(1_000_000),
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::OverwriteAll,
+                },
+                root_job,
+            })),
+            now,
+        );
+        store.apply_event(
+            &TransferEvent::PlanProgress(crate::TransferPlanProgress {
+                plan_id,
+                planned_count: 1,
+                total_bytes: Some(1_000_000),
+                child_jobs: vec![child_job],
+            }),
+            now,
+        );
+        store.apply_event(&TransferEvent::PlanCompleted { plan_id }, now);
+        store.apply_event(
+            &TransferEvent::Progress(crate::TransferProgress {
+                transfer_id: child_id,
+                bytes_done: 250_000,
+                bytes_total: Some(1_000_000),
+            }),
+            now,
+        );
+
+        // Pausing preserves bytes_done and never sets just_finished_plan.
+        assert!(store.apply_event(&TransferEvent::PlanPaused { plan_id }, now));
+        assert_eq!(store.just_finished_plan, None);
+        assert!(store.has_paused());
+        assert_eq!(
+            store.find_plan(plan_id).expect("plan").state,
+            TransferPlanState::Paused
+        );
+        assert_eq!(
+            store.find_job(child_id).expect("child").state,
+            TransferState::Paused {
+                bytes_done: 250_000,
+                bytes_total: Some(1_000_000),
+            }
+        );
+
+        // JobPaused updates byte progress while paused.
+        assert!(store.apply_event(
+            &TransferEvent::JobPaused {
+                transfer_id: child_id,
+                bytes_done: 300_000,
+                bytes_total: Some(1_000_000),
+            },
+            now
+        ));
+        assert_eq!(
+            store.find_job(child_id).expect("child").state,
+            TransferState::Paused {
+                bytes_done: 300_000,
+                bytes_total: Some(1_000_000),
+            }
+        );
+
+        // Resuming moves plan and paused jobs back to Queued.
+        assert!(store.apply_event(&TransferEvent::PlanResumed { plan_id }, now));
+        assert!(!store.has_paused());
+        assert_eq!(
+            store.find_plan(plan_id).expect("plan").state,
+            TransferPlanState::Queued
+        );
+        assert_eq!(
+            store.find_job(child_id).expect("child").state,
+            TransferState::Queued
         );
     }
 

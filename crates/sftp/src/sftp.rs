@@ -1,3 +1,4 @@
+mod bandwidth;
 mod keyboard_interactive;
 mod known_hosts;
 #[cfg(test)]

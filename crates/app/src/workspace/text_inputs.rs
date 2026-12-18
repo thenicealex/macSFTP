@@ -11,6 +11,8 @@ use super::{Workspace, WorkspaceSurface};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum TextInputTarget {
     ProfileFilter,
+    UploadBandwidthLimit,
+    DownloadBandwidthLimit,
     GoToPath,
     ConflictRename(ConflictRequestId),
     InlineEdit,
@@ -31,6 +33,21 @@ impl Workspace {
                 TextInputTarget::ProfileFilter,
                 self.settings.profile_filter.value().to_string(),
                 "Filter saved connections…",
+            ));
+        }
+        if self.surface == WorkspaceSurface::Settings
+            && self.settings.section == SettingsSection::General
+        {
+            self.sync_bandwidth_limit_inputs_if_needed(cx);
+            drafts.push((
+                TextInputTarget::UploadBandwidthLimit,
+                self.settings.upload_limit_input.value().to_string(),
+                "Unlimited",
+            ));
+            drafts.push((
+                TextInputTarget::DownloadBandwidthLimit,
+                self.settings.download_limit_input.value().to_string(),
+                "Unlimited",
             ));
         }
         if self.go_to_path.open {
@@ -115,6 +132,14 @@ impl Workspace {
                                         workspace.settings.profile_filter.set_value(value);
                                         workspace.settings.profile_list_scroll =
                                             gpui_kit::ScrollHandle::new();
+                                    }
+                                    TextInputTarget::UploadBandwidthLimit => {
+                                        workspace.settings.upload_limit_input.set_value(value);
+                                        workspace.commit_bandwidth_limits(cx);
+                                    }
+                                    TextInputTarget::DownloadBandwidthLimit => {
+                                        workspace.settings.download_limit_input.set_value(value);
+                                        workspace.commit_bandwidth_limits(cx);
                                     }
                                     TextInputTarget::GoToPath if workspace.go_to_path.open => {
                                         workspace.go_to_path.input.set_value(value);
@@ -214,7 +239,14 @@ impl Workspace {
                 )
             });
             input.sync(&value, window, cx);
-            if fresh && target != TextInputTarget::ProfileFilter {
+            if fresh
+                && !matches!(
+                    target,
+                    TextInputTarget::ProfileFilter
+                        | TextInputTarget::UploadBandwidthLimit
+                        | TextInputTarget::DownloadBandwidthLimit
+                )
+            {
                 input.focus(window, cx);
                 // A pre-filled Go to Folder selects the path on creation: typing
                 // replaces it, an arrow key keeps it for editing.

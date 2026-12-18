@@ -274,6 +274,18 @@ fn main() {
         if let Err(error) = macsftp_platform::clear_previews_dir(&app_paths.previews_dir) {
             warn!(error = %error, "could not clear stale previews directory at launch");
         }
+        let initial_limits = config_store
+            .config()
+            .transfer_bandwidth_limits
+            .to_limits();
+        if (initial_limits.upload_bytes_per_sec.is_some()
+            || initial_limits.download_bytes_per_sec.is_some())
+            && let Some(controller) = cx.global::<RuntimeHandle>().controller.as_ref()
+        {
+            let _ = controller.client().try_send(
+                macsftp_core::AppCommand::SetTransferBandwidthLimits(initial_limits),
+            );
+        }
         cx.set_global(AppResources::load(app_paths, config_store));
         cx.set_global(SharedTransfers::default());
         let event_coordinator = AppEventCoordinator::start(event_receiver, cx);

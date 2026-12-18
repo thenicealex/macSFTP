@@ -189,13 +189,14 @@ use crate::app_actions::{
     MoveTabContextAction, MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab,
     NewTabInSlotAction, OpenCommandPalette, OpenLogFolder, OpenProfiles, OpenSelectedEntry,
     OpenSettings, OpenWithApplicationContextAction, OpenWithOtherContextAction, PageDown, PageUp,
-    ParentDirectory, PasteFiles, QuickLookSelection, ReconnectTab, RefreshPane, RenameEntry,
-    SearchDirectory, SelectAllEntries, SelectFirstEntry, SelectLastEntry, SelectNextEntry,
-    SelectNextEntryExtend, SelectPrevEntry, SelectPrevEntryExtend, ShowAbout, ShowInFinder,
-    ShowTransferDrawer, SortByDateModifiedAscending, SortByDateModifiedDescending,
-    SortByNameAscending, SortByNameDescending, SortBySizeAscending, SortBySizeDescending,
-    SwapActiveTabs, SwitchTabToLocalAction, TabSwitcherNext, TabSwitcherPrev, ToggleHiddenFiles,
-    TransferSelection, UploadEditedFile, UploadSelection, ZoomWindow,
+    ParentDirectory, PasteFiles, PauseAllTransfers, QuickLookSelection, ReconnectTab, RefreshPane,
+    RenameEntry, ResumeAllTransfers, SearchDirectory, SelectAllEntries, SelectFirstEntry,
+    SelectLastEntry, SelectNextEntry, SelectNextEntryExtend, SelectPrevEntry,
+    SelectPrevEntryExtend, ShowAbout, ShowInFinder, ShowTransferDrawer,
+    SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
+    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
+    SwitchTabToLocalAction, TabSwitcherNext, TabSwitcherPrev, ToggleHiddenFiles, TransferSelection,
+    UploadEditedFile, UploadSelection, ZoomWindow,
 };
 use crate::resources::ActiveResources;
 use crate::session_coordinator::SessionCoordinator;
@@ -1994,6 +1995,16 @@ impl Render for Workspace {
                 }
                 workspace.refresh_focused_pane(window, cx);
             }))
+            .on_action(
+                cx.listener(|workspace, _: &PauseAllTransfers, _window, cx| {
+                    workspace.pause_all_transfers(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, _: &ResumeAllTransfers, _window, cx| {
+                    workspace.resume_all_transfers(cx);
+                }),
+            )
             .on_action(
                 cx.listener(|workspace, _: &CancelAllTransfers, _window, cx| {
                     workspace.cancel_all_transfers(cx);

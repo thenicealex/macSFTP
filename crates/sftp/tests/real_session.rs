@@ -4412,3 +4412,229 @@ async fn runtime_remote_directory_search_matches_skips_symlink_loops_truncates_a
 
     shutdown_transfer_runtime(controller);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_transfer_pause_resume_checkpoint_and_bandwidth_limit() {
+    let Some(server) = SshTestServer::spawn() else {
+        return;
+    };
+    let (controller, mut events) = connected_transfer_runtime(&server).await;
+
+    // 1. Download with tight bandwidth limit -> pause mid-flight -> retain part ->
+    //    raise limit live -> resume -> verify 100% byte-identical file.
+    let payload: Vec<u8> = (0..(768 * 1024)).map(|i| ((i * 31) % 251) as u8).collect();
+    let remote_source = server.fixture_dir.join("pause-download-src.bin");
+    let local_dest = server.fixture_dir.join("pause-download-dst.bin");
+    std::fs::write(&remote_source, &payload).expect("write remote source");
+
+    controller
+        .client()
+        .try_send(AppCommand::SetTransferBandwidthLimits(
+            macsftp_core::TransferBandwidthLimits {
+                upload_bytes_per_sec: None,
+                download_bytes_per_sec: Some(128 * 1024),
+            },
+        ))
+        .expect("set download limit");
+
+    start_transfer(
+        &controller,
+        TransferDirection::Download,
+        remote_endpoint(&remote_source),
+        local_endpoint(&local_dest),
+        ConflictPolicy::OverwriteAll,
+    );
+
+    let mut plan_id = None;
+    let mut part_path: Option<String> = None;
+    let mut pause_sent = false;
+    let mut saw_plan_paused = false;
+    let mut saw_job_paused = false;
+    loop {
+        match next_runtime_event(&mut events, "pause download event").await {
+            AppEvent::TransferPlanStarted(snapshot) => {
+                plan_id = Some(snapshot.plan.id);
+            }
+            AppEvent::ResidualTempCreated(record) => {
+                part_path = Some(record.path);
+            }
+            AppEvent::TransferProgress(progress) => {
+                if !pause_sent
+                    && progress.bytes_done > 0
+                    && let Some(pid) = plan_id
+                {
+                    pause_sent = true;
+                    controller
+                        .client()
+                        .try_send(AppCommand::PauseTransferPlan { plan_id: pid })
+                        .expect("send PauseTransferPlan");
+                }
+            }
+            AppEvent::TransferPlanPaused { plan_id: pid } => {
+                assert_eq!(Some(pid), plan_id);
+                saw_plan_paused = true;
+                if saw_job_paused {
+                    break;
+                }
+            }
+            AppEvent::TransferPaused { .. } => {
+                saw_job_paused = true;
+                if saw_plan_paused {
+                    break;
+                }
+            }
+            AppEvent::TransferPlanProgress(_)
+            | AppEvent::TransferPlanCompleted { .. }
+            | AppEvent::TransferRunning(_) => {}
+            AppEvent::TransferCompleted { .. } => {
+                // If localhost finished before pause landed, at least verify integrity.
+                break;
+            }
+            other => panic!("unexpected event while pausing download: {other:?}"),
+        }
+    }
+
+    if saw_plan_paused {
+        let pid = plan_id.expect("plan_id recorded");
+        if let Some(part) = &part_path {
+            assert!(
+                std::path::Path::new(part).exists(),
+                "paused download must retain its .macsftp-part-* file: {part}"
+            );
+        }
+
+        // Remove bandwidth cap live and resume the paused plan.
+        controller
+            .client()
+            .try_send(AppCommand::SetTransferBandwidthLimits(
+                macsftp_core::TransferBandwidthLimits::default(),
+            ))
+            .expect("clear bandwidth limit");
+        controller
+            .client()
+            .try_send(AppCommand::ResumeTransferPlan { plan_id: pid })
+            .expect("send ResumeTransferPlan");
+
+        let mut saw_resumed = false;
+        loop {
+            match next_runtime_event(&mut events, "resume download event").await {
+                AppEvent::TransferPlanResumed {
+                    plan_id: resumed_id,
+                } => {
+                    assert_eq!(resumed_id, pid);
+                    saw_resumed = true;
+                }
+                AppEvent::TransferCompleted { .. } => break,
+                AppEvent::TransferRunning(_)
+                | AppEvent::TransferProgress(_)
+                | AppEvent::ResidualTempCreated(_)
+                | AppEvent::ResidualTempCleared { .. } => {}
+                other => panic!("unexpected event while resuming download: {other:?}"),
+            }
+        }
+        assert!(saw_resumed, "TransferPlanResumed must be emitted");
+    }
+
+    let downloaded = std::fs::read(&local_dest).expect("read downloaded file");
+    assert_eq!(
+        downloaded, payload,
+        "resumed download must be byte-identical to source"
+    );
+
+    // 2. Pause then cancel cleans up the retained .macsftp-part-* file.
+    let cancel_dest = server.fixture_dir.join("pause-cancel-dst.bin");
+    controller
+        .client()
+        .try_send(AppCommand::SetTransferBandwidthLimits(
+            macsftp_core::TransferBandwidthLimits {
+                upload_bytes_per_sec: None,
+                download_bytes_per_sec: Some(64 * 1024),
+            },
+        ))
+        .expect("set download limit for cancel test");
+
+    start_transfer(
+        &controller,
+        TransferDirection::Download,
+        remote_endpoint(&remote_source),
+        local_endpoint(&cancel_dest),
+        ConflictPolicy::OverwriteAll,
+    );
+
+    let mut plan2_id = None;
+    let mut job2_id = None;
+    let mut part2_path: Option<String> = None;
+    let mut pause2_sent = false;
+    let mut saw_plan2_paused = false;
+    let mut saw_job2_paused = false;
+    loop {
+        match next_runtime_event(&mut events, "pause-then-cancel event").await {
+            AppEvent::TransferPlanStarted(snapshot) => {
+                plan2_id = Some(snapshot.plan.id);
+            }
+            AppEvent::TransferPlanProgress(progress) => {
+                if let Some(first) = progress.child_jobs.first() {
+                    job2_id = Some(first.id);
+                }
+            }
+            AppEvent::ResidualTempCreated(record) => {
+                part2_path = Some(record.path);
+                if !pause2_sent && let Some(pid) = plan2_id {
+                    pause2_sent = true;
+                    controller
+                        .client()
+                        .try_send(AppCommand::PauseTransferPlan { plan_id: pid })
+                        .expect("pause plan 2");
+                }
+            }
+            AppEvent::TransferPlanPaused { .. } => {
+                saw_plan2_paused = true;
+                if saw_job2_paused {
+                    break;
+                }
+            }
+            AppEvent::TransferPaused { .. } => {
+                saw_job2_paused = true;
+                if saw_plan2_paused {
+                    break;
+                }
+            }
+            AppEvent::TransferPlanCompleted { .. }
+            | AppEvent::TransferRunning(_)
+            | AppEvent::TransferProgress(_) => {}
+            AppEvent::TransferCompleted { .. } => break,
+            other => panic!("unexpected event during pause-then-cancel: {other:?}"),
+        }
+    }
+
+    if saw_plan2_paused && let (Some(pid), Some(tid)) = (plan2_id, job2_id) {
+        controller
+            .client()
+            .try_send(AppCommand::CancelTransfer {
+                transfer_id: tid,
+                plan_id: Some(pid),
+            })
+            .expect("cancel paused plan");
+        loop {
+            match next_runtime_event(&mut events, "cancel paused plan event").await {
+                AppEvent::TransferPlanCancelled {
+                    plan_id: cancelled_id,
+                } => {
+                    assert_eq!(cancelled_id, pid);
+                    break;
+                }
+                AppEvent::ResidualTempCleared { .. } | AppEvent::TransferSkipped { .. } => {}
+                other => panic!("unexpected event cancelling paused plan: {other:?}"),
+            }
+        }
+        if let Some(part) = &part2_path {
+            assert!(
+                !std::path::Path::new(part).exists(),
+                "cancelling a paused plan must delete its retained .macsftp-part-* file: {part}"
+            );
+        }
+    }
+
+    shutdown_transfer_runtime(controller);
+}

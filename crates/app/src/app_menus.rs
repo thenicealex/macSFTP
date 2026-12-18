@@ -22,11 +22,12 @@ use crate::app_actions::{
     CompareSelectedFiles, CopyVersionInfo, DeleteSelection, DownloadSelection, FilterPane,
     FocusLeftPane, FocusRightPane, GoToPath, HideApplication, HideOtherApplications,
     MinimizeWindow, MoveTabToOppositePane, NewFolder, NewTab, NewWindow, OpenLogFolder,
-    OpenSettings, QuickLookSelection, Quit, ReconnectTab, RefreshPane, RenameEntry,
-    SearchDirectory, ShowAbout, ShowAllApplications, ShowTransferDrawer,
-    SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
-    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
-    ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection, ZoomWindow,
+    OpenSettings, PauseAllTransfers, QuickLookSelection, Quit, ReconnectTab, RefreshPane,
+    RenameEntry, ResumeAllTransfers, SearchDirectory, ShowAbout, ShowAllApplications,
+    ShowTransferDrawer, SortByDateModifiedAscending, SortByDateModifiedDescending,
+    SortByNameAscending, SortByNameDescending, SortBySizeAscending, SortBySizeDescending,
+    SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection,
+    ZoomWindow,
 };
 
 pub(crate) fn menu_bar() -> Vec<Menu> {
@@ -81,6 +82,8 @@ fn file_menu() -> Menu {
             MenuItem::action("Download", DownloadSelection),
             MenuItem::action("Quick Look", QuickLookSelection),
             MenuItem::action("Compare Selected Files", CompareSelectedFiles),
+            MenuItem::action("Pause All Transfers", PauseAllTransfers),
+            MenuItem::action("Resume All Transfers", ResumeAllTransfers),
             MenuItem::action("Cancel All Transfers", CancelAllTransfers),
             MenuItem::separator(),
             MenuItem::action("Close Tab", CloseTab),
@@ -298,6 +301,18 @@ mod tests {
                 Box::new(CompareSelectedFiles),
                 Some("cmd-shift-d"),
                 Some("CompareSelectedFiles"),
+            ),
+            (
+                "File ▸ Pause All Transfers".to_string(),
+                Box::new(PauseAllTransfers),
+                None,
+                Some("PauseAllTransfers"),
+            ),
+            (
+                "File ▸ Resume All Transfers".to_string(),
+                Box::new(ResumeAllTransfers),
+                None,
+                Some("ResumeAllTransfers"),
             ),
             (
                 "File ▸ Cancel All Transfers".to_string(),

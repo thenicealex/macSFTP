@@ -560,6 +560,12 @@ pub(crate) struct SettingsUi {
     pub(crate) profile_filter: InputState,
     /// `true` while the Profiles filter field owns key events.
     pub(crate) profile_filter_focused: bool,
+    /// Settings → General upload bandwidth limit draft (KB/s; empty = unlimited).
+    pub(crate) upload_limit_input: InputState,
+    /// Settings → General download bandwidth limit draft (KB/s; empty = unlimited).
+    pub(crate) download_limit_input: InputState,
+    /// Whether the bandwidth draft inputs have been initialized from config.
+    pub(crate) bandwidth_inputs_synced: bool,
     /// Settings → Editor external-editor override field. Committed to config
     /// on every edit (empty → None).
     pub(crate) external_editor_input: gpui_kit::Entity<gpui_kit::base::input::InputState>,
@@ -607,6 +613,9 @@ impl SettingsUi {
             section: crate::workspace::profiles::SettingsSection::General,
             profile_filter: InputState::new(),
             profile_filter_focused: false,
+            upload_limit_input: InputState::new(),
+            download_limit_input: InputState::new(),
+            bandwidth_inputs_synced: false,
             external_editor_input,
             _external_editor_subscription: external_editor_subscription,
             new_rule_pattern,

@@ -232,8 +232,20 @@ impl ActiveTransfers for App {
                 progress.bytes_done,
                 std::time::Instant::now(),
             ),
-            TransferEvent::Completed { transfer_id } | TransferEvent::Skipped { transfer_id } => {
+            TransferEvent::Completed { transfer_id }
+            | TransferEvent::Skipped { transfer_id }
+            | TransferEvent::JobPaused { transfer_id, .. } => {
                 transfers.rates.clear(*transfer_id);
+            }
+            TransferEvent::PlanPaused { plan_id } => {
+                if let Some(plan) = transfers.store.find_plan(*plan_id) {
+                    let root_id = plan.root_job_id;
+                    let child_ids = plan.child_jobs.clone();
+                    transfers.rates.clear(root_id);
+                    for id in child_ids {
+                        transfers.rates.clear(id);
+                    }
+                }
             }
             TransferEvent::Failed(failure) => transfers.rates.clear(failure.transfer_id),
             _ => {}

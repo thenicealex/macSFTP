@@ -18069,3 +18069,161 @@ fn directory_search_local_runs_in_background_and_reveals_nested_file(cx: &mut Te
     });
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[gpui_kit::test]
+fn transfer_pause_resume_actions_and_settings_bandwidth_limits_dispatch_commands(
+    cx: &mut TestAppContext,
+) {
+    use macsftp_core::{
+        TransferBandwidthLimits, TransferEvent, TransferPlan, TransferPlanId, TransferPlanProgress,
+        TransferPlanSnapshot, TransferPlanState, TransferProgress,
+    };
+
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. Seed a running transfer plan in SharedTransfers and verify Pause/Resume commands.
+    let plan_id = TransferPlanId(42);
+    let root_id = TransferId(420);
+    let child_id = TransferId(421);
+    let now = Timestamp::from_secs_since_epoch(100);
+    let root_job = TransferJob {
+        id: root_id,
+        direction: TransferDirection::Download,
+        source: TransferEndpoint::Remote(RemotePath::new("/srv/archive.tar")),
+        destination: TransferEndpoint::Local(LocalPath::new("/tmp/archive.tar")),
+        state: TransferState::Planning,
+        metadata_policy: MetadataPolicy::default(),
+        conflict_policy: ConflictPolicy::OverwriteAll,
+        warnings: Vec::new(),
+        created_at: now,
+    };
+    let child_job = TransferJob {
+        id: child_id,
+        state: TransferState::Queued,
+        ..root_job.clone()
+    };
+    cx.update(|_window, cx| {
+        cx.apply_transfer_event(
+            &TransferEvent::PlanStarted(Box::new(TransferPlanSnapshot {
+                plan: TransferPlan {
+                    id: plan_id,
+                    root_job_id: root_id,
+                    source_root: root_job.source.clone(),
+                    destination_root: root_job.destination.clone(),
+                    remote_connection_key: None,
+                    state: TransferPlanState::Planning,
+                    planned_count: 1,
+                    total_bytes: Some(2_000_000),
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::OverwriteAll,
+                },
+                root_job,
+            })),
+            now,
+        );
+        cx.apply_transfer_event(
+            &TransferEvent::PlanProgress(TransferPlanProgress {
+                plan_id,
+                planned_count: 1,
+                total_bytes: Some(2_000_000),
+                child_jobs: vec![child_job],
+            }),
+            now,
+        );
+        cx.apply_transfer_event(&TransferEvent::PlanCompleted { plan_id }, now);
+        cx.apply_transfer_event(
+            &TransferEvent::Progress(TransferProgress {
+                transfer_id: child_id,
+                bytes_done: 500_000,
+                bytes_total: Some(2_000_000),
+            }),
+            now,
+        );
+    });
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.pause_transfer_job(child_id, cx);
+    });
+    assert_eq!(
+        channels.command_rx.try_recv().ok(),
+        Some(AppCommand::PauseTransferPlan { plan_id })
+    );
+
+    // Applying PlanPaused clears rate sampler and keeps just_finished_plan == None.
+    cx.update(|_window, cx| {
+        assert!(cx.apply_transfer_event(&TransferEvent::PlanPaused { plan_id }, now));
+        assert_eq!(cx.transfers().just_finished_plan, None);
+        assert!(cx.transfers().has_paused());
+    });
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.resume_transfer_job(child_id, cx);
+    });
+    assert_eq!(
+        channels.command_rx.try_recv().ok(),
+        Some(AppCommand::ResumeTransferPlan { plan_id })
+    );
+
+    // Global PauseAllTransfers / ResumeAllTransfers actions dispatch cleanly.
+    cx.dispatch_action(crate::app_actions::PauseAllTransfers);
+    cx.run_until_parked();
+    assert_eq!(
+        channels.command_rx.try_recv().ok(),
+        Some(AppCommand::PauseAllTransfers)
+    );
+
+    cx.dispatch_action(crate::app_actions::ResumeAllTransfers);
+    cx.run_until_parked();
+    assert_eq!(
+        channels.command_rx.try_recv().ok(),
+        Some(AppCommand::ResumeAllTransfers)
+    );
+
+    // 2. Settings → General bandwidth limits validate, persist, and dispatch live command.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace
+            .settings
+            .upload_limit_input
+            .set_value("abc".to_string());
+        workspace
+            .settings
+            .download_limit_input
+            .set_value("1024".to_string());
+        workspace.commit_bandwidth_limits(cx);
+        assert!(
+            workspace.config_error.is_some(),
+            "non-numeric bandwidth limit must surface inline config_error"
+        );
+    });
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "invalid bandwidth input must not dispatch SetTransferBandwidthLimits"
+    );
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace
+            .settings
+            .upload_limit_input
+            .set_value("512".to_string());
+        workspace
+            .settings
+            .download_limit_input
+            .set_value("0".to_string());
+        workspace.commit_bandwidth_limits(cx);
+        assert!(workspace.config_error.is_none());
+        let saved = cx.resources().config.config().transfer_bandwidth_limits;
+        assert_eq!(saved.upload_kbps, Some(512));
+        assert_eq!(saved.download_kbps, None);
+    });
+    assert_eq!(
+        channels.command_rx.try_recv().ok(),
+        Some(AppCommand::SetTransferBandwidthLimits(
+            TransferBandwidthLimits {
+                upload_bytes_per_sec: Some(512 * 1024),
+                download_bytes_per_sec: None,
+            }
+        ))
+    );
+}

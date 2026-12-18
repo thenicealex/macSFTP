@@ -404,6 +404,34 @@ impl crate::workspace::Workspace {
                             on_preserve_permissions,
                             &theme,
                         ),
+                        settings_inset_divider(&theme),
+                        settings_action_row(
+                            "Upload speed limit (KB/s)",
+                            Some("Leave blank or 0 for unlimited."),
+                            div()
+                                .w(px(120.0))
+                                .child(self.render_text_input(
+                                    crate::workspace::TextInputTarget::UploadBandwidthLimit,
+                                    "settings-upload-limit-input",
+                                    cx,
+                                ))
+                                .into_any_element(),
+                            &theme,
+                        ),
+                        settings_inset_divider(&theme),
+                        settings_action_row(
+                            "Download speed limit (KB/s)",
+                            Some("Leave blank or 0 for unlimited."),
+                            div()
+                                .w(px(120.0))
+                                .child(self.render_text_input(
+                                    crate::workspace::TextInputTarget::DownloadBandwidthLimit,
+                                    "settings-download-limit-input",
+                                    cx,
+                                ))
+                                .into_any_element(),
+                            &theme,
+                        ),
                     ],
                     &theme,
                 ))
@@ -585,6 +613,67 @@ impl crate::workspace::Workspace {
         self.update_config_setting("metadata preserve_permissions", cx, |config| {
             config.set_metadata_preserve_permissions(preserve_permissions)
         });
+    }
+
+    pub(crate) fn sync_bandwidth_limit_inputs_if_needed(&mut self, cx: &gpui_kit::App) {
+        if self.settings.bandwidth_inputs_synced {
+            return;
+        }
+        let limits = cx.resources().config.config().transfer_bandwidth_limits;
+        self.settings.upload_limit_input.set_value(
+            limits
+                .upload_kbps
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        self.settings.download_limit_input.set_value(
+            limits
+                .download_kbps
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+        );
+        self.settings.bandwidth_inputs_synced = true;
+    }
+
+    pub(crate) fn commit_bandwidth_limits(&mut self, cx: &mut Context<Self>) {
+        fn parse_kbps(raw: &str) -> Result<Option<u64>, &'static str> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let value = trimmed.parse::<u64>().map_err(
+                |_| "Speed limits must be whole numbers in KB/s (or blank for unlimited).",
+            )?;
+            Ok((value > 0).then_some(value))
+        }
+
+        let upload_kbps = match parse_kbps(self.settings.upload_limit_input.value()) {
+            Ok(value) => value,
+            Err(message) => {
+                self.config_error = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        let download_kbps = match parse_kbps(self.settings.download_limit_input.value()) {
+            Ok(value) => value,
+            Err(message) => {
+                self.config_error = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        let limits = macsftp_core::TransferBandwidthLimitConfig {
+            upload_kbps,
+            download_kbps,
+        };
+        self.update_config_setting("transfer_bandwidth_limits", cx, |config| {
+            config.set_transfer_bandwidth_limits(limits)
+        });
+        let _ = self.send_command(
+            macsftp_core::AppCommand::SetTransferBandwidthLimits(limits.to_limits()),
+            cx,
+        );
     }
 
     /// Focus the Settings → Editor external-editor field (click or key entry).

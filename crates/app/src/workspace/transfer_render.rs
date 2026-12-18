@@ -99,6 +99,8 @@ impl crate::workspace::Workspace {
             rendered: Vec::new(),
         };
         let mut running = Vec::new();
+        let mut paused_total = 0usize;
+        let mut pausable_total = 0usize;
         let mut has_retryable_failed = false;
 
         let visible_jobs = cx.transfers().visible_jobs();
@@ -112,20 +114,34 @@ impl crate::workspace::Workspace {
                     ..
                 } => {
                     running.push((job.id, *bytes_done, *bytes_total));
+                    pausable_total += 1;
                     in_progress.total += 1;
                     if in_progress.rendered.len() < max_in_progress {
                         in_progress.rendered.push(job.clone());
                     }
                 }
-                TransferState::Planning
-                | TransferState::Cancelling
-                | TransferState::WaitingForConflictDecision { .. } => {
+                TransferState::Planning => {
+                    pausable_total += 1;
+                    in_progress.total += 1;
+                    if in_progress.rendered.len() < max_in_progress {
+                        in_progress.rendered.push(job.clone());
+                    }
+                }
+                TransferState::Paused { .. } => {
+                    paused_total += 1;
+                    in_progress.total += 1;
+                    if in_progress.rendered.len() < max_in_progress {
+                        in_progress.rendered.push(job.clone());
+                    }
+                }
+                TransferState::Cancelling | TransferState::WaitingForConflictDecision { .. } => {
                     in_progress.total += 1;
                     if in_progress.rendered.len() < max_in_progress {
                         in_progress.rendered.push(job.clone());
                     }
                 }
                 TransferState::Queued => {
+                    pausable_total += 1;
                     waiting.total += 1;
                     if waiting.rendered.len() < max_waiting {
                         waiting.rendered.push(job.clone());
@@ -152,12 +168,26 @@ impl crate::workspace::Workspace {
         let now = std::time::Instant::now();
         let agg = cx.rates().aggregate(&running, now);
 
+        let bandwidth_limits = cx.resources().config.config().transfer_bandwidth_limits;
+        let limit_badge_label = format_bandwidth_limit_badge(bandwidth_limits);
+
         // Drawer chrome: counts plus aggregate speed/ETA for running jobs.
         let agg_label = {
-            let mut s = format!(
-                "{} active · {} queued · {} done · {} failed",
-                in_progress.total, waiting.total, completed.total, failed.total
-            );
+            let mut s = if paused_total > 0 {
+                format!(
+                    "{} active · {} paused · {} queued · {} done · {} failed",
+                    in_progress.total.saturating_sub(paused_total),
+                    paused_total,
+                    waiting.total,
+                    completed.total,
+                    failed.total
+                )
+            } else {
+                format!(
+                    "{} active · {} queued · {} done · {} failed",
+                    in_progress.total, waiting.total, completed.total, failed.total
+                )
+            };
             if let Some(bps) = agg.speed_bps {
                 s.push_str(&format!(
                     " · {}",
@@ -275,6 +305,37 @@ impl crate::workspace::Workspace {
                         .text_color(theme.colors.text)
                         .child("Transfers"),
                 )
+                .when(pausable_total > 0, |header| {
+                    let workspace = workspace_entity.clone();
+                    header.child(
+                        icon_button(
+                            "pause-all-transfers",
+                            IconName::Pause,
+                            "Pause All Transfers",
+                        )
+                        .on_click(move |_event, _window, cx| {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.pause_all_transfers(cx);
+                            });
+                        }),
+                    )
+                })
+                .when(paused_total > 0, |header| {
+                    let workspace = workspace_entity.clone();
+                    header.child(
+                        icon_button(
+                            "resume-all-transfers",
+                            IconName::Play,
+                            "Resume All Transfers",
+                        )
+                        .icon_color(theme.colors.accent)
+                        .on_click(move |_event, _window, cx| {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.resume_all_transfers(cx);
+                            });
+                        }),
+                    )
+                })
                 .when(in_progress.total + waiting.total > 0, |header| {
                     let workspace = workspace_entity.clone();
                     header.child(
@@ -289,6 +350,30 @@ impl crate::workspace::Workspace {
                                 workspace.cancel_all_transfers(cx);
                             });
                         }),
+                    )
+                })
+                .when_some(limit_badge_label, |header, label| {
+                    header.child(
+                        div()
+                            .id("transfer-bandwidth-badge")
+                            .flex_none()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.colors.elevated_surface)
+                            .text_role(&theme, theme.typography.label)
+                            .text_color(theme.colors.accent)
+                            .cursor_pointer()
+                            .tooltip(text_tooltip(
+                                "Transfer speed limit (click to configure in Settings)",
+                            ))
+                            .on_click(move |_event, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::app_actions::OpenSettings),
+                                    cx,
+                                );
+                            })
+                            .child(label),
                     )
                 })
                 .when(has_retryable_failed, |header| {
@@ -534,6 +619,7 @@ impl crate::workspace::Workspace {
                 };
                 (label.into(), theme.colors.accent)
             }
+            TransferState::Paused { .. } => ("Paused".into(), theme.colors.warning),
             TransferState::Cancelling => ("Cancelling…".into(), theme.colors.warning),
             TransferState::Completed => ("Complete".into(), theme.colors.success),
             TransferState::Skipped => ("Skipped".into(), theme.colors.text_muted),
@@ -567,6 +653,22 @@ impl crate::workspace::Workspace {
                     std::time::Instant::now(),
                 );
                 crate::rate_sampler::format_running_detail(*bytes_done, *bytes_total, &snap).into()
+            }
+            TransferState::Paused {
+                bytes_done,
+                bytes_total,
+            } => {
+                // Intentionally omit speed and ETA while paused so stale rates never display.
+                match bytes_total {
+                    Some(total) if *total > 0 => format!(
+                        "{} / {}",
+                        format_size(Some(*bytes_done)),
+                        format_size(Some(*total))
+                    )
+                    .into(),
+                    _ if *bytes_done > 0 => format_size(Some(*bytes_done)),
+                    _ => "Paused".into(),
+                }
             }
             TransferState::Completed if !job.warnings.is_empty() => job
                 .warnings
@@ -613,6 +715,16 @@ impl crate::workspace::Workspace {
                 let shown = painted_progress(job_id, fraction, window, cx);
                 row.progress(shown, theme.colors.accent)
             }
+            TransferState::Paused {
+                bytes_done,
+                bytes_total,
+            } => {
+                let fraction = bytes_total
+                    .filter(|total| *total > 0)
+                    .map(|total| *bytes_done as f32 / total as f32)
+                    .unwrap_or(0.0);
+                row.progress(fraction, theme.colors.warning)
+            }
             TransferState::Completed => row.progress(1.0, theme.colors.success),
             _ => row,
         };
@@ -623,11 +735,32 @@ impl crate::workspace::Workspace {
             .iter()
             .any(|plan| plan.root_job_id == job_id);
         let workspace = cx.entity();
+        if matches!(
+            job.state,
+            TransferState::Planning | TransferState::Queued | TransferState::Running { .. }
+        ) {
+            let workspace = workspace.clone();
+            row = row.on_pause(move |_event, _window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.pause_transfer_job(job_id, cx);
+                });
+            });
+        }
+        if matches!(job.state, TransferState::Paused { .. }) {
+            let workspace = workspace.clone();
+            row = row.on_resume(move |_event, _window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.resume_transfer_job(job_id, cx);
+                });
+            });
+        }
         if matches!(job.state, TransferState::Planning)
             || (!is_plan_root
                 && matches!(
                     job.state,
-                    TransferState::Queued | TransferState::Running { .. }
+                    TransferState::Queued
+                        | TransferState::Running { .. }
+                        | TransferState::Paused { .. }
                 ))
         {
             let workspace = workspace.clone();
@@ -942,6 +1075,34 @@ impl crate::workspace::Workspace {
     }
 }
 
+fn format_kbps_short(kbps: u64) -> String {
+    if kbps >= 1024 {
+        let mb = kbps as f64 / 1024.0;
+        if (mb - mb.round()).abs() < 0.05 {
+            format!("{} MB/s", mb.round() as u64)
+        } else {
+            format!("{mb:.1} MB/s")
+        }
+    } else {
+        format!("{kbps} KB/s")
+    }
+}
+
+pub(crate) fn format_bandwidth_limit_badge(
+    limits: macsftp_core::TransferBandwidthLimitConfig,
+) -> Option<SharedString> {
+    let up = limits.upload_kbps.filter(|&v| v > 0);
+    let down = limits.download_kbps.filter(|&v| v > 0);
+    match (up, down) {
+        (None, None) => None,
+        (Some(u), None) => Some(format!("↑ {}", format_kbps_short(u)).into()),
+        (None, Some(d)) => Some(format!("↓ {}", format_kbps_short(d)).into()),
+        (Some(u), Some(d)) => {
+            Some(format!("↑ {} · ↓ {}", format_kbps_short(u), format_kbps_short(d)).into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use macsftp_core::{
@@ -1173,6 +1334,40 @@ mod tests {
         assert!(
             !failed.is_retryable(),
             "a non-retryable handoff failure must not offer the Retry control"
+        );
+    }
+
+    #[test]
+    fn bandwidth_limit_badge_formats_none_single_and_dual_caps() {
+        use macsftp_core::TransferBandwidthLimitConfig;
+
+        assert_eq!(
+            super::format_bandwidth_limit_badge(TransferBandwidthLimitConfig::default()),
+            None
+        );
+        assert_eq!(
+            super::format_bandwidth_limit_badge(TransferBandwidthLimitConfig {
+                upload_kbps: Some(512),
+                download_kbps: None,
+            })
+            .as_deref(),
+            Some("↑ 512 KB/s")
+        );
+        assert_eq!(
+            super::format_bandwidth_limit_badge(TransferBandwidthLimitConfig {
+                upload_kbps: None,
+                download_kbps: Some(2048),
+            })
+            .as_deref(),
+            Some("↓ 2 MB/s")
+        );
+        assert_eq!(
+            super::format_bandwidth_limit_badge(TransferBandwidthLimitConfig {
+                upload_kbps: Some(1536),
+                download_kbps: Some(10240),
+            })
+            .as_deref(),
+            Some("↑ 1.5 MB/s · ↓ 10 MB/s")
         );
     }
 }

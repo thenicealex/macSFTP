@@ -9,10 +9,11 @@ use crate::app_actions::{
     DeleteSelection, DownloadSelection, FilterPane, FocusLeftPane, FocusRightPane, GoToPath,
     MoveTabToOppositePane, NavigateBack, NavigateForward, NewFolder, NewTab, OpenCommandPalette,
     OpenLogFolder, OpenProfiles, OpenSelectedEntry, OpenSettings, ParentDirectory,
-    QuickLookSelection, ReconnectTab, RefreshPane, RenameEntry, SearchDirectory, ShowAbout,
-    ShowInFinder, ShowTransferDrawer, SortByDateModifiedAscending, SortByDateModifiedDescending,
-    SortByNameAscending, SortByNameDescending, SortBySizeAscending, SortBySizeDescending,
-    SwapActiveTabs, ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection,
+    PauseAllTransfers, QuickLookSelection, ReconnectTab, RefreshPane, RenameEntry,
+    ResumeAllTransfers, SearchDirectory, ShowAbout, ShowInFinder, ShowTransferDrawer,
+    SortByDateModifiedAscending, SortByDateModifiedDescending, SortByNameAscending,
+    SortByNameDescending, SortBySizeAscending, SortBySizeDescending, SwapActiveTabs,
+    ToggleHiddenFiles, TransferSelection, UploadEditedFile, UploadSelection,
 };
 
 /// Coarse availability predicate for a palette entry.
@@ -169,6 +170,22 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         keybinding: Some("⌘⇧D"),
         when: PaletteWhen::CanCompareSelectedFiles,
         action: || Box::new(CompareSelectedFiles),
+    },
+    PaletteCommand {
+        id: "PauseAllTransfers",
+        title: "Pause All Transfers",
+        keywords: &["pause", "suspend", "hold", "transfers", "queue"],
+        keybinding: None,
+        when: PaletteWhen::HasActiveTab,
+        action: || Box::new(PauseAllTransfers),
+    },
+    PaletteCommand {
+        id: "ResumeAllTransfers",
+        title: "Resume All Transfers",
+        keywords: &["resume", "continue", "unpause", "transfers", "queue"],
+        keybinding: None,
+        when: PaletteWhen::HasActiveTab,
+        action: || Box::new(ResumeAllTransfers),
     },
     PaletteCommand {
         id: "CancelAllTransfers",

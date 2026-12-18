@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use macsftp_core::{
@@ -14,15 +14,88 @@ use russh::client;
 use russh_sftp::client::error::Error as SftpError;
 use russh_sftp::client::{RawSftpSession, SftpSession};
 use russh_sftp::protocol::{FileAttributes, FileType as SftpFileType, OpenFlags, StatusCode};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use tracing::warn;
 
+use crate::bandwidth::{BandwidthDirection, BandwidthLimiter};
 use crate::transfer_planner::{PLAN_PROGRESS_BATCH_SIZE, is_same_or_descendant_path};
 
 use crate::session_actor::sftp_status_guidance;
+
+pub(crate) const STOP_REASON_NONE: u8 = 0;
+pub(crate) const STOP_REASON_CANCEL: u8 = 1;
+pub(crate) const STOP_REASON_PAUSE: u8 = 2;
+
+pub(crate) fn is_pause_requested(stop_reason: &AtomicU8) -> bool {
+    stop_reason.load(Ordering::Acquire) == STOP_REASON_PAUSE
+}
+
+/// Verified in-memory byte-offset checkpoint for resuming a paused transfer
+/// without splicing corrupted data if the source changed while paused (ADR-0009).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResumeCheckpoint {
+    pub(crate) part_path: String,
+    pub(crate) committed_offset: u64,
+    pub(crate) source_size: u64,
+    pub(crate) source_mtime: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PauseSnapshot {
+    checkpoint: Option<ResumeCheckpoint>,
+    bytes_done: u64,
+    bytes_total: Option<u64>,
+}
+
+/// Best-effort cleanup of a local `.macsftp-part-*` file retained by a paused plan
+/// when that paused plan is later cancelled or the runtime shuts down.
+pub(crate) async fn cleanup_paused_local_part(
+    part_path: &str,
+    transfer_id: TransferId,
+    event_tx: &flume::Sender<AppEvent>,
+) {
+    let local_path = LocalPath::new(part_path);
+    cleanup_local_temp(&local_path, event_tx, transfer_id, Some(transfer_id)).await;
+}
+
+/// Best-effort cleanup of a remote `.macsftp-part-*` file retained by a paused plan
+/// when that paused plan is later cancelled or the runtime shuts down.
+pub(crate) async fn cleanup_paused_remote_part(
+    connection: &crate::pool::SharedConnection,
+    part_path: &str,
+    transfer_id: TransferId,
+    event_tx: &flume::Sender<AppEvent>,
+) {
+    if connection.connection_lost.is_cancelled() {
+        return;
+    }
+    let cancel = CancellationToken::new();
+    let Ok((session, _)) =
+        open_transfer_session(&connection.handle, TransferDirection::Upload, &cancel).await
+    else {
+        return;
+    };
+    let remote_path = RemotePath::new(part_path);
+    match session {
+        TransferSession::Raw { session: raw, .. } => {
+            cleanup_remote_temp_raw(&raw, &remote_path, event_tx, transfer_id, Some(transfer_id))
+                .await;
+        }
+        TransferSession::Standard(sftp) => {
+            cleanup_remote_temp(
+                &sftp,
+                &remote_path,
+                event_tx,
+                transfer_id,
+                Some(transfer_id),
+            )
+            .await;
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct TransferConflictContext {
@@ -842,6 +915,9 @@ pub(crate) enum TransferJobOutcome {
     Completed {
         renamed_root: Option<(TransferEndpoint, TransferEndpoint)>,
     },
+    Paused {
+        checkpoint: Option<ResumeCheckpoint>,
+    },
     Skipped {
         reusable_session: bool,
     },
@@ -857,6 +933,9 @@ pub(crate) async fn run_transfer_job(
     plan_id: TransferPlanId,
     event_tx: flume::Sender<AppEvent>,
     cancel: CancellationToken,
+    stop_reason: Arc<AtomicU8>,
+    resume_checkpoint: Option<ResumeCheckpoint>,
+    bandwidth: Arc<BandwidthLimiter>,
     conflict_context: TransferConflictContext,
     connection_key: String,
     may_clear_destination: bool,
@@ -864,6 +943,7 @@ pub(crate) async fn run_transfer_job(
     // Conflict prompt details for downloads perform a best-effort remote stat;
     // its errors are not propagated, so only upload sessions are known clean.
     let mut skipped_during_conflict = false;
+    let mut pause_snapshot = PauseSnapshot::default();
     let original_destination = job.destination.clone();
     let mut renamed_root = None;
     let conflict_sessions = match job.direction {
@@ -922,6 +1002,10 @@ pub(crate) async fn run_transfer_job(
                         &job,
                         &event_tx,
                         &cancel,
+                        &stop_reason,
+                        resume_checkpoint.as_ref(),
+                        &bandwidth,
+                        &mut pause_snapshot,
                         &connection_key,
                     )
                     .await
@@ -952,6 +1036,10 @@ pub(crate) async fn run_transfer_job(
                         &job,
                         &event_tx,
                         &cancel,
+                        &stop_reason,
+                        resume_checkpoint.as_ref(),
+                        &bandwidth,
+                        &mut pause_snapshot,
                         may_clear_destination,
                     )
                     .await
@@ -1008,6 +1096,16 @@ pub(crate) async fn run_transfer_job(
                 reusable_session: true,
             },
         ),
+        Err(error) if error.code == ErrorCode::Cancelled && is_pause_requested(&stop_reason) => (
+            Some(AppEvent::TransferPaused {
+                transfer_id: job.id,
+                bytes_done: pause_snapshot.bytes_done,
+                bytes_total: pause_snapshot.bytes_total,
+            }),
+            TransferJobOutcome::Paused {
+                checkpoint: pause_snapshot.checkpoint,
+            },
+        ),
         Err(error) if error.code == ErrorCode::Cancelled => (
             Some(AppEvent::TransferSkipped {
                 transfer_id: job.id,
@@ -1033,6 +1131,7 @@ pub(crate) async fn run_local_copy_job(
     plan_id: TransferPlanId,
     event_tx: flume::Sender<AppEvent>,
     cancel: CancellationToken,
+    stop_reason: Arc<AtomicU8>,
     conflict_context: TransferConflictContext,
     facts: PlanTransferFacts,
     may_clear_destination: bool,
@@ -1080,6 +1179,14 @@ pub(crate) async fn run_local_copy_job(
                 reusable_session: false,
             },
         ),
+        Err(error) if error.code == ErrorCode::Cancelled && is_pause_requested(&stop_reason) => (
+            Some(AppEvent::TransferPaused {
+                transfer_id: job.id,
+                bytes_done: 0,
+                bytes_total: None,
+            }),
+            TransferJobOutcome::Paused { checkpoint: None },
+        ),
         Err(error) if error.code == ErrorCode::Cancelled => (
             Some(AppEvent::TransferSkipped {
                 transfer_id: job.id,
@@ -1108,6 +1215,8 @@ pub(crate) async fn run_remote_relay_job(
     plan_id: TransferPlanId,
     event_tx: flume::Sender<AppEvent>,
     cancel: CancellationToken,
+    stop_reason: Arc<AtomicU8>,
+    bandwidth: Arc<BandwidthLimiter>,
     conflict_context: TransferConflictContext,
     dest_host_port: String,
     same_server: bool,
@@ -1133,6 +1242,7 @@ pub(crate) async fn run_remote_relay_job(
                 &job,
                 &event_tx,
                 &cancel,
+                &bandwidth,
                 &dest_host_port,
                 same_server,
             )
@@ -1158,6 +1268,14 @@ pub(crate) async fn run_remote_relay_job(
             TransferJobOutcome::Skipped {
                 reusable_session: true,
             },
+        ),
+        Err(error) if error.code == ErrorCode::Cancelled && is_pause_requested(&stop_reason) => (
+            Some(AppEvent::TransferPaused {
+                transfer_id: job.id,
+                bytes_done: 0,
+                bytes_total: None,
+            }),
+            TransferJobOutcome::Paused { checkpoint: None },
         ),
         Err(error) if error.code == ErrorCode::Cancelled => (
             Some(AppEvent::TransferSkipped {
@@ -2410,6 +2528,7 @@ async fn upload_symlink_raw(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn upload_single_file_pipelined(
     transfer_session: &TransferSessionSlot,
     raw: &Arc<RawSftpSession>,
@@ -2417,6 +2536,10 @@ async fn upload_single_file_pipelined(
     job: &TransferJob,
     event_tx: &flume::Sender<AppEvent>,
     cancel: &CancellationToken,
+    stop_reason: &AtomicU8,
+    resume_checkpoint: Option<&ResumeCheckpoint>,
+    bandwidth: &Arc<BandwidthLimiter>,
+    pause_snapshot: &mut PauseSnapshot,
     connection_key: &str,
 ) -> Result<(), UserFacingError> {
     let (TransferEndpoint::Local(source), TransferEndpoint::Remote(destination)) =
@@ -2447,52 +2570,98 @@ async fn upload_single_file_pipelined(
             "Choose a regular file or directory to upload.",
         ));
     }
-    let bytes_total = Some(metadata.len());
+    let source_size = metadata.len();
+    let source_mtime = metadata
+        .modified()
+        .ok()
+        .map(|modified| Timestamp::from_system_time(modified).truncated_to_secs());
+    let bytes_total = Some(source_size);
     emit_transfer_running(event_tx, job, bytes_total).await?;
 
     ensure_remote_parent_directory_raw(transfer_session, raw, destination, cancel).await?;
     let temporary_destination = remote_temporary_path(destination, job.id);
-    let handle_packet = match raw
-        .open(
-            temporary_destination.as_str(),
-            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-            FileAttributes::empty(),
-        )
-        .await
+
+    // Verified byte-offset resume: only reuse the existing remote part file if
+    // source (size, mtime) matches the checkpoint and the part file is at least
+    // `committed_offset` bytes long.
+    let mut start_offset = 0u64;
+    let handle_packet = if let Some(checkpoint) = resume_checkpoint
+        && checkpoint.part_path == temporary_destination.as_str()
+        && checkpoint.committed_offset > 0
+        && checkpoint.committed_offset <= source_size
+        && checkpoint.source_size == source_size
+        && checkpoint.source_mtime == source_mtime
+        && let Ok(part_attrs) = raw.stat(temporary_destination.as_str()).await
+        && part_attrs.attrs.size.unwrap_or(0) >= checkpoint.committed_offset
+        && let Ok(packet) = raw
+            .open(
+                temporary_destination.as_str(),
+                OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
     {
-        Ok(packet) => Ok(packet),
-        Err(open_err) => {
-            // A previous attempt of this job may have left a temporary file.
-            // Clean it up and retry opening.
-            if cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, None).await {
-                raw.open(
-                    temporary_destination.as_str(),
-                    OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-                    FileAttributes::empty(),
-                )
-                .await
-                .map_err(remote_destination_create_error)
-            } else {
-                Err(remote_destination_create_error(open_err))
-            }
+        if part_attrs.attrs.size.unwrap_or(0) > checkpoint.committed_offset {
+            let mut trunc = FileAttributes::empty();
+            trunc.size = Some(checkpoint.committed_offset);
+            let _ = raw.setstat(temporary_destination.as_str(), trunc).await;
         }
-    }?;
+        start_offset = checkpoint.committed_offset;
+        packet
+    } else {
+        match raw
+            .open(
+                temporary_destination.as_str(),
+                OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                FileAttributes::empty(),
+            )
+            .await
+        {
+            Ok(packet) => Ok(packet),
+            Err(open_err) => {
+                // A previous attempt of this job may have left a temporary file.
+                // Clean it up and retry opening.
+                if cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, None)
+                    .await
+                {
+                    raw.open(
+                        temporary_destination.as_str(),
+                        OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                        FileAttributes::empty(),
+                    )
+                    .await
+                    .map_err(remote_destination_create_error)
+                } else {
+                    Err(remote_destination_create_error(open_err))
+                }
+            }
+        }?
+    };
     let handle = handle_packet.handle;
-    emit_residual_temp_created(
-        event_tx,
-        ResidualTempRecord {
-            connection_key: connection_key.to_string(),
-            direction: job.direction,
-            transfer_id: job.id,
-            path: temporary_destination.as_str().to_string(),
-            created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
-        },
-    )
-    .await;
+    if start_offset == 0 {
+        emit_residual_temp_created(
+            event_tx,
+            ResidualTempRecord {
+                connection_key: connection_key.to_string(),
+                direction: job.direction,
+                transfer_id: job.id,
+                path: temporary_destination.as_str().to_string(),
+                created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+            },
+        )
+        .await;
+    }
+    let committed_tracker = Arc::new(AtomicU64::new(start_offset));
     let copy_result = async {
         let mut source_file = tokio::fs::File::open(source.as_str())
             .await
             .map_err(|error| local_transfer_error("Upload Item Unavailable", &error))?;
+        if start_offset > 0 {
+            source_file
+                .seek(std::io::SeekFrom::Start(start_offset))
+                .await
+                .map_err(|error| local_transfer_error("Upload Item Unavailable", &error))?;
+        }
 
         let writer = crate::pipelined_writer::PipelinedUploadWriter::new(
             raw.clone(),
@@ -2500,7 +2669,10 @@ async fn upload_single_file_pipelined(
             bytes_total,
         )
         .with_chunk_size(chunk_size)
-        .with_window_capacity(crate::pipelined_writer::optimal_window_capacity(chunk_size));
+        .with_window_capacity(crate::pipelined_writer::optimal_window_capacity(chunk_size))
+        .with_start_offset(start_offset)
+        .with_bandwidth_limiter(Arc::clone(bandwidth))
+        .with_committed_offset(Arc::clone(&committed_tracker));
 
         let upload_result = writer
             .upload_from(&mut source_file, job.id, event_tx, cancel)
@@ -2521,6 +2693,18 @@ async fn upload_single_file_pipelined(
     }
     .await;
     if let Err(error) = copy_result {
+        if error.code == ErrorCode::Cancelled && is_pause_requested(stop_reason) {
+            let committed = committed_tracker.load(Ordering::Acquire);
+            pause_snapshot.bytes_done = committed;
+            pause_snapshot.bytes_total = bytes_total;
+            pause_snapshot.checkpoint = Some(ResumeCheckpoint {
+                part_path: temporary_destination.as_str().to_string(),
+                committed_offset: committed,
+                source_size,
+                source_mtime,
+            });
+            return Err(error);
+        }
         cleanup_remote_temp_raw(raw, &temporary_destination, event_tx, job.id, Some(job.id)).await;
         return Err(error);
     }
@@ -2649,12 +2833,14 @@ async fn remote_relay_symlink(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remote_relay_transfer(
     source_session: &TransferSessionSlot,
     dest_session: &TransferSessionSlot,
     job: &TransferJob,
     event_tx: &flume::Sender<AppEvent>,
     cancel: &CancellationToken,
+    bandwidth: &Arc<BandwidthLimiter>,
     dest_host_port: &str,
     same_server: bool,
 ) -> Result<(), UserFacingError> {
@@ -2810,6 +2996,7 @@ async fn remote_relay_transfer(
             job.id,
             event_tx,
             cancel,
+            bandwidth,
         )
         .await;
 
@@ -2899,6 +3086,7 @@ async fn relay_sftp_stream(
     transfer_id: TransferId,
     event_tx: &flume::Sender<AppEvent>,
     cancel: &CancellationToken,
+    bandwidth: &Arc<BandwidthLimiter>,
 ) -> Result<(), UserFacingError> {
     struct RelayReadResult {
         offset: u64,
@@ -2960,6 +3148,16 @@ async fn relay_sftp_stream(
                 next_offset += u64::from(chunk_size);
                 (offset, chunk_size)
             };
+
+            if bandwidth
+                .acquire(BandwidthDirection::Download, u64::from(read_len), cancel)
+                .await
+                .is_err()
+            {
+                in_flight_reads.abort_all();
+                in_flight_writes.abort_all();
+                return Err(cancelled_transfer_error());
+            }
 
             let raw = Arc::clone(source_raw);
             let handle = source_handle.to_string();
@@ -3045,6 +3243,15 @@ async fn relay_sftp_stream(
                     let handle = dest_handle.to_string();
                     let offset = chunk.offset;
                     let len = data.len() as u32;
+                    if bandwidth
+                        .acquire(BandwidthDirection::Upload, u64::from(len), cancel)
+                        .await
+                        .is_err()
+                    {
+                        in_flight_reads.abort_all();
+                        in_flight_writes.abort_all();
+                        return Err(cancelled_transfer_error());
+                    }
                     in_flight_writes.spawn(async move {
                         let result = match raw.write(handle, offset, data).await {
                             Ok(status) if status.status_code == StatusCode::Ok => Ok(()),
@@ -3194,6 +3401,7 @@ fn unsupported_file_type_error() -> UserFacingError {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_single_file_pipelined(
     transfer_session: &TransferSessionSlot,
     raw: &Arc<RawSftpSession>,
@@ -3201,6 +3409,10 @@ async fn download_single_file_pipelined(
     job: &TransferJob,
     event_tx: &flume::Sender<AppEvent>,
     cancel: &CancellationToken,
+    stop_reason: &AtomicU8,
+    resume_checkpoint: Option<&ResumeCheckpoint>,
+    bandwidth: &Arc<BandwidthLimiter>,
+    pause_snapshot: &mut PauseSnapshot,
     may_clear_destination: bool,
 ) -> Result<(), UserFacingError> {
     let (TransferEndpoint::Remote(source), TransferEndpoint::Local(destination)) =
@@ -3243,44 +3455,73 @@ async fn download_single_file_pipelined(
         return Err(unsupported_file_type_error());
     }
     let bytes_total = source_metadata.size;
+    let source_mtime = source_metadata
+        .mtime
+        .map(|secs| Timestamp::from_secs_since_epoch(u64::from(secs)));
     emit_transfer_running(event_tx, job, bytes_total).await?;
 
     ensure_local_parent_directory(transfer_session, destination, cancel).await?;
     let temporary_destination = local_temporary_path(destination, job.id);
-    let mut destination_file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temporary_destination.as_str())
-        .await
+
+    // Verified byte-offset resume: only reuse the existing local part file if
+    // source (size, mtime) matches the checkpoint and the part file is a regular
+    // file with length >= committed_offset.
+    let mut start_offset = 0u64;
+    let mut destination_file = if let Some(checkpoint) = resume_checkpoint
+        && let Some(total) = bytes_total
+        && checkpoint.part_path == temporary_destination.as_str()
+        && checkpoint.committed_offset > 0
+        && checkpoint.committed_offset <= total
+        && checkpoint.source_size == total
+        && checkpoint.source_mtime == source_mtime
+        && let Ok(part_meta) = tokio::fs::symlink_metadata(temporary_destination.as_str()).await
+        && part_meta.is_file()
+        && part_meta.len() >= checkpoint.committed_offset
+        && let Ok(file) = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(temporary_destination.as_str())
+            .await
     {
-        Ok(file) => Ok(file),
-        Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
-            // A previous attempt of this job may have left a temporary file.
-            // Clean it up and retry opening.
-            if cleanup_local_temp(&temporary_destination, event_tx, job.id, None).await {
-                tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(temporary_destination.as_str())
-                    .await
-                    .map_err(local_destination_create_error)
-            } else {
-                Err(local_destination_create_error(open_err))
+        start_offset = checkpoint.committed_offset;
+        file
+    } else {
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(temporary_destination.as_str())
+            .await
+        {
+            Ok(file) => Ok(file),
+            Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A previous attempt of this job may have left a temporary file.
+                // Clean it up and retry opening.
+                if cleanup_local_temp(&temporary_destination, event_tx, job.id, None).await {
+                    tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(temporary_destination.as_str())
+                        .await
+                        .map_err(local_destination_create_error)
+                } else {
+                    Err(local_destination_create_error(open_err))
+                }
             }
-        }
-        Err(open_err) => Err(local_destination_create_error(open_err)),
-    }?;
-    emit_residual_temp_created(
-        event_tx,
-        ResidualTempRecord {
-            connection_key: "local".to_string(),
-            direction: job.direction,
-            transfer_id: job.id,
-            path: temporary_destination.as_str().to_string(),
-            created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
-        },
-    )
-    .await;
+            Err(open_err) => Err(local_destination_create_error(open_err)),
+        }?
+    };
+    if start_offset == 0 {
+        emit_residual_temp_created(
+            event_tx,
+            ResidualTempRecord {
+                connection_key: "local".to_string(),
+                direction: job.direction,
+                transfer_id: job.id,
+                path: temporary_destination.as_str().to_string(),
+                created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+            },
+        )
+        .await;
+    }
     if let Some(total) = bytes_total
         && total > 0
         && let Err(error) = destination_file.set_len(total).await
@@ -3288,6 +3529,7 @@ async fn download_single_file_pipelined(
         cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
         return Err(local_transfer_error("Download Preparation Failed", &error));
     }
+    let committed_tracker = Arc::new(AtomicU64::new(start_offset));
     let copy_result = async {
         let handle_packet = raw
             .open(source.as_str(), OpenFlags::READ, FileAttributes::empty())
@@ -3307,7 +3549,10 @@ async fn download_single_file_pipelined(
             bytes_total,
         )
         .with_chunk_size(chunk_size)
-        .with_window_capacity(crate::pipelined_reader::optimal_window_capacity(chunk_size));
+        .with_window_capacity(crate::pipelined_reader::optimal_window_capacity(chunk_size))
+        .with_start_offset(start_offset)
+        .with_bandwidth_limiter(Arc::clone(bandwidth))
+        .with_committed_offset(Arc::clone(&committed_tracker));
         let result = reader
             .download_to(&mut destination_file, job.id, event_tx, cancel)
             .await;
@@ -3318,6 +3563,20 @@ async fn download_single_file_pipelined(
     }
     .await;
     if let Err(error) = copy_result {
+        if error.code == ErrorCode::Cancelled && is_pause_requested(stop_reason) {
+            let committed = committed_tracker.load(Ordering::Acquire);
+            pause_snapshot.bytes_done = committed;
+            pause_snapshot.bytes_total = bytes_total;
+            if let Some(total) = bytes_total {
+                pause_snapshot.checkpoint = Some(ResumeCheckpoint {
+                    part_path: temporary_destination.as_str().to_string(),
+                    committed_offset: committed,
+                    source_size: total,
+                    source_mtime,
+                });
+            }
+            return Err(error);
+        }
         cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
         return Err(error);
     }
@@ -6512,6 +6771,10 @@ mod tests {
                     warnings: Vec::new(),
                     created_at: Timestamp::from_secs_since_epoch(1),
                 };
+                let stop_reason =
+                    std::sync::atomic::AtomicU8::new(crate::transfer_job::STOP_REASON_NONE);
+                let bandwidth = Arc::new(crate::bandwidth::BandwidthLimiter::unlimited());
+                let mut pause_snapshot = crate::transfer_job::PauseSnapshot::default();
                 let result = crate::transfer_job::upload_single_file_pipelined(
                     &slot,
                     &raw,
@@ -6519,6 +6782,10 @@ mod tests {
                     &job,
                     &event_tx,
                     &CancellationToken::new(),
+                    &stop_reason,
+                    None,
+                    &bandwidth,
+                    &mut pause_snapshot,
                     "test:22",
                 )
                 .await;
@@ -6596,12 +6863,14 @@ mod tests {
                     warnings: Vec::new(),
                     created_at: Timestamp::from_secs_since_epoch(1),
                 };
+                let bandwidth = Arc::new(crate::bandwidth::BandwidthLimiter::unlimited());
                 let result = crate::transfer_job::remote_relay_transfer(
                     &src_slot,
                     &dst_slot,
                     &job,
                     &event_tx,
                     &CancellationToken::new(),
+                    &bandwidth,
                     "dest:22",
                     false,
                 )

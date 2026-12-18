@@ -11,7 +11,7 @@ macSFTP 是使用 GPUI 和 `russh + russh-sftp` 构建的 macOS 原生 SFTP 客�
 当前能力：
 
 - 多窗口、每窗口多标签；本地与远端目录浏览；
-- 文件和目录上传、下载、取消、重试及冲突处理；
+- 文件和目录上传、下载、暂停/恢复（带源元数据校验的断点续传）、上传/下载独立限速、取消、重试及冲突处理；
 - 密码、私钥、keyboard-interactive 和 SSH agent 认证；
 - 单跳 saved-profile jump host 和显式 ProxyCommand；
 - OpenSSH-compatible `known_hosts` 子集；
@@ -130,7 +130,9 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 
 ## 8. 传输模型
 
-目录传输必须使用 `TransferPlan`，不能伪装成单文件 job。planning 流式发布 child jobs；首个 child 立即可见，后续批量发布。`TransferManager` 是唯一的进程级传输调度 owner，统一承接四类传输方向（`Upload`、`Download`、`LocalCopy`、`RemoteTransfer`，见 ADR-0004、ADR-0008），runtime 将传输、取消、重试和冲突决定交给它；browsing actor 只提供连接 lease 与远端规划（`PlanRemoteDownload`）所需的独立 channel，不维护另一条传输队列。传输状态至少区分 planning、queued、running、waiting-for-conflict、completed、skipped、cancelled 和 failed。
+目录传输必须使用 `TransferPlan`，不能伪装成单文件 job。planning 流式发布 child jobs；首个 child 立即可见，后续批量发布。`TransferManager` 是唯一的进程级传输调度 owner，统一承接四类传输方向（`Upload`、`Download`、`LocalCopy`、`RemoteTransfer`，见 ADR-0004、ADR-0008、ADR-0009），runtime 将传输、暂停/恢复、限速更新、取消、重试和冲突决定交给它；browsing actor 只提供连接 lease 与远端规划（`PlanRemoteDownload`）所需的独立 channel，不维护另一条传输队列。传输状态至少区分 planning、queued、running、paused、waiting-for-conflict、completed、skipped、cancelled 和 failed。
+
+暂停/恢复与上传/下载独立限速遵循 ADR-0009：暂停在途 plan 时通过 `STOP_REASON_PAUSE` 协作中止 worker，保留 `.macsftp-part-<id>` 并记录内存 `ResumeCheckpoint { part_path, committed_offset, source_size, source_mtime }`，同时立即丢弃该 plan 的全部 `TransferChannelLease` 与 `IdleChannelLease` 以归还服务器 `MaxSessions` 槽位；恢复前重新校验源 `(size, mtime)` 与 part 长度，一致则截断/seek 从 `committed_offset` 续传，不一致则清理旧 part 从 `0` 重传；对已暂停 plan 再次取消或应用退出时立即清理保留的 `.macsftp-part-*`（失败记入 `ResidualTempStore`）。进程级 `BandwidthLimiter` 维护独立的 `upload` 与 `download` 异步令牌桶（`AtomicU64` 速率，`0` 为零锁无限速快路，动态调速通过 `Notify` 即刻生效且响应 `CancellationToken`）：上传扣 `upload` 桶、下载扣 `download` 桶、`RemoteTransfer` 双向各扣对应桶、`LocalCopy` 不限速。
 
 传输 session 按 plan + 方向复用，不为每个文件新开 channel（`RemoteTransfer` 为源读/目标写按各自方向分桶复用，互不挤占槽位）。channel open、subsystem、SFTP INIT 和 limits 协商要 4 个 RTT，在大量小文件的目录传输里比数据本身更贵：`TransferManager` 在 plan 内保留 idle 的 `TransferSessionSlot`（并随 `IdleChannelLease` 计入连接总通道数），job 正常完成或在冲突判定阶段跳过后才归还；下载/中转过程中取消或失败的 session 不复用。plan 没有 pending/running 时立即丢弃（server 端的 sftp 进程随之退出并自动释放通道计数）；同 plan 复用自身 idle session 时不重复扣减新通道预算，跨 plan 或新 tab 并发时则受总通道上限约束并在阻塞时按需淘汰空闲 session。session 必须在 job task 内打开，禁止在调度循环里 await——否则每个 start 串行付出 4 个 RTT，小文件吞吐会被钉在一组 RTT 一个文件。
 
@@ -314,7 +316,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 
 - transfer drawer 是传输任务的唯一主视图，不得在多个无关位置分别显示完整进度；active、queued、completed、failed 分组，completed/failed 默认可折叠。
 - 分组标题（In Progress, Waiting, Complete, Failed）与抽屉主标题采用加粗/中等字重，并遵循 macOS 抽屉/分节标题排版规范。
-- 每个 transfer row 显示方向图标（`Upload` / `Download` / `Copy` / `Transfers`）、源、目标、状态（无字节总量时 `LocalCopy` 显示 `"Copying…"`，远端传输显示 `"Transferring…"`）、进度、速度、ETA 和主操作；cancel 和 retry 使用 icon button 与 tooltip，危险操作要求确认或支持撤销；行条目支持圆角悬浮高亮反馈。
+- 每个 transfer row 显示方向图标（`Upload` / `Download` / `Copy` / `Transfers`）、源、目标、状态（无字节总量时 `LocalCopy` 显示 `"Copying…"`，远端传输显示 `"Transferring…"`；暂停时显示 `"Paused"` 并保留已完成进度比例、清空速度与 ETA 采样器禁止显示冻结旧速度）、进度、速度、ETA 和主操作；pause（`pause.svg`）、resume（`play.svg`）、cancel 和 retry 使用 icon button 与 tooltip；抽屉头部提供 Pause All / Resume All / Cancel All 控制，以及限速生效时的紧凑标签（点击跳转 `Settings → General`）；行条目支持圆角悬浮高亮反馈。
 - progress 更新节流，视觉变化平滑，但不得用动画隐藏真实停滞；planning 阶段持续显示已发现数量和估算总字节。
 - conflict 不是错误；等待用户决策时 row 状态必须是 `WaitingForConflictDecision`，不能显示为 failed。
 - 面板默认展开 160px，保留手动调整、最小高度和全局队列所有权；面板内提供收起按钮，底部常驻 Transfers 入口，不改变传输执行或连接安全语义。
@@ -342,7 +344,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - Settings 固定为三个分类：General（外观、行为、传输偏好、诊断）、Editor（外部编辑器与关联规则）、Saved Connections（Profile 管理）；不按单项设置拆分更多分类。
 - 外观选择立即预览；`System` 跟随窗口 appearance，固定为 Light 或 Dark 时不被系统外观变化覆盖。
 - General 中的 `Confirm before delete` 是删除 modal 里 “Don’t ask again” 的唯一恢复入口；`Show hidden local files` 与 `Show hidden server files` 分别读写 `show_local_hidden_files` / `show_remote_hidden_files`（加载旧版 `config.json` 时兼容迁移 `show_hidden_files`），作为新建或切换到 `Local`/`Remote` tab 时的初始默认值；工作区路径栏按钮、右键菜单、View 菜单和 `⌘⇧.` 只切换当前活动 tab 的 `show_hidden`，不反向覆盖全局 `config.json`；本地隐藏判定覆盖点文件与 macOS `UF_HIDDEN` 标志（`LocalEntry::is_hidden`）。
-- 传输元数据偏好（保留 mtime / permissions）适用于用户发起的上传和下载；remote-edit 回传固定保留 mtime，因为其冲突基线由本地临时文件的 mtime 推导。
+- 传输元数据偏好（保留 mtime / permissions）适用于用户发起的上传和下载；remote-edit 回传固定保留 mtime，因为其冲突基线由本地临时文件的 mtime 推导。`Settings → General → Transfers` 同时提供独立的 **Upload speed limit (KB/s)** 与 **Download speed limit (KB/s)** 输入（留空或 `0` 归一化为无限制），持久化于 `config.json` 的 `transfer_bandwidth_limits` 并在启动与修改时即时通过 `AppCommand::SetTransferBandwidthLimits` 下发。
 - 配置保存失败必须在 Settings 内行内展示，且每个分类都要能看到该错误，不能使用 toast，也不能静默丢弃错误。
 - 离散配置写入统一经过 `Workspace::finish_config_change`：成功后清除错误并 `refresh_windows()`，让其他窗口的开关和菜单不保留旧快照；失败时写入同一行内错误。调用点不得各自复制 `match` 和错误文案；高频的编辑器输入通过同一错误收口，但不强制跨窗口重绘。
 - 文件表头的排序列使用嵌入的 `arrow_up.svg` / `arrow_down.svg` 图标，不用文本箭头；排序按钮的无障碍 label 必须保留方向和列名。

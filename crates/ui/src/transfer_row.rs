@@ -25,6 +25,8 @@ pub struct TransferRow {
     progress: Option<f32>,
     progress_color: Option<Hsla>,
     detail_label: SharedString,
+    on_pause: Option<ClickHandler>,
+    on_resume: Option<ClickHandler>,
     on_cancel: Option<ClickHandler>,
     on_retry: Option<ClickHandler>,
     on_reveal: Option<ClickHandler>,
@@ -47,6 +49,8 @@ pub fn transfer_row(
         progress: None,
         progress_color: None,
         detail_label: "".into(),
+        on_pause: None,
+        on_resume: None,
         on_cancel: None,
         on_retry: None,
         on_reveal: None,
@@ -67,6 +71,22 @@ impl TransferRow {
 
     pub fn detail(mut self, label: impl Into<SharedString>) -> Self {
         self.detail_label = label.into();
+        self
+    }
+
+    pub fn on_pause(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_pause = Some(Box::new(handler));
+        self
+    }
+
+    pub fn on_resume(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_resume = Some(Box::new(handler));
         self
     }
 
@@ -107,6 +127,23 @@ impl RenderOnce for TransferRow {
             TransferDirection::RemoteTransfer => IconName::Transfers,
         };
 
+        let pause_button = self.on_pause.map(|handler| {
+            icon_button(
+                ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "pause".into()),
+                IconName::Pause,
+                "Pause Transfer",
+            )
+            .on_click(move |event, window, cx| handler(event, window, cx))
+        });
+        let resume_button = self.on_resume.map(|handler| {
+            icon_button(
+                ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "resume".into()),
+                IconName::Play,
+                "Resume Transfer",
+            )
+            .icon_color(theme.colors.accent)
+            .on_click(move |event, window, cx| handler(event, window, cx))
+        });
         let cancel_button = self.on_cancel.map(|handler| {
             icon_button(
                 ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "cancel".into()),
@@ -180,6 +217,8 @@ impl RenderOnce for TransferRow {
                             .child(self.state_label),
                     )
                     .children(reveal_button)
+                    .children(pause_button)
+                    .children(resume_button)
                     .children(cancel_button)
                     .children(retry_button),
             )

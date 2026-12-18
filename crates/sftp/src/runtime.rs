@@ -1113,6 +1113,66 @@ async fn command_dispatch_loop(
                 }
             }
 
+            Ok(AppCommand::PauseTransferPlan { plan_id }) => {
+                if let Err(error) = transfer_manager_tx
+                    .send_async(TransferManagerRequest::PausePlan { plan_id })
+                    .await
+                {
+                    warn!(
+                        error = %error,
+                        "transfer pause could not reach transfer manager"
+                    );
+                }
+            }
+
+            Ok(AppCommand::ResumeTransferPlan { plan_id }) => {
+                if let Err(error) = transfer_manager_tx
+                    .send_async(TransferManagerRequest::ResumePlan { plan_id })
+                    .await
+                {
+                    warn!(
+                        error = %error,
+                        "transfer resume could not reach transfer manager"
+                    );
+                }
+            }
+
+            Ok(AppCommand::PauseAllTransfers) => {
+                if let Err(error) = transfer_manager_tx
+                    .send_async(TransferManagerRequest::PauseAll)
+                    .await
+                {
+                    warn!(
+                        error = %error,
+                        "pause-all command could not reach transfer manager"
+                    );
+                }
+            }
+
+            Ok(AppCommand::ResumeAllTransfers) => {
+                if let Err(error) = transfer_manager_tx
+                    .send_async(TransferManagerRequest::ResumeAll)
+                    .await
+                {
+                    warn!(
+                        error = %error,
+                        "resume-all command could not reach transfer manager"
+                    );
+                }
+            }
+
+            Ok(AppCommand::SetTransferBandwidthLimits(limits)) => {
+                if let Err(error) = transfer_manager_tx
+                    .send_async(TransferManagerRequest::SetBandwidthLimits(limits))
+                    .await
+                {
+                    warn!(
+                        error = %error,
+                        "bandwidth limit update could not reach transfer manager"
+                    );
+                }
+            }
+
             Ok(AppCommand::ResolveTransferConflict(command)) => {
                 if let Err(error) = transfer_manager_tx
                     .send_async(TransferManagerRequest::ResolveConflict {

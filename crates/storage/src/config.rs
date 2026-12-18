@@ -35,6 +35,9 @@ pub struct AppConfig {
     /// edit baseline depends on the uploaded file preserving its mtime.
     #[serde(default)]
     pub metadata_policy: macsftp_core::MetadataPolicy,
+    /// Optional upload and download bandwidth caps in KB/s (ADR-0009).
+    #[serde(default)]
+    pub transfer_bandwidth_limits: macsftp_core::TransferBandwidthLimitConfig,
 }
 
 impl AppConfig {
@@ -59,6 +62,7 @@ impl AppConfig {
                 && !app.starts_with('-')
                 && !app.chars().any(macsftp_core::is_bidi_or_control)
         });
+        self.transfer_bandwidth_limits.sanitize();
     }
 }
 
@@ -73,6 +77,7 @@ impl Default for AppConfig {
             external_editor: None,
             editor_rules: Vec::new(),
             metadata_policy: macsftp_core::MetadataPolicy::default(),
+            transfer_bandwidth_limits: macsftp_core::TransferBandwidthLimitConfig::default(),
         }
     }
 }
@@ -275,6 +280,14 @@ impl ConfigStore {
         preserve_permissions: bool,
     ) -> Result<(), ConfigError> {
         self.modify(|config| config.metadata_policy.preserve_permissions = preserve_permissions)
+    }
+
+    pub fn set_transfer_bandwidth_limits(
+        &mut self,
+        mut limits: macsftp_core::TransferBandwidthLimitConfig,
+    ) -> Result<(), ConfigError> {
+        limits.sanitize();
+        self.modify(|config| config.transfer_bandwidth_limits = limits)
     }
 
     fn save(&self) -> Result<(), ConfigError> {
@@ -631,6 +644,38 @@ mod tests {
             .clone();
         assert!(!final_config.metadata_policy.preserve_mtime);
         assert!(!final_config.metadata_policy.preserve_permissions);
+        cleanup(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
+    }
+
+    #[test]
+    fn transfer_bandwidth_limits_round_trip_and_normalize_zero() {
+        let path = temp_config_path("bandwidth-limits");
+        let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
+        cleanup(&path);
+
+        let mut store = ConfigStore::open(path.clone()).expect("open default config");
+        assert_eq!(
+            store.config().transfer_bandwidth_limits,
+            macsftp_core::TransferBandwidthLimitConfig::default()
+        );
+        store
+            .set_transfer_bandwidth_limits(macsftp_core::TransferBandwidthLimitConfig {
+                upload_kbps: Some(2048),
+                download_kbps: Some(0),
+            })
+            .expect("save bandwidth limits");
+
+        let reloaded = ConfigStore::open(path.clone()).expect("reload bandwidth limits");
+        assert_eq!(
+            reloaded.config().transfer_bandwidth_limits.upload_kbps,
+            Some(2048)
+        );
+        assert_eq!(
+            reloaded.config().transfer_bandwidth_limits.download_kbps,
+            None,
+            "Some(0) must normalize to None"
+        );
         cleanup(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
     }
