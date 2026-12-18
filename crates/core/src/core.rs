@@ -14,6 +14,8 @@ mod permissions;
 pub use permissions::*;
 mod remote_edit;
 pub use remote_edit::*;
+mod transfer_exclude;
+pub use transfer_exclude::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TabId(pub u64);
@@ -3204,6 +3206,9 @@ pub enum FileKind {
     Unknown,
 }
 
+/// Commands sent from UI/app to the SFTP runtime over a small bounded channel
+/// (capacity 64); boxing `StartTransferCommand` at every call site is not justified.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     CloseTab {
@@ -3341,6 +3346,10 @@ pub struct StartTransferCommand {
     pub destination: TransferEndpoint,
     pub metadata_policy: MetadataPolicy,
     pub conflict_policy: ConflictPolicy,
+    /// Snapshot of exclusion patterns captured when the transfer started.
+    /// Applied only when recursively expanding directory children so explicitly
+    /// selected top-level items are never silently dropped.
+    pub exclude_patterns: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

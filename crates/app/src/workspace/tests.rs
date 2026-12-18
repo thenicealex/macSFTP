@@ -18227,3 +18227,96 @@ fn transfer_pause_resume_actions_and_settings_bandwidth_limits_dispatch_commands
         ))
     );
 }
+
+#[gpui_kit::test]
+fn settings_transfer_exclude_patterns_persist_and_propagate_to_user_transfers(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    cx.run_until_parked();
+    while channels.command_rx.try_recv().is_ok() {}
+
+    // 1. Invalid nested path is rejected with inline config_error.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace
+            .settings
+            .exclude_pattern_input
+            .set_value("src/nested".to_string());
+        workspace.add_transfer_exclude_pattern(cx);
+        assert!(
+            workspace.config_error.is_some(),
+            "nested path pattern must surface inline config_error"
+        );
+        assert!(
+            cx.resources()
+                .config
+                .config()
+                .transfer_exclude_patterns
+                .is_empty()
+        );
+    });
+
+    // 2. Comma-separated input + preset addition + removal persist cleanly.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace
+            .settings
+            .exclude_pattern_input
+            .set_value("*.log, .DS_Store".to_string());
+        workspace.add_transfer_exclude_pattern(cx);
+        assert!(workspace.config_error.is_none());
+        assert!(workspace.settings.exclude_pattern_input.value().is_empty());
+
+        workspace.add_transfer_exclude_preset("node_modules/", cx);
+        assert_eq!(
+            cx.resources().config.config().transfer_exclude_patterns,
+            vec!["*.log", ".DS_Store", "node_modules/"]
+        );
+
+        workspace.remove_transfer_exclude_pattern(1, cx);
+        assert_eq!(
+            cx.resources().config.config().transfer_exclude_patterns,
+            vec!["*.log", "node_modules/"]
+        );
+    });
+
+    // 3. User-initiated upload carries the configured exclude_patterns snapshot.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        connect_right_with(workspace, test_settings(), None, window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    let scope = RemoteEventScope::new(DEFAULT_REMOTE_TAB_ID, SessionId(1), 1);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.handle_window_event(
+            WindowEvent::TabConnected(RemoteScoped::new(
+                scope.clone(),
+                TabConnected {
+                    remote_root: RemotePath::new(TEST_REMOTE_ROOT),
+                },
+            )),
+            window,
+            cx,
+        );
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let left_id = workspace.left_tab().expect("left tab").id;
+        workspace.begin_upload_between(
+            left_id,
+            DEFAULT_REMOTE_TAB_ID,
+            vec![LocalPath::new("/tmp/project")],
+            cx,
+        );
+    });
+    match channels
+        .command_rx
+        .try_recv()
+        .expect("upload must dispatch StartTransfer")
+    {
+        AppCommand::StartTransfer(cmd) => {
+            assert_eq!(cmd.exclude_patterns, vec!["*.log", "node_modules/"]);
+        }
+        other => panic!("expected StartTransfer, got {other:?}"),
+    }
+}

@@ -331,7 +331,8 @@ impl LocalUploadPlanner {
                 let entry =
                     entry.map_err(|error| planning_io_error("Item Couldn’t Be Read", &error))?;
                 let file_name = entry.file_name();
-                if file_name.to_string_lossy().chars().any(is_bidi_or_control) {
+                let file_name_lossy = file_name.to_string_lossy();
+                if file_name_lossy.chars().any(is_bidi_or_control) {
                     return Err(UserFacingError::new(
                         ErrorCode::Unknown,
                         "Unsafe File Name",
@@ -348,6 +349,14 @@ impl LocalUploadPlanner {
 
                 let file_type = file_type
                     .map_err(|error| planning_io_error("Item Couldn’t Be Checked", &error))?;
+
+                if macsftp_core::is_excluded_entry(
+                    &file_name_lossy,
+                    file_type.is_dir(),
+                    &self.command.exclude_patterns,
+                ) {
+                    continue;
+                }
 
                 if file_type.is_dir() {
                     self.emit_child(path.clone(), destination.clone(), 0)?;
@@ -492,7 +501,8 @@ impl LocalUploadPlanner {
                 let entry =
                     entry.map_err(|error| planning_io_error("Item Couldn’t Be Read", &error))?;
                 let file_name = entry.file_name();
-                if file_name.to_string_lossy().chars().any(is_bidi_or_control) {
+                let file_name_lossy = file_name.to_string_lossy();
+                if file_name_lossy.chars().any(is_bidi_or_control) {
                     return Err(UserFacingError::new(
                         ErrorCode::Unknown,
                         "Unsafe File Name",
@@ -509,6 +519,14 @@ impl LocalUploadPlanner {
 
                 let file_type = file_type
                     .map_err(|error| planning_io_error("Item Couldn’t Be Checked", &error))?;
+
+                if macsftp_core::is_excluded_entry(
+                    &file_name_lossy,
+                    file_type.is_dir(),
+                    &self.command.exclude_patterns,
+                ) {
+                    continue;
+                }
 
                 if file_type.is_dir() {
                     self.emit_local_copy_child(path.clone(), destination.clone(), 0)?;
@@ -760,6 +778,7 @@ mod tests {
             destination: TransferEndpoint::Remote(macsftp_core::RemotePath::new(destination)),
             metadata_policy: MetadataPolicy::default(),
             conflict_policy: ConflictPolicy::default(),
+            exclude_patterns: Vec::new(),
         }
     }
 
@@ -990,6 +1009,7 @@ mod tests {
             destination: TransferEndpoint::Remote(macsftp_core::RemotePath::new("/uploads")),
             metadata_policy: MetadataPolicy::default(),
             conflict_policy: ConflictPolicy::default(),
+            exclude_patterns: Vec::new(),
         };
         let (plan, root_job) = new_plan(
             &command,
@@ -1067,6 +1087,7 @@ mod tests {
             destination: TransferEndpoint::Remote(macsftp_core::RemotePath::new("/uploads")),
             metadata_policy: MetadataPolicy::default(),
             conflict_policy: ConflictPolicy::default(),
+            exclude_patterns: Vec::new(),
         };
         let (plan, root_job) = new_plan(
             &command,
@@ -1321,6 +1342,109 @@ mod tests {
             }
         }
         assert!(seen_failed, "TransferPlanFailed event must be emitted");
+
+        std::fs::remove_dir_all(&fixture_root).expect("remove fixture directory");
+    }
+
+    #[test]
+    fn local_upload_and_copy_exclude_rules_prune_dirs_and_keep_explicit_root() {
+        let fixture_root = std::env::temp_dir().join(format!(
+            "macsftp-planner-exclude-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let root_dir = fixture_root.join("node_modules");
+        std::fs::create_dir_all(root_dir.join("src")).expect("create src");
+        std::fs::create_dir_all(root_dir.join("node_modules/nested")).expect("create nested dir");
+        std::fs::write(root_dir.join("keep.rs"), b"keep").expect("write keep.rs");
+        std::fs::write(root_dir.join("src/debug.log"), b"skip").expect("write debug.log");
+        std::fs::write(root_dir.join("src/.DS_Store"), b"skip").expect("write .DS_Store");
+        std::fs::write(root_dir.join("node_modules/nested/dep.js"), b"skip").expect("write dep.js");
+
+        let patterns = vec![
+            "node_modules/".to_string(),
+            "*.log".to_string(),
+            ".DS_Store".to_string(),
+        ];
+
+        // 1. Upload: explicitly selected root named `node_modules` is preserved,
+        //    while nested `node_modules/`, `*.log`, and `.DS_Store` are skipped.
+        let mut upload_cmd = command(LocalPath::new(root_dir.display().to_string()), "/uploads");
+        upload_cmd.exclude_patterns = patterns.clone();
+        let (plan, root_job) = new_plan(
+            &upload_cmd,
+            TransferPlanId(40),
+            TransferId(40),
+            macsftp_core::Timestamp::from_secs_since_epoch(1),
+        );
+        let (event_tx, _event_rx) = flume::bounded(16);
+        let upload_jobs = plan_local_upload(
+            upload_cmd,
+            plan.id,
+            root_job,
+            std::sync::Arc::new(AtomicU64::new(41)),
+            event_tx,
+            CancellationToken::new(),
+        )
+        .expect("upload plan succeeds");
+        let upload_names: Vec<String> = upload_jobs
+            .iter()
+            .map(|job| match &job.destination {
+                TransferEndpoint::Remote(path) => path.as_str().to_string(),
+                TransferEndpoint::Local(path) => path.as_str().to_string(),
+            })
+            .collect();
+        assert_eq!(
+            upload_names,
+            vec![
+                "/uploads/node_modules",
+                "/uploads/node_modules/keep.rs",
+                "/uploads/node_modules/src",
+            ]
+        );
+
+        // 2. LocalCopy uses the exact same exclusion semantics.
+        let dest_dir = fixture_root.join("dest");
+        let mut copy_cmd = StartTransferCommand {
+            tab_id: macsftp_core::TabId(1),
+            session_epoch: 0,
+            profile_id: ProfileId::default(),
+            remote_connection_key: None,
+            destination_remote: None,
+            direction: TransferDirection::LocalCopy,
+            sources: vec![TransferEndpoint::Local(LocalPath::new(
+                root_dir.display().to_string(),
+            ))],
+            destination: TransferEndpoint::Local(LocalPath::new(dest_dir.display().to_string())),
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+            exclude_patterns: patterns,
+        };
+        copy_cmd.exclude_patterns.push("keep.rs".to_string());
+        let (copy_plan, copy_root) = new_plan(
+            &copy_cmd,
+            TransferPlanId(50),
+            TransferId(50),
+            macsftp_core::Timestamp::from_secs_since_epoch(1),
+        );
+        let (copy_tx, _copy_rx) = flume::bounded(16);
+        let copy_jobs = super::plan_local_copy(
+            copy_cmd,
+            copy_plan.id,
+            copy_root,
+            std::sync::Arc::new(AtomicU64::new(51)),
+            copy_tx,
+            CancellationToken::new(),
+        )
+        .expect("copy plan succeeds");
+        assert_eq!(
+            copy_jobs.len(),
+            2,
+            "only root dir and src dir should remain"
+        );
 
         std::fs::remove_dir_all(&fixture_root).expect("remove fixture directory");
     }

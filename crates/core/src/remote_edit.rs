@@ -329,6 +329,7 @@ impl RemoteEditLifecycle {
             // An edit temp is always ours to overwrite; a download must never
             // prompt the user.
             conflict_policy: ConflictPolicy::OverwriteAll,
+            exclude_patterns: Vec::new(),
         });
         Ok(StartedEdit {
             session_id: id,
@@ -706,6 +707,7 @@ impl RemoteEditLifecycle {
             destination: TransferEndpoint::Local(conflict_remote_path(&session.local_temp_path)),
             metadata_policy: MetadataPolicy::default(),
             conflict_policy: ConflictPolicy::OverwriteAll,
+            exclude_patterns: Vec::new(),
         }))
     }
 
@@ -957,6 +959,7 @@ fn build_edit_upload_command(
         // The edit layer already ran its own divergence check, or the user
         // explicitly chose "Replace Server File".
         conflict_policy: ConflictPolicy::OverwriteAll,
+        exclude_patterns: Vec::new(),
     })
 }
 

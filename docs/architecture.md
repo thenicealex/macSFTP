@@ -11,7 +11,7 @@ macSFTP 是使用 GPUI 和 `russh + russh-sftp` 构建的 macOS 原生 SFTP 客�
 当前能力：
 
 - 多窗口、每窗口多标签；本地与远端目录浏览；
-- 文件和目录上传、下载、暂停/恢复（带源元数据校验的断点续传）、上传/下载独立限速、取消、重试及冲突处理；
+- 文件和目录上传、下载、暂停/恢复（带源元数据校验的断点续传）、上传/下载独立限速、目录传输排除规则、取消、重试及冲突处理；
 - 密码、私钥、keyboard-interactive 和 SSH agent 认证；
 - 单跳 saved-profile jump host 和显式 ProxyCommand；
 - OpenSSH-compatible `known_hosts` 子集；
@@ -144,6 +144,7 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 
 传输完成后必须让文件列表跟上磁盘事实：`StartTransferCommand`、`TransferPlanSnapshot` 与 `TransferPlan` 均携带 `remote_connection_key: Option<ConnectionKey>`（`RemoteTransfer` 顶层 `tab_id`/`session_epoch`/`profile_id` 指向源端，`destination_remote` 与 `remote_connection_key` 指向目标端；`RemoteEditLifecycle` 的三条传输构造路径同样填充该键）。一个 plan 进入任意终态（`Completed` / `Skipped` / `Failed` 且 `just_finished_plan` 置位，或 `PlanFailed` / `PlanCancelled`）时，`AppEventCoordinator::reload_panes_for_finished_plan` 取该 plan 根 job 与全部 child job 目标路径的父目录，扫描左右两栏的**所有 tab**（含非活动 tab）：本地 tab 按目录路径匹配，远端 tab 必须同时匹配 `connection_key` 与目录路径，确保向 Server A 写入不会误刷新 Server B 的同路径目录。重读走 `reload_local_directory` / `reload_remote_directory`，保留 selection、scroll 与状态文案，且不推送导航历史；禁止用 `request_local_directory` / `request_remote_directory` 直接做这件事。此外，本地文件变更会自动刷新跨窗口同路径的其他本地 tab，远端 `RemoteDirLoaded` 会将已加载条目零额外 RTT 扇出到同 `(connection_key, path)` 的其余已连接远端 tab 并按各自 `FileSort` 重排。
 
+- 传输排除规则（`transfer_exclude_patterns`）：支持单名 `*`/`?` 通配符（大小写不敏感完整名匹配，尾随 `/` 仅匹配目录，拒绝嵌套路径与控制/Bidi 字符），在发起用户传输时作为快照随 `StartTransferCommand` 传入规划器；仅在递归展开目录子项时生效（本地 `LocalUploadPlanner` 与远端 `RemoteDownloadPlanner` 均对命中目录直接剪枝），显式选中的顶层文件或文件夹与远程编辑/预览/对比的内部传输不受排除规则影响。
 - conflict 是等待用户决定的状态，不是普通失败；
 - `apply_to_all` 只绑定当前 `TransferPlanId`；
 - running transfer 使用显式 cancellation token；
@@ -344,7 +345,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - Settings 固定为三个分类：General（外观、行为、传输偏好、诊断）、Editor（外部编辑器与关联规则）、Saved Connections（Profile 管理）；不按单项设置拆分更多分类。
 - 外观选择立即预览；`System` 跟随窗口 appearance，固定为 Light 或 Dark 时不被系统外观变化覆盖。
 - General 中的 `Confirm before delete` 是删除 modal 里 “Don’t ask again” 的唯一恢复入口；`Show hidden local files` 与 `Show hidden server files` 分别读写 `show_local_hidden_files` / `show_remote_hidden_files`（加载旧版 `config.json` 时兼容迁移 `show_hidden_files`），作为新建或切换到 `Local`/`Remote` tab 时的初始默认值；工作区路径栏按钮、右键菜单、View 菜单和 `⌘⇧.` 只切换当前活动 tab 的 `show_hidden`，不反向覆盖全局 `config.json`；本地隐藏判定覆盖点文件与 macOS `UF_HIDDEN` 标志（`LocalEntry::is_hidden`）。
-- 传输元数据偏好（保留 mtime / permissions）适用于用户发起的上传和下载；remote-edit 回传固定保留 mtime，因为其冲突基线由本地临时文件的 mtime 推导。`Settings → General → Transfers` 同时提供独立的 **Upload speed limit (KB/s)** 与 **Download speed limit (KB/s)** 输入（留空或 `0` 归一化为无限制），持久化于 `config.json` 的 `transfer_bandwidth_limits` 并在启动与修改时即时通过 `AppCommand::SetTransferBandwidthLimits` 下发。
+- 传输元数据偏好（保留 mtime / permissions）适用于用户发起的上传和下载；remote-edit 回传固定保留 mtime，因为其冲突基线由本地临时文件的 mtime 推导。`Settings → General → Transfers` 同时提供独立的 **Upload speed limit (KB/s)** 与 **Download speed limit (KB/s)** 输入（留空或 `0` 归一化为无限制），持久化于 `config.json` 的 `transfer_bandwidth_limits` 并在启动与修改时即时通过 `AppCommand::SetTransferBandwidthLimits` 下发；以及 **Exclude from folder transfers** 规则输入、可点击移除标签和常用预设一键添加（持久化于 `config.json` 的 `transfer_exclude_patterns`，默认留空）。
 - 配置保存失败必须在 Settings 内行内展示，且每个分类都要能看到该错误，不能使用 toast，也不能静默丢弃错误。
 - 离散配置写入统一经过 `Workspace::finish_config_change`：成功后清除错误并 `refresh_windows()`，让其他窗口的开关和菜单不保留旧快照；失败时写入同一行内错误。调用点不得各自复制 `match` 和错误文案；高频的编辑器输入通过同一错误收口，但不强制跨窗口重绘。
 - 文件表头的排序列使用嵌入的 `arrow_up.svg` / `arrow_down.svg` 图标，不用文本箭头；排序按钮的无障碍 label 必须保留方向和列名。

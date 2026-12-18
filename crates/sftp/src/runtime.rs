@@ -1859,6 +1859,7 @@ mod tests {
                     destination: TransferEndpoint::Remote(RemotePath::new("/uploads/plan.txt")),
                     metadata_policy: MetadataPolicy::default(),
                     conflict_policy: ConflictPolicy::default(),
+                    exclude_patterns: Vec::new(),
                 }))
                 .expect("start transfer should send");
 
@@ -1922,6 +1923,7 @@ mod tests {
                     destination: TransferEndpoint::Remote(RemotePath::new("/uploads/cancel.txt")),
                     metadata_policy: MetadataPolicy::default(),
                     conflict_policy: ConflictPolicy::default(),
+                    exclude_patterns: Vec::new(),
                 }))
                 .expect("start transfer should send");
 
@@ -2015,6 +2017,7 @@ mod tests {
                     destination: TransferEndpoint::Remote(RemotePath::new("/uploads/retry.txt")),
                     metadata_policy: MetadataPolicy::default(),
                     conflict_policy: ConflictPolicy::default(),
+                    exclude_patterns: Vec::new(),
                 }))
                 .expect("start transfer should send");
 
@@ -2090,6 +2093,7 @@ mod tests {
                     destination: TransferEndpoint::Remote(RemotePath::new("/uploads/handoff.txt")),
                     metadata_policy: MetadataPolicy::default(),
                     conflict_policy: ConflictPolicy::default(),
+                    exclude_patterns: Vec::new(),
                 }))
                 .expect("start transfer should send");
 

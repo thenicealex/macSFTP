@@ -1656,6 +1656,7 @@ mod tests {
             )),
             metadata_policy: macsftp_core::MetadataPolicy::default(),
             conflict_policy: macsftp_core::ConflictPolicy::OverwriteAll,
+            exclude_patterns: Vec::new(),
         };
         req_tx
             .send_async(RemoteSessionRequest::PlanRemoteDownload {

@@ -212,6 +212,7 @@ fn start_transfer(
             destination,
             metadata_policy: macsftp_core::MetadataPolicy::default(),
             conflict_policy,
+            exclude_patterns: Vec::new(),
         }))
         .expect("transfer command should send");
 }
@@ -1542,6 +1543,7 @@ async fn runtime_plans_and_executes_single_file_upload_and_download() {
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("upload command should send");
@@ -1571,6 +1573,7 @@ async fn runtime_plans_and_executes_single_file_upload_and_download() {
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("download command should send");
@@ -1651,6 +1654,7 @@ async fn runtime_directory_upload_survives_browsing_tab_close() {
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("directory upload command should send");
@@ -1768,6 +1772,7 @@ async fn runtime_streams_and_executes_directory_download() {
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("directory download command should send");
@@ -1888,6 +1893,7 @@ async fn runtime_downloads_directory_with_in_tree_relative_symlinks_and_rejects_
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("directory download command should send");
@@ -1941,6 +1947,7 @@ async fn runtime_downloads_directory_with_in_tree_relative_symlinks_and_rejects_
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("escape directory download command should send");
@@ -2052,6 +2059,7 @@ async fn runtime_downloads_multi_directory_tree_with_pipelined_planning() {
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("directory download command should send");
@@ -2173,6 +2181,7 @@ async fn remote_download_failure_after_progress_emits_plan_failure() {
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("directory download command should send");
@@ -2478,6 +2487,7 @@ async fn runtime_handles_in_flight_transfer_cancellation_and_temp_cleanup() {
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::OverwriteAll,
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("start transfer command should send");
@@ -2568,6 +2578,7 @@ async fn runtime_handles_in_flight_transfer_cancellation_and_temp_cleanup() {
                 )),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: macsftp_core::ConflictPolicy::OverwriteAll,
+                exclude_patterns: Vec::new(),
             },
         ))
         .expect("start transfer to readonly dir should send");
@@ -3618,6 +3629,7 @@ async fn remote_to_remote_relay_same_server_shared_connection_streams_tree_symli
             destination: remote_endpoint(&dest_root),
             metadata_policy: macsftp_core::MetadataPolicy::default(),
             conflict_policy: ConflictPolicy::default(),
+            exclude_patterns: Vec::new(),
         }))
         .expect("start same-server remote relay");
 
@@ -3727,6 +3739,7 @@ async fn remote_to_remote_relay_same_server_shared_connection_streams_tree_symli
             destination: remote_endpoint(&source_root.join("nested/copy")),
             metadata_policy: macsftp_core::MetadataPolicy::default(),
             conflict_policy: ConflictPolicy::default(),
+            exclude_patterns: Vec::new(),
         }))
         .expect("start self-descendant relay");
     loop {
@@ -3762,6 +3775,7 @@ async fn remote_to_remote_relay_same_server_shared_connection_streams_tree_symli
             destination: remote_endpoint(&same_file),
             metadata_policy: macsftp_core::MetadataPolicy::default(),
             conflict_policy: ConflictPolicy::OverwriteAll,
+            exclude_patterns: Vec::new(),
         }))
         .expect("start same-file overwrite");
     loop {
@@ -3806,6 +3820,7 @@ async fn remote_to_remote_relay_same_server_shared_connection_streams_tree_symli
             conflict_policy: ConflictPolicy::RenameAll(
                 macsftp_core::RenameStrategy::AppendCopySuffix,
             ),
+            exclude_patterns: Vec::new(),
         }))
         .expect("start same-file keep-both");
     loop {
@@ -3917,6 +3932,7 @@ async fn remote_to_remote_relay_distinct_connections_handles_conflicts_and_cance
                 destination: remote_endpoint(dst),
                 metadata_policy: macsftp_core::MetadataPolicy::default(),
                 conflict_policy: policy,
+                exclude_patterns: Vec::new(),
             }))
             .expect("send distinct relay");
     };
@@ -4635,6 +4651,79 @@ async fn runtime_transfer_pause_resume_checkpoint_and_bandwidth_limit() {
             );
         }
     }
+
+    shutdown_transfer_runtime(controller);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn runtime_remote_download_applies_exclude_patterns_and_prunes_dirs() {
+    let Some(server) = SshTestServer::spawn() else {
+        return;
+    };
+    let (controller, mut events) = connected_transfer_runtime(&server).await;
+
+    let remote_root = server.fixture_dir.join("exclude-remote-src");
+    std::fs::create_dir_all(remote_root.join("keep")).expect("create keep dir");
+    std::fs::create_dir_all(remote_root.join("node_modules/pkg")).expect("create node_modules");
+    std::fs::write(remote_root.join("index.js"), b"ok").expect("write index.js");
+    std::fs::write(remote_root.join("keep/app.log"), b"skip").expect("write app.log");
+    std::fs::write(remote_root.join("keep/ok.txt"), b"keep").expect("write ok.txt");
+    std::fs::write(remote_root.join("node_modules/pkg/dep.js"), b"skip").expect("write dep.js");
+
+    let local_dest = server.fixture_dir.join("exclude-local-dst");
+    std::fs::create_dir_all(&local_dest).expect("create local dest");
+    let copied_root = local_dest.join("exclude-remote-src");
+
+    controller
+        .client()
+        .try_send(AppCommand::StartTransfer(StartTransferCommand {
+            tab_id: TAB,
+            session_epoch: EPOCH,
+            profile_id: ProfileId(1),
+            remote_connection_key: None,
+            destination_remote: None,
+            direction: TransferDirection::Download,
+            sources: vec![remote_endpoint(&remote_root)],
+            destination: local_endpoint(&copied_root),
+            metadata_policy: macsftp_core::MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+            exclude_patterns: vec!["node_modules/".to_string(), "*.log".to_string()],
+        }))
+        .expect("send excluded download");
+
+    let mut child_ids = std::collections::HashSet::new();
+    let mut completed_ids = std::collections::HashSet::new();
+    let mut planning_done = false;
+    loop {
+        match next_runtime_event(&mut events, "excluded download event").await {
+            AppEvent::TransferPlanProgress(progress) => {
+                for job in progress.child_jobs {
+                    child_ids.insert(job.id);
+                }
+            }
+            AppEvent::TransferPlanCompleted { .. } => {
+                planning_done = true;
+            }
+            AppEvent::TransferCompleted { transfer_id } => {
+                completed_ids.insert(transfer_id);
+            }
+            AppEvent::TransferPlanStarted(_)
+            | AppEvent::TransferRunning(_)
+            | AppEvent::TransferProgress(_)
+            | AppEvent::ResidualTempCreated(_)
+            | AppEvent::ResidualTempCleared { .. } => {}
+            other => panic!("unexpected event during excluded download: {other:?}"),
+        }
+        if planning_done && !child_ids.is_empty() && completed_ids.len() == child_ids.len() {
+            break;
+        }
+    }
+
+    assert!(copied_root.join("index.js").exists());
+    assert!(copied_root.join("keep/ok.txt").exists());
+    assert!(!copied_root.join("keep/app.log").exists());
+    assert!(!copied_root.join("node_modules").exists());
 
     shutdown_transfer_runtime(controller);
 }

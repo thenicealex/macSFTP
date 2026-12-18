@@ -238,6 +238,12 @@ impl crate::workspace::Workspace {
             .config()
             .metadata_policy
             .preserve_permissions;
+        let exclude_patterns = cx
+            .resources()
+            .config
+            .config()
+            .transfer_exclude_patterns
+            .clone();
 
         let appearance_tile = |id: &'static str,
                                label: &'static str,
@@ -432,6 +438,8 @@ impl crate::workspace::Workspace {
                                 .into_any_element(),
                             &theme,
                         ),
+                        settings_inset_divider(&theme),
+                        self.render_transfer_exclude_rules_row(&exclude_patterns, &theme, cx),
                     ],
                     &theme,
                 ))
@@ -674,6 +682,216 @@ impl crate::workspace::Workspace {
             macsftp_core::AppCommand::SetTransferBandwidthLimits(limits.to_limits()),
             cx,
         );
+    }
+
+    fn render_transfer_exclude_rules_row(
+        &self,
+        patterns: &[String],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let mut active_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+        if patterns.is_empty() {
+            active_chips = active_chips.child(
+                div()
+                    .text_role(theme, theme.typography.label)
+                    .text_color(theme.colors.text_muted)
+                    .child("No exclusion rules configured."),
+            );
+        } else {
+            for (index, pattern) in patterns.iter().enumerate() {
+                let chip_id: gpui_kit::SharedString = format!("exclude-rule-chip-{index}").into();
+                active_chips = active_chips.child(
+                    div()
+                        .id(chip_id)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(theme.colors.elevated_surface)
+                        .border_1()
+                        .border_color(theme.colors.border)
+                        .text_role(theme, theme.typography.label)
+                        .font_family(theme.fonts.mono_family.clone())
+                        .text_color(theme.colors.text)
+                        .cursor_pointer()
+                        .tooltip(text_tooltip("Click to remove rule"))
+                        .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                            workspace.remove_transfer_exclude_pattern(index, cx);
+                        }))
+                        .child(pattern.clone())
+                        .child(div().text_color(theme.colors.text_muted).child("×")),
+                );
+            }
+        }
+
+        let mut preset_chips = div().flex().flex_wrap().items_center().gap(px(6.0));
+        let mut has_unadded_presets = false;
+        for preset in macsftp_core::DEFAULT_TRANSFER_EXCLUDE_PRESETS {
+            let already_present = patterns
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(preset));
+            if already_present {
+                continue;
+            }
+            has_unadded_presets = true;
+            let preset_str = *preset;
+            let preset_id: gpui_kit::SharedString = format!("exclude-preset-{preset_str}").into();
+            preset_chips = preset_chips.child(
+                div()
+                    .id(preset_id)
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme.colors.surface)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .hover(|style| style.bg(theme.colors.element_hover))
+                    .text_role(theme, theme.typography.label)
+                    .font_family(theme.fonts.mono_family.clone())
+                    .text_color(theme.colors.text_muted)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |workspace, _event, _window, cx| {
+                        workspace.add_transfer_exclude_preset(preset_str, cx);
+                    }))
+                    .child(format!("+ {preset_str}")),
+            );
+        }
+
+        let mut container = div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_role(theme, theme.typography.body)
+                            .text_color(theme.colors.text)
+                            .child("Exclude from folder transfers"),
+                    )
+                    .child(
+                        div()
+                            .text_role(theme, theme.typography.label)
+                            .text_color(theme.colors.text_muted)
+                            .child("Comma-separated glob names (* / ?); trailing / matches folders only. Explicitly selected items are still transferred."),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w_0().child(self.render_text_input(
+                        TextInputTarget::TransferExcludePattern,
+                        "settings-exclude-pattern-input",
+                        cx,
+                    )))
+                    .child(
+                        text_button("settings-add-exclude-pattern", "Add").on_click(cx.listener(
+                            |workspace, _event, _window, cx| {
+                                workspace.add_transfer_exclude_pattern(cx);
+                            },
+                        )),
+                    ),
+            )
+            .child(active_chips);
+
+        if has_unadded_presets {
+            container = container.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_role(theme, theme.typography.label)
+                            .text_color(theme.colors.text_muted)
+                            .child("Presets:"),
+                    )
+                    .child(preset_chips),
+            );
+        }
+
+        container.into_any_element()
+    }
+
+    pub(crate) fn add_transfer_exclude_pattern(&mut self, cx: &mut Context<Self>) {
+        let raw = self.settings.exclude_pattern_input.value().to_string();
+        let parts: Vec<&str> = raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            return;
+        }
+        let mut normalized = Vec::with_capacity(parts.len());
+        for part in parts {
+            match macsftp_core::normalize_exclude_pattern(part) {
+                Some(pattern) => normalized.push(pattern),
+                None => {
+                    self.config_error = Some(
+                        "Exclude rules must be single file or folder names (use trailing / for folders, no nested paths)."
+                            .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        let mut updated = cx
+            .resources()
+            .config
+            .config()
+            .transfer_exclude_patterns
+            .clone();
+        updated.extend(normalized);
+        self.update_config_setting("transfer_exclude_patterns", cx, |config| {
+            config.set_transfer_exclude_patterns(updated)
+        });
+        if self.config_error.is_none() {
+            self.settings.exclude_pattern_input.clear();
+        }
+    }
+
+    pub(crate) fn add_transfer_exclude_preset(&mut self, preset: &str, cx: &mut Context<Self>) {
+        let mut updated = cx
+            .resources()
+            .config
+            .config()
+            .transfer_exclude_patterns
+            .clone();
+        updated.push(preset.to_string());
+        self.update_config_setting("transfer_exclude_patterns", cx, |config| {
+            config.set_transfer_exclude_patterns(updated)
+        });
+    }
+
+    pub(crate) fn remove_transfer_exclude_pattern(&mut self, index: usize, cx: &mut Context<Self>) {
+        let mut updated = cx
+            .resources()
+            .config
+            .config()
+            .transfer_exclude_patterns
+            .clone();
+        if index >= updated.len() {
+            return;
+        }
+        updated.remove(index);
+        self.update_config_setting("transfer_exclude_patterns", cx, |config| {
+            config.set_transfer_exclude_patterns(updated)
+        });
     }
 
     /// Focus the Settings → Editor external-editor field (click or key entry).

@@ -103,7 +103,7 @@ pub fn matches_search_pattern(name: &str, pattern: &str, case_sensitive: bool) -
     wildcard_match(&name_chars, &pat_chars)
 }
 
-fn wildcard_match(text: &[char], pattern: &[char]) -> bool {
+pub(crate) fn wildcard_match(text: &[char], pattern: &[char]) -> bool {
     let (mut ti, mut pi) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;

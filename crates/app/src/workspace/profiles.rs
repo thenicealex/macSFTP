@@ -1040,6 +1040,7 @@ impl crate::workspace::Workspace {
         self.settings.profile_filter = InputState::new();
         self.settings.profile_filter_focused = false;
         self.settings.bandwidth_inputs_synced = false;
+        self.settings.exclude_pattern_input = InputState::new();
         self.settings.profile_delete_confirm = None;
         self.settings.section = SettingsSection::General;
         self.surface = WorkspaceSurface::Files;

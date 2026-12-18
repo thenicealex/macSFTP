@@ -273,6 +273,12 @@ impl crate::workspace::Workspace {
             target_directory
         };
         let metadata_policy = cx.resources().config.config().metadata_policy.clone();
+        let exclude_patterns = cx
+            .resources()
+            .config
+            .config()
+            .transfer_exclude_patterns
+            .clone();
         let command = AppCommand::StartTransfer(macsftp_core::StartTransferCommand {
             tab_id: source_tab_id.unwrap_or(target_tab_id),
             session_epoch: 0,
@@ -284,6 +290,7 @@ impl crate::workspace::Workspace {
             destination: TransferEndpoint::Local(destination),
             metadata_policy,
             conflict_policy: Default::default(),
+            exclude_patterns,
         });
         if self.send_command(command, cx) {
             self.transfer_drawer.open = true;
@@ -367,6 +374,12 @@ impl crate::workspace::Workspace {
         };
         let remote_connection_key = remote_state.connection_key.as_deref().cloned();
         let metadata_policy = cx.resources().config.config().metadata_policy.clone();
+        let exclude_patterns = cx
+            .resources()
+            .config
+            .config()
+            .transfer_exclude_patterns
+            .clone();
         let command = AppCommand::StartTransfer(macsftp_core::StartTransferCommand {
             tab_id: remote_tab_id,
             session_epoch,
@@ -378,6 +391,7 @@ impl crate::workspace::Workspace {
             destination: TransferEndpoint::Remote(destination),
             metadata_policy,
             conflict_policy: Default::default(),
+            exclude_patterns,
         });
         if self.send_command(command, cx) {
             self.transfer_drawer.open = true;
@@ -425,6 +439,12 @@ impl crate::workspace::Workspace {
             .remote()
             .and_then(|remote| remote.connection_key.as_deref().cloned());
         let metadata_policy = cx.resources().config.config().metadata_policy.clone();
+        let exclude_patterns = cx
+            .resources()
+            .config
+            .config()
+            .transfer_exclude_patterns
+            .clone();
 
         let total = sources.len();
         let mut queued = 0;
@@ -449,6 +469,7 @@ impl crate::workspace::Workspace {
                 destination: TransferEndpoint::Local(destination),
                 metadata_policy: metadata_policy.clone(),
                 conflict_policy: Default::default(),
+                exclude_patterns: exclude_patterns.clone(),
             });
             if !self.send_command(command, cx) {
                 skipped += total - index;
@@ -518,6 +539,12 @@ impl crate::workspace::Workspace {
 
         let target_connection_key = target_remote.connection_key.as_deref().cloned();
         let metadata_policy = cx.resources().config.config().metadata_policy.clone();
+        let exclude_patterns = cx
+            .resources()
+            .config
+            .config()
+            .transfer_exclude_patterns
+            .clone();
 
         let total = sources.len();
         let mut queued = 0;
@@ -547,6 +574,7 @@ impl crate::workspace::Workspace {
                 destination: TransferEndpoint::Remote(destination),
                 metadata_policy: metadata_policy.clone(),
                 conflict_policy: Default::default(),
+                exclude_patterns: exclude_patterns.clone(),
             });
             if !self.send_command(command, cx) {
                 skipped += total - index;

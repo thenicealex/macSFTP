@@ -636,6 +636,13 @@ impl RemoteDownloadPlanner {
                             }
                         };
                         let is_dir = entry.file_type() == SftpFileType::Dir;
+                        if macsftp_core::is_excluded_entry(
+                            &entry.file_name(),
+                            is_dir,
+                            &self.command.exclude_patterns,
+                        ) {
+                            continue;
+                        }
                         let size = if is_dir {
                             Some(0)
                         } else {

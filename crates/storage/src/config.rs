@@ -38,6 +38,10 @@ pub struct AppConfig {
     /// Optional upload and download bandwidth caps in KB/s (ADR-0009).
     #[serde(default)]
     pub transfer_bandwidth_limits: macsftp_core::TransferBandwidthLimitConfig,
+    /// Glob/name patterns skipped when recursively expanding directories during
+    /// user-initiated transfers (trailing `/` matches directories only).
+    #[serde(default)]
+    pub transfer_exclude_patterns: Vec<String>,
 }
 
 impl AppConfig {
@@ -63,6 +67,7 @@ impl AppConfig {
                 && !app.chars().any(macsftp_core::is_bidi_or_control)
         });
         self.transfer_bandwidth_limits.sanitize();
+        macsftp_core::sanitize_exclude_patterns(&mut self.transfer_exclude_patterns);
     }
 }
 
@@ -78,6 +83,7 @@ impl Default for AppConfig {
             editor_rules: Vec::new(),
             metadata_policy: macsftp_core::MetadataPolicy::default(),
             transfer_bandwidth_limits: macsftp_core::TransferBandwidthLimitConfig::default(),
+            transfer_exclude_patterns: Vec::new(),
         }
     }
 }
@@ -288,6 +294,14 @@ impl ConfigStore {
     ) -> Result<(), ConfigError> {
         limits.sanitize();
         self.modify(|config| config.transfer_bandwidth_limits = limits)
+    }
+
+    pub fn set_transfer_exclude_patterns(
+        &mut self,
+        mut patterns: Vec<String>,
+    ) -> Result<(), ConfigError> {
+        macsftp_core::sanitize_exclude_patterns(&mut patterns);
+        self.modify(|config| config.transfer_exclude_patterns = patterns)
     }
 
     fn save(&self) -> Result<(), ConfigError> {
@@ -675,6 +689,34 @@ mod tests {
             reloaded.config().transfer_bandwidth_limits.download_kbps,
             None,
             "Some(0) must normalize to None"
+        );
+        cleanup(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
+    }
+
+    #[test]
+    fn transfer_exclude_patterns_round_trip_and_sanitize() {
+        let path = temp_config_path("exclude-patterns");
+        let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
+        cleanup(&path);
+
+        let mut store = ConfigStore::open(path.clone()).expect("open default config");
+        assert!(store.config().transfer_exclude_patterns.is_empty());
+
+        store
+            .set_transfer_exclude_patterns(vec![
+                " .DS_Store ".to_string(),
+                ".ds_store".to_string(),
+                "node_modules//".to_string(),
+                "bad/nested".to_string(),
+                "*.log".to_string(),
+            ])
+            .expect("save exclude patterns");
+
+        let reloaded = ConfigStore::open(path.clone()).expect("reload exclude patterns");
+        assert_eq!(
+            reloaded.config().transfer_exclude_patterns,
+            vec![".DS_Store", "node_modules/", "*.log"]
         );
         cleanup(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));

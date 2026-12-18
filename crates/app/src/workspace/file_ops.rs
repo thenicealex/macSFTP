@@ -379,6 +379,7 @@ impl crate::workspace::Workspace {
                             destination: TransferEndpoint::Local(destination),
                             metadata_policy: metadata_policy.clone(),
                             conflict_policy: Default::default(),
+                            exclude_patterns: Vec::new(),
                         },
                     ));
                 }
@@ -642,6 +643,7 @@ impl crate::workspace::Workspace {
             destination: TransferEndpoint::Local(destination),
             metadata_policy,
             conflict_policy: Default::default(),
+            exclude_patterns: Vec::new(),
         });
         if !self.send_command(command, cx) {
             if let Some(dir) = cx

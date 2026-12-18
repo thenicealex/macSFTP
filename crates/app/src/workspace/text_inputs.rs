@@ -13,6 +13,7 @@ pub(crate) enum TextInputTarget {
     ProfileFilter,
     UploadBandwidthLimit,
     DownloadBandwidthLimit,
+    TransferExcludePattern,
     GoToPath,
     ConflictRename(ConflictRequestId),
     InlineEdit,
@@ -48,6 +49,11 @@ impl Workspace {
                 TextInputTarget::DownloadBandwidthLimit,
                 self.settings.download_limit_input.value().to_string(),
                 "Unlimited",
+            ));
+            drafts.push((
+                TextInputTarget::TransferExcludePattern,
+                self.settings.exclude_pattern_input.value().to_string(),
+                "e.g. .DS_Store, node_modules/, *.log",
             ));
         }
         if self.go_to_path.open {
@@ -141,6 +147,9 @@ impl Workspace {
                                         workspace.settings.download_limit_input.set_value(value);
                                         workspace.commit_bandwidth_limits(cx);
                                     }
+                                    TextInputTarget::TransferExcludePattern => {
+                                        workspace.settings.exclude_pattern_input.set_value(value);
+                                    }
                                     TextInputTarget::GoToPath if workspace.go_to_path.open => {
                                         workspace.go_to_path.input.set_value(value);
                                         workspace.go_to_path.error = None;
@@ -215,6 +224,9 @@ impl Workspace {
                                 TextInputTarget::DirectorySearchQuery => {
                                     workspace.start_directory_search(cx)
                                 }
+                                TextInputTarget::TransferExcludePattern => {
+                                    workspace.add_transfer_exclude_pattern(cx)
+                                }
                                 TextInputTarget::CommandPalette => {
                                     workspace.execute_palette_selected(window, cx)
                                 }
@@ -245,6 +257,7 @@ impl Workspace {
                     TextInputTarget::ProfileFilter
                         | TextInputTarget::UploadBandwidthLimit
                         | TextInputTarget::DownloadBandwidthLimit
+                        | TextInputTarget::TransferExcludePattern
                 )
             {
                 input.focus(window, cx);

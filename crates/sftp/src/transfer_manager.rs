@@ -3464,6 +3464,7 @@ mod tests {
             destination: TransferEndpoint::Remote(RemotePath::new("/remote/dest")),
             conflict_policy: ConflictPolicy::Ask,
             metadata_policy: MetadataPolicy::default(),
+            exclude_patterns: Vec::new(),
         }
     }
 
@@ -4181,6 +4182,7 @@ mod tests {
             destination: TransferEndpoint::Local(LocalPath::new(destination.display().to_string())),
             metadata_policy: MetadataPolicy::default(),
             conflict_policy,
+            exclude_patterns: Vec::new(),
         }
     }
 
