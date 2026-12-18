@@ -4632,16 +4632,26 @@ async fn runtime_transfer_pause_resume_checkpoint_and_bandwidth_limit() {
                 plan_id: Some(pid),
             })
             .expect("cancel paused plan");
+        let mut saw_cancelled = false;
+        let mut saw_cleared = part2_path.is_none();
         loop {
             match next_runtime_event(&mut events, "cancel paused plan event").await {
                 AppEvent::TransferPlanCancelled {
                     plan_id: cancelled_id,
                 } => {
                     assert_eq!(cancelled_id, pid);
-                    break;
+                    saw_cancelled = true;
                 }
-                AppEvent::ResidualTempCleared { .. } | AppEvent::TransferSkipped { .. } => {}
+                AppEvent::ResidualTempCleared { path, .. } => {
+                    if part2_path.as_deref() == Some(path.as_str()) {
+                        saw_cleared = true;
+                    }
+                }
+                AppEvent::TransferSkipped { .. } => {}
                 other => panic!("unexpected event cancelling paused plan: {other:?}"),
+            }
+            if saw_cancelled && saw_cleared {
+                break;
             }
         }
         if let Some(part) = &part2_path {

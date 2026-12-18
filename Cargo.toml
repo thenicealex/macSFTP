@@ -17,7 +17,7 @@ edition = "2024"
 license = "MIT"
 publish = false
 rust-version = "1.100.0"
-version = "0.9.0"
+version = "0.10.0"
 
 [workspace.dependencies]
 # Single UI dependency: official GPUI 0.3.0 (selected via gpui-kit's `gpui-pre`

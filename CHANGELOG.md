@@ -5,6 +5,8 @@ based on Keep a Changelog, and releases use semantic versioning.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-18
+
 ### Added
 
 - **Finder External Drag & Drop**:
@@ -30,6 +32,15 @@ based on Keep a Changelog, and releases use semantic versioning.
 - **Recursive Remote & Local Directory Search (`Search Folder…`, `⌘⇧F`)**:
   - Added unified recursive folder search for both remote SFTP and local panes via `View ▸ Search Folder…`, Command Palette, pane background context menus, and `⌘⇧F`, supporting substring and `*`/`?` glob wildcard matching plus case-sensitivity and hidden-file toggles.
   - Remote searches stream results in batches over an independent SFTP channel without blocking interactive browsing, skip symlink directories to prevent cycles, enforce bounded depth/result/directory limits, cancel immediately on dismiss/tab close/disconnect, and reveal/select clicked files after navigating to their parent folder.
+
+### Fixed
+
+- **Core, Storage & SFTP Stability**:
+  - Unblocked transfer retries for failed plans and superseded failed planning roots, preserved active plans during terminal history clearing, and guarded cross-server remote-edit conflicts.
+  - Fixed transfer plan cancellation races, leader-close trust-prompt handoff, credential drop handling, `@revoked` `known_hosts` checks, SFTP `LSTAT` / channel accounting / temp cleanup, and root-rename rewriting.
+  - Held `FileLock` across `ProfileStore` Keychain and disk mutations, fixed `RecentsStore` deduplication, atomic memory state updates, and path Bidi sanitization.
+- **App, UI & Platform Reliability**:
+  - Gated pane shortcuts and actions while blocking overlays are open, aligned overlay z-order, handled remote-edit terminal transfer events, and fixed focus/recent-connection interactions and editor process reaping.
 
 ## [0.9.0] - 2026-12-15
 

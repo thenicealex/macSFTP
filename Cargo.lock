@@ -4578,7 +4578,7 @@ checksum = "fc04a4c58212d57930a24bf47d3fa87485264a3a054e9c10e042eb373573ad3c"
 
 [[package]]
 name = "macsftp-app"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "gpui-kit",
  "gpui_platform_apple",
@@ -4596,7 +4596,7 @@ dependencies = [
 
 [[package]]
 name = "macsftp-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proptest",
  "serde",
@@ -4606,7 +4606,7 @@ dependencies = [
 
 [[package]]
 name = "macsftp-native-menu"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "block2 0.6.2",
  "gpui-kit",
@@ -4620,7 +4620,7 @@ dependencies = [
 
 [[package]]
 name = "macsftp-platform"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "macsftp-core",
  "notify 8.2.0",
@@ -4632,7 +4632,7 @@ dependencies = [
 
 [[package]]
 name = "macsftp-sftp"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "aws-lc-rs",
  "crypto-bigint",
@@ -4656,7 +4656,7 @@ dependencies = [
 
 [[package]]
 name = "macsftp-storage"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "macsftp-core",
  "proptest",
@@ -4671,14 +4671,14 @@ dependencies = [
 
 [[package]]
 name = "macsftp-test-support"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "macsftp-core",
 ]
 
 [[package]]
 name = "macsftp-ui"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "gpui-kit",
  "macsftp-core",
