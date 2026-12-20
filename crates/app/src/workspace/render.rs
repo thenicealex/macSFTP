@@ -3,16 +3,16 @@ use std::collections::HashSet;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     AppContext, Context, IntoElement, ParentElement, Role, SharedString, Styled, Window,
-    WindowControlArea, div, prelude::*, px, uniform_list,
+    WindowControlArea, div, hsla, prelude::*, px, uniform_list,
 };
 use macsftp_core::{
     ConnectionState, EntryPath, FsSide, HistoryOp, LocalPath, PaneSlot, PaneTabState, PaneTarget,
     RemotePath, TabId, TransferState,
 };
 use macsftp_ui::{
-    ActiveTheme, DragPreview, FileRowModel, IconName, TextRoleExt, connection_status, empty_state,
-    file_row, file_table_header, format_size_label, format_timestamp, icon, icon_button,
-    loading_state, tab, text_button, text_tooltip,
+    ActiveTheme, Appearance, DragPreview, FileRowModel, IconName, TextRoleExt, connection_status,
+    empty_state, file_row, file_table_header, format_size_label, format_timestamp, icon,
+    icon_button, loading_state, tab, text_button, text_tooltip,
 };
 
 use crate::palette_commands::{keybinding_for, labeled_shortcut};
@@ -238,10 +238,28 @@ impl crate::workspace::Workspace {
     /// Selected Files, Swap Active Tabs, Servers, Settings).
     pub(crate) fn render_window_chrome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
-        let window_title: SharedString = self.window_title().into();
         let palette_shortcut = keybinding_for("OpenCommandPalette");
         let can_compare = self.can_compare_selected_files();
         let can_switch_surface = self.can_switch_surface(cx);
+        let (pill_bg, pill_hover_bg, pill_active_bg, pill_border, kbd_bg, kbd_border) =
+            match theme.appearance {
+                Appearance::Dark => (
+                    hsla(0.0, 0.0, 1.0, 0.055),
+                    hsla(0.0, 0.0, 1.0, 0.09),
+                    hsla(0.0, 0.0, 1.0, 0.12),
+                    hsla(0.0, 0.0, 1.0, 0.09),
+                    hsla(0.0, 0.0, 1.0, 0.07),
+                    hsla(0.0, 0.0, 1.0, 0.11),
+                ),
+                Appearance::Light => (
+                    hsla(0.0, 0.0, 0.0, 0.045),
+                    hsla(0.0, 0.0, 0.0, 0.075),
+                    hsla(0.0, 0.0, 0.0, 0.105),
+                    hsla(0.0, 0.0, 0.0, 0.08),
+                    hsla(0.0, 0.0, 0.0, 0.05),
+                    hsla(0.0, 0.0, 0.0, 0.09),
+                ),
+            };
 
         let transfer_pill = if !self.transfer_drawer.open {
             let mut active_count = 0usize;
@@ -314,13 +332,16 @@ impl crate::workspace::Workspace {
             // controls paint above this hitbox and keep their clicks.
             .window_control_area(WindowControlArea::Drag)
             .child(
+                // Keep zero padding on both outer flex_1() slots so Taffy
+                // distributes identical widths to left and right, keeping the
+                // centered Command Palette pill aligned with window_width / 2.
                 div()
                     .flex_1()
-                    .min_w(px(TRAFFIC_LIGHT_RESERVE))
+                    .min_w_0()
                     .h_full()
-                    .pl(px(TRAFFIC_LIGHT_RESERVE))
                     .flex()
                     .items_center()
+                    .child(div().w(px(TRAFFIC_LIGHT_RESERVE)).flex_none())
                     .when_some(transfer_pill, |left, pill| {
                         let tone_color = match pill.tone {
                             WindowTransferPillTone::Accent => theme.colors.accent,
@@ -370,18 +391,16 @@ impl crate::workspace::Workspace {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .h(px(24.0))
-                    .min_w(px(160.0))
-                    .max_w(px(280.0))
-                    .px(px(10.0))
-                    .rounded_md()
-                    .bg(theme.colors.background)
+                    .gap(px(6.0))
+                    .h(px(22.0))
+                    .w(px(236.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(pill_bg)
                     .border_1()
-                    .border_color(theme.colors.border)
-                    .hover(|style| style.bg(theme.colors.element_hover))
-                    .active(|style| style.bg(theme.colors.element_active))
+                    .border_color(pill_border)
+                    .hover(move |style| style.bg(pill_hover_bg))
+                    .active(move |style| style.bg(pill_active_bg))
                     .cursor_pointer()
                     .tooltip(text_tooltip(labeled_shortcut(
                         "Command Palette",
@@ -391,6 +410,11 @@ impl crate::workspace::Workspace {
                         workspace.open_command_palette(window, cx);
                     }))
                     .child(
+                        icon(IconName::Search, theme.colors.text_muted)
+                            .w(px(12.0))
+                            .h(px(12.0)),
+                    )
+                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
@@ -399,14 +423,22 @@ impl crate::workspace::Workspace {
                             .truncate()
                             .text_role(&theme, theme.typography.secondary)
                             .text_color(theme.colors.text_muted)
-                            .child(window_title),
+                            .child("Find an Action…"),
                     )
                     .when_some(palette_shortcut, |pill, shortcut| {
                         pill.child(
                             div()
                                 .flex_none()
-                                .text_role(&theme, theme.typography.label)
-                                .text_color(theme.colors.text_disabled)
+                                .flex()
+                                .items_center()
+                                .h(px(16.0))
+                                .px(px(5.0))
+                                .rounded(px(4.0))
+                                .bg(kbd_bg)
+                                .border_1()
+                                .border_color(kbd_border)
+                                .text_role(&theme, theme.typography.shortcut)
+                                .text_color(theme.colors.text_muted)
                                 .child(shortcut),
                         )
                     }),
@@ -416,7 +448,6 @@ impl crate::workspace::Workspace {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .px_2()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -518,7 +549,8 @@ impl crate::workspace::Workspace {
                                     },
                                 )),
                             ),
-                    ),
+                    )
+                    .child(div().w(px(6.0)).flex_none()),
             )
             // The window's top edge catches the light (§12.5). The hairline
             // paints over the first pixel row and is taken out of the flex

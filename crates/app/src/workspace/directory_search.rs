@@ -784,6 +784,11 @@ impl Workspace {
         let has_hits = !state.hits.is_empty();
         let root_path_text = state.root.as_str().to_string();
         let mut card = native_modal_card(&theme, 520.0)
+            .id("directory-search-card")
+            .debug_selector(|| "directory-search-card".into())
+            .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
             .key_context("DirectorySearchModal")
             .capture_action(cx.listener(
                 |workspace, _: &gpui_kit::base::input::MoveUp, _window, cx| {
@@ -942,6 +947,13 @@ impl Workspace {
 
         Some(
             crate::workspace::modals::modal_scrim("directory-search-scrim", &theme, fade.opacity())
+                .debug_selector(|| "directory-search-scrim".into())
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(|workspace, _event, window, cx| {
+                        workspace.cancel_directory_search_modal(window, cx);
+                    }),
+                )
                 .child(card)
                 .into_any_element(),
         )

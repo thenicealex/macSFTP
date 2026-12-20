@@ -15214,6 +15214,12 @@ fn narrow_and_split_boundary_dual_pane_tab_bars_and_breadcrumbs_do_not_overflow(
                 && settings.right() <= chrome.right(),
             "{label}: window toolbar controls must sit clear of traffic lights without overlap inside chrome: palette={palette_trigger:?} compare={compare:?} swap={swap:?} sep={separator:?} profiles={profiles:?} settings={settings:?} chrome={chrome:?}"
         );
+        let chrome_center = chrome.left() + chrome.size.width / 2.0;
+        let palette_center = palette_trigger.left() + palette_trigger.size.width / 2.0;
+        assert!(
+            (palette_center - chrome_center).abs() <= px(1.0),
+            "{label}: command palette trigger must stay centered on window chrome: palette_center={palette_center:?} chrome_center={chrome_center:?} palette={palette_trigger:?} chrome={chrome:?}"
+        );
 
         for (
             slot_tag,
@@ -18516,4 +18522,88 @@ fn window_chrome_transfer_pill_appears_when_collapsed_and_opens_drawer(cx: &mut 
         );
     });
     assert!(cx.debug_bounds("window-transfer-pill").is_none());
+}
+
+#[gpui_kit::test]
+fn search_overlays_dismiss_on_scrim_click_and_stay_open_on_card_click(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    // 1. Command Palette: clicking inside the card keeps it open; clicking scrim closes it.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_command_palette(window, cx);
+    });
+    cx.run_until_parked();
+
+    let palette_card = cx
+        .debug_bounds("command-palette-card")
+        .expect("command palette card must render");
+    cx.simulate_click(
+        gpui_kit::point(
+            palette_card.left() + px(16.0),
+            palette_card.top() + px(16.0),
+        ),
+        gpui_kit::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace.palette.open,
+            "clicking inside command palette card must not close it"
+        );
+    });
+
+    let palette_scrim = cx
+        .debug_bounds("command-palette-scrim")
+        .expect("command palette scrim must render");
+    cx.simulate_click(
+        gpui_kit::point(
+            palette_scrim.left() + px(8.0),
+            palette_scrim.top() + px(8.0),
+        ),
+        gpui_kit::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            !workspace.palette.open,
+            "clicking empty scrim backdrop must close command palette"
+        );
+    });
+
+    // 2. Directory Search Modal: clicking inside the card keeps it open; clicking scrim closes it.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_directory_search_modal(window, cx);
+    });
+    cx.run_until_parked();
+
+    let search_card = cx
+        .debug_bounds("directory-search-card")
+        .expect("directory search card must render");
+    cx.simulate_click(
+        gpui_kit::point(search_card.left() + px(16.0), search_card.top() + px(16.0)),
+        gpui_kit::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace.modal_inputs.directory_search.is_some(),
+            "clicking inside directory search card must not close it"
+        );
+    });
+
+    let search_scrim = cx
+        .debug_bounds("directory-search-scrim")
+        .expect("directory search scrim must render");
+    cx.simulate_click(
+        gpui_kit::point(search_scrim.left() + px(8.0), search_scrim.top() + px(8.0)),
+        gpui_kit::Modifiers::default(),
+    );
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace.modal_inputs.directory_search.is_none(),
+            "clicking empty scrim backdrop must close directory search modal"
+        );
+    });
 }

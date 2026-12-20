@@ -219,6 +219,7 @@ impl Workspace {
         Some(
             div()
                 .id("command-palette-scrim")
+                .debug_selector(|| "command-palette-scrim".into())
                 .absolute()
                 .inset_0()
                 .occlude()
@@ -229,10 +230,19 @@ impl Workspace {
                 .px(px(16.0))
                 .bg(theme.scrim())
                 .opacity(fade.opacity())
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Left,
+                    cx.listener(|workspace, _event, window, cx| {
+                        workspace.close_command_palette(window, cx);
+                    }),
+                )
                 .child(
                     div()
                         .id("command-palette-card")
                         .debug_selector(|| "command-palette-card".into())
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .key_context("CommandPalette")
                         .capture_action(cx.listener(
                             |workspace, _: &gpui_kit::base::input::MoveUp, _window, cx| {
