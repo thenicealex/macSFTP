@@ -444,6 +444,17 @@ impl crate::workspace::Workspace {
             .items_center()
             .key_context("LargeCompareConfirmModal")
             .track_focus(&self.modal_focus)
+            .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter"
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.shift
+                {
+                    cx.stop_propagation();
+                    workspace.confirm_large_compare(cx);
+                    workspace.restore_focus_after_modal(window, cx);
+                }
+            }))
             .child(
                 icon(IconName::File, theme.colors.text_muted)
                     .w(px(36.0))
@@ -682,6 +693,17 @@ impl crate::workspace::Workspace {
             .items_center()
             .key_context("LargePreviewConfirmModal")
             .track_focus(&self.modal_focus)
+            .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter"
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.shift
+                {
+                    cx.stop_propagation();
+                    workspace.confirm_large_preview(cx);
+                    workspace.restore_focus_after_modal(window, cx);
+                }
+            }))
             .child(
                 icon(IconName::File, theme.colors.text_muted)
                     .w(px(36.0))

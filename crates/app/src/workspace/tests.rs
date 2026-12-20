@@ -17484,11 +17484,12 @@ fn quick_look_remote_file_downloads_and_prompts_above_twenty_mib(cx: &mut TestAp
         assert_eq!(workspace.top_overlay(cx), None);
     });
 
-    // 5. Re-opening and confirming dispatches the download.
+    // 5. Re-opening and pressing Return confirms and dispatches the download.
     cx.dispatch_action(crate::app_actions::QuickLookSelection);
     cx.run_until_parked();
-    workspace.update_in(&mut cx, |workspace, _window, cx| {
-        workspace.confirm_large_preview(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
         assert_eq!(workspace.top_overlay(cx), None);
     });
     match channels

@@ -45,12 +45,20 @@ cp -R "$bundle_dir" "$staging_dir/macSFTP.app"
 ln -s /Applications "$staging_dir/Applications"
 
 rm -f "$dmg_path"
-hdiutil create \
-    -volname "macSFTP" \
-    -srcfolder "$staging_dir" \
-    -ov \
-    -format UDZO \
-    "$dmg_path" >/dev/null
+if diskutil help image create from >/dev/null 2>&1; then
+    diskutil image create from \
+        --format UDZO \
+        --volname "macSFTP" \
+        "$staging_dir" \
+        "$dmg_path" >/dev/null
+else
+    hdiutil create \
+        -volname "macSFTP" \
+        -srcfolder "$staging_dir" \
+        -ov \
+        -format UDZO \
+        "$dmg_path" >/dev/null
+fi
 
 (cd "$build_dir" && shasum -a 256 "$dmg_name" > "$checksum_path")
 
