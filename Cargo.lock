@@ -4620,9 +4620,6 @@ dependencies = [
 [[package]]
 name = "macsftp-test-support"
 version = "0.10.0"
-dependencies = [
- "macsftp-core",
-]
 
 [[package]]
 name = "macsftp-ui"
