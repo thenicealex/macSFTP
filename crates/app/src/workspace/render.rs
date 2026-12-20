@@ -15,7 +15,7 @@ use macsftp_ui::{
     loading_state, tab, text_button, text_tooltip,
 };
 
-use crate::palette_commands::labeled_shortcut;
+use crate::palette_commands::{keybinding_for, labeled_shortcut};
 use crate::resources::ActiveResources;
 use crate::workspace::TextInputTarget;
 use crate::workspace::helpers::*;
@@ -155,9 +155,15 @@ impl crate::workspace::Workspace {
     }
 
     /// Compact window titlebar chrome: reserves native traffic lights, acts as
-    /// the window drag strip, and hosts window-wide actions (Swap Active Tabs).
+    /// the window drag strip, and hosts window-wide actions (Command Palette
+    /// trigger, Compare Selected Files, Swap Active Tabs, Profiles, Settings).
     pub(crate) fn render_window_chrome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
+        let window_title: SharedString = self.window_title().into();
+        let palette_shortcut = keybinding_for("OpenCommandPalette");
+        let can_compare = self.can_compare_selected_files();
+        let can_switch_surface = self.can_switch_surface(cx);
+
         div()
             .id("window-chrome")
             .debug_selector(|| "window-chrome".into())
@@ -165,6 +171,7 @@ impl crate::workspace::Workspace {
             .flex()
             .flex_none()
             .items_center()
+            .gap_2()
             .h(theme.sizes.tab_bar_height)
             .bg(theme.colors.surface)
             .border_b_1()
@@ -172,20 +179,162 @@ impl crate::workspace::Workspace {
             // Transparent-titlebar mode: the whole strip drags the window;
             // controls paint above this hitbox and keep their clicks.
             .window_control_area(WindowControlArea::Drag)
-            .child(div().w(px(TRAFFIC_LIGHT_RESERVE)).flex_none().h_full())
-            .child(div().flex_1().min_w_0().h_full())
+            .child(div().flex_1().min_w(px(TRAFFIC_LIGHT_RESERVE)).h_full())
             .child(
                 div()
-                    .px_2()
+                    .id("window-command-palette-trigger")
+                    .debug_selector(|| "window-command-palette-trigger".into())
+                    .flex()
                     .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .h(px(24.0))
+                    .min_w(px(160.0))
+                    .max_w(px(280.0))
+                    .px(px(10.0))
+                    .rounded_md()
+                    .bg(theme.colors.background)
+                    .border_1()
+                    .border_color(theme.colors.border)
+                    .hover(|style| style.bg(theme.colors.element_hover))
+                    .active(|style| style.bg(theme.colors.element_active))
+                    .cursor_pointer()
+                    .tooltip(text_tooltip(labeled_shortcut(
+                        "Command Palette",
+                        "OpenCommandPalette",
+                    )))
+                    .on_click(cx.listener(|workspace, _event, window, cx| {
+                        workspace.open_command_palette(window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_role(&theme, theme.typography.secondary)
+                            .text_color(theme.colors.text_muted)
+                            .child(window_title),
+                    )
+                    .when_some(palette_shortcut, |pill, shortcut| {
+                        pill.child(
+                            div()
+                                .flex_none()
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_disabled)
+                                .child(shortcut),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px_2()
                     .flex()
                     .items_center()
-                    .debug_selector(|| "swap-active-tabs".into())
+                    .justify_end()
+                    .gap(px(2.0))
                     .child(
-                        icon_button("swap-active-tabs", IconName::Transfers, "Swap Active Tabs")
-                            .on_click(cx.listener(|workspace, _event, window, cx| {
-                                workspace.swap_active_tabs(window, cx);
-                            })),
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "window-compare-files".into())
+                            .child(
+                                icon_button(
+                                    "window-compare-files",
+                                    IconName::Compare,
+                                    labeled_shortcut(
+                                        "Compare Selected Files",
+                                        "CompareSelectedFiles",
+                                    ),
+                                )
+                                .disabled(!can_compare)
+                                .on_click(cx.listener(
+                                    |workspace, _event, window, cx| {
+                                        workspace.compare_selected_files(window, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "swap-active-tabs".into())
+                            .child(
+                                icon_button(
+                                    "swap-active-tabs",
+                                    IconName::Transfers,
+                                    "Swap Active Tabs",
+                                )
+                                .on_click(cx.listener(
+                                    |workspace, _event, window, cx| {
+                                        workspace.swap_active_tabs(window, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(1.0))
+                            .h(px(14.0))
+                            .mx(px(4.0))
+                            .bg(theme.colors.border)
+                            .debug_selector(|| "window-chrome-separator".into()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "window-profiles".into())
+                            .child(
+                                icon_button(
+                                    "window-profiles",
+                                    IconName::Server,
+                                    labeled_shortcut("Manage Servers", "OpenProfiles"),
+                                )
+                                .disabled(!can_switch_surface)
+                                .on_click(cx.listener(
+                                    |workspace, _event, window, cx| {
+                                        if workspace.can_switch_surface(cx) {
+                                            workspace.modal_inputs.about_open = false;
+                                            workspace.surface = WorkspaceSurface::Settings;
+                                            workspace.set_settings_section(
+                                                SettingsSection::Profiles,
+                                                cx,
+                                            );
+                                            workspace.workspace_focus.focus(window, cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "window-settings".into())
+                            .child(
+                                icon_button(
+                                    "window-settings",
+                                    IconName::Sliders,
+                                    labeled_shortcut("Settings", "OpenSettings"),
+                                )
+                                .disabled(!can_switch_surface)
+                                .on_click(cx.listener(
+                                    |workspace, _event, window, cx| {
+                                        if workspace.can_switch_surface(cx) {
+                                            workspace.modal_inputs.about_open = false;
+                                            workspace.surface = WorkspaceSurface::Settings;
+                                            workspace.settings.section = SettingsSection::General;
+                                            workspace.workspace_focus.focus(window, cx);
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
                     ),
             )
             // The window's top edge catches the light (§12.5). The hairline

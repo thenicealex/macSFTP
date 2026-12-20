@@ -26,6 +26,7 @@ pub enum IconName {
     Sliders,
     Pause,
     Play,
+    Compare,
 }
 
 impl IconName {
@@ -53,6 +54,7 @@ impl IconName {
             Self::Sliders => "icons/sliders.svg",
             Self::Pause => "icons/pause.svg",
             Self::Play => "icons/play.svg",
+            Self::Compare => "icons/compare.svg",
         }
     }
 }

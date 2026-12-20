@@ -15185,13 +15185,34 @@ fn narrow_and_split_boundary_dual_pane_tab_bars_and_breadcrumbs_do_not_overflow(
         let chrome = cx
             .debug_bounds("window-chrome")
             .expect("window chrome must render");
+        let palette_trigger = cx
+            .debug_bounds("window-command-palette-trigger")
+            .expect("command palette trigger must render");
+        let compare = cx
+            .debug_bounds("window-compare-files")
+            .expect("compare selected files control must render");
         let swap = cx
             .debug_bounds("swap-active-tabs")
             .expect("swap active tabs control must render");
+        let separator = cx
+            .debug_bounds("window-chrome-separator")
+            .expect("window chrome separator must render");
+        let profiles = cx
+            .debug_bounds("window-profiles")
+            .expect("profiles control must render");
+        let settings = cx
+            .debug_bounds("window-settings")
+            .expect("settings control must render");
         assert!(
-            swap.left() >= chrome.left() + px(crate::workspace::render::TRAFFIC_LIGHT_RESERVE)
-                && swap.right() <= chrome.right(),
-            "{label}: swap button must sit clear of traffic lights inside chrome: {swap:?} in {chrome:?}"
+            palette_trigger.left()
+                >= chrome.left() + px(crate::workspace::render::TRAFFIC_LIGHT_RESERVE)
+                && palette_trigger.right() <= compare.left()
+                && compare.right() <= swap.left()
+                && swap.right() <= separator.left()
+                && separator.right() <= profiles.left()
+                && profiles.right() <= settings.left()
+                && settings.right() <= chrome.right(),
+            "{label}: window toolbar controls must sit clear of traffic lights without overlap inside chrome: palette={palette_trigger:?} compare={compare:?} swap={swap:?} sep={separator:?} profiles={profiles:?} settings={settings:?} chrome={chrome:?}"
         );
 
         for (
@@ -18319,4 +18340,52 @@ fn settings_transfer_exclude_patterns_persist_and_propagate_to_user_transfers(
         }
         other => panic!("expected StartTransfer, got {other:?}"),
     }
+}
+
+#[gpui_kit::test]
+fn window_chrome_toolbar_triggers_palette_profiles_and_settings(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    let palette_trigger = cx
+        .debug_bounds("window-command-palette-trigger")
+        .expect("window command palette trigger must render");
+    cx.simulate_click(palette_trigger.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace.palette.open,
+            "clicking toolbar pill must open command palette"
+        );
+    });
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.close_command_palette(window, cx);
+    });
+    cx.run_until_parked();
+
+    let profiles_button = cx
+        .debug_bounds("window-profiles")
+        .expect("window profiles button must render");
+    cx.simulate_click(profiles_button.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.surface, WorkspaceSurface::Settings);
+        assert_eq!(workspace.settings.section, SettingsSection::Profiles);
+    });
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.leave_settings(window, cx);
+    });
+    cx.run_until_parked();
+
+    let settings_button = cx
+        .debug_bounds("window-settings")
+        .expect("window settings button must render");
+    cx.simulate_click(settings_button.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(workspace.surface, WorkspaceSurface::Settings);
+        assert_eq!(workspace.settings.section, SettingsSection::General);
+    });
 }

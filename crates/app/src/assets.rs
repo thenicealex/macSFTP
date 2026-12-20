@@ -46,6 +46,7 @@ embedded_icons!(
     "sliders.svg",
     "pause.svg",
     "play.svg",
+    "compare.svg",
 );
 
 impl AssetSource for Assets {
@@ -100,6 +101,7 @@ mod tests {
             IconName::Sliders,
             IconName::Pause,
             IconName::Play,
+            IconName::Compare,
         ];
 
         for icon in icons {
