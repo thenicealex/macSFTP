@@ -42,10 +42,7 @@ pub fn parse_ssh_config_reader(
     home_dir: &Path,
 ) -> Result<Vec<SshConfigHostEntry>, SshConfigLoadError> {
     let config = SshConfig::default()
-        .parse(
-            reader,
-            ParseRule::ALLOW_UNKNOWN_FIELDS | ParseRule::ALLOW_UNSUPPORTED_FIELDS,
-        )
+        .parse(reader, ParseRule::ALLOW_UNKNOWN_FIELDS)
         .map_err(|error| SshConfigLoadError::ParseFailed {
             detail: error.to_string(),
         })?;
@@ -86,7 +83,7 @@ fn extract_concrete_hosts(config: &SshConfig, home_dir: &Path) -> Vec<SshConfigH
 
             let identity_file = select_identity_file(params.identity_file.as_deref(), home_dir);
 
-            let identity_agent = extract_identity_agent(&params.unsupported_fields, home_dir);
+            let identity_agent = extract_identity_agent(params.identity_agent.as_deref(), home_dir);
 
             entries.push(SshConfigHostEntry {
                 alias: alias.to_string(),
@@ -156,19 +153,8 @@ fn is_wildcard_pattern(pattern: &str) -> bool {
     pattern.contains('*') || pattern.contains('?')
 }
 
-fn extract_identity_agent(
-    unsupported_fields: &std::collections::HashMap<String, Vec<String>>,
-    home_dir: &Path,
-) -> Option<LocalPath> {
-    let values = unsupported_fields.iter().find_map(|(key, values)| {
-        if key.eq_ignore_ascii_case("identityagent") {
-            Some(values)
-        } else {
-            None
-        }
-    })?;
-
-    let raw = values.first()?.trim();
+fn extract_identity_agent(raw: Option<&str>, home_dir: &Path) -> Option<LocalPath> {
+    let raw = raw?.trim();
     if raw.is_empty()
         || raw.eq_ignore_ascii_case("none")
         || raw == "SSH_AUTH_SOCK"

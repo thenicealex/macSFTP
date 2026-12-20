@@ -369,7 +369,12 @@ impl ProfileStore {
                 passphrase_ref,
                 ..
             } => {
-                let path_hash = format!("{:x}", Sha256::digest(key_path.as_str().as_bytes()));
+                let digest = Sha256::digest(key_path.as_str().as_bytes());
+                let mut path_hash = String::with_capacity(digest.len() * 2);
+                for byte in digest {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut path_hash, "{byte:02x}");
+                }
                 Some(AuthFingerprint::private_key(
                     path_hash,
                     passphrase_ref.clone(),
