@@ -18390,3 +18390,45 @@ fn window_chrome_toolbar_triggers_palette_profiles_and_settings(cx: &mut TestApp
         assert_eq!(workspace.settings.section, SettingsSection::General);
     });
 }
+
+#[gpui_kit::test]
+fn directory_search_arrow_keys_work_while_query_input_is_focused(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_directory_search_modal(window, cx);
+        if let Some(state) = workspace.modal_inputs.directory_search.as_mut() {
+            state.hits = (0..12)
+                .map(
+                    |index| crate::workspace::directory_search::DirectorySearchHit {
+                        name: format!("file-{index:02}.rs"),
+                        path: EntryPath::Local(LocalPath::new(format!("/tmp/file-{index:02}.rs"))),
+                        kind: FileKind::File,
+                        size: Some(128),
+                        relative_parent: "src".to_string(),
+                        is_hidden: false,
+                    },
+                )
+                .collect();
+            state.selected = 0;
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("down down up");
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        let state = workspace
+            .modal_inputs
+            .directory_search
+            .as_ref()
+            .expect("directory search modal must remain open");
+        assert_eq!(
+            state.selected, 1,
+            "down/up keys must navigate search hits while query input is focused"
+        );
+    });
+}

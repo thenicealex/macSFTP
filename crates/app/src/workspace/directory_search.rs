@@ -20,7 +20,10 @@ use macsftp_core::{
     SearchRemoteDirCommand, TabId,
 };
 use macsftp_platform::{LocalDirectorySearchOptions, search_local_directory};
-use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, format_size, icon};
+use macsftp_ui::{
+    ActiveTheme, IconName, InputState, Scrollbar, ScrollbarState, TextRoleExt, format_size, icon,
+    text_tooltip,
+};
 
 use crate::workspace::TextInputTarget;
 use crate::workspace::Workspace;
@@ -39,7 +42,6 @@ pub(crate) struct DirectorySearchHit {
 }
 
 /// View-local recursive directory search modal state bound to one tab.
-#[derive(Debug, Clone)]
 pub(crate) struct DirectorySearchModalState {
     pub(crate) scope: FsScope,
     pub(crate) root: FsPath,
@@ -56,6 +58,7 @@ pub(crate) struct DirectorySearchModalState {
     pub(crate) truncated: bool,
     pub(crate) error: Option<SharedString>,
     pub(crate) results_scroll: gpui_kit::ScrollHandle,
+    pub(crate) results_scrollbar: ScrollbarState,
 }
 
 impl Workspace {
@@ -117,6 +120,7 @@ impl Workspace {
             truncated: false,
             error: None,
             results_scroll: gpui_kit::ScrollHandle::new(),
+            results_scrollbar: ScrollbarState::new(),
         });
         window.focus(&self.modal_focus, cx);
         cx.notify();
@@ -180,6 +184,7 @@ impl Workspace {
             state.truncated = false;
             state.error = None;
             state.results_scroll = gpui_kit::ScrollHandle::new();
+            state.results_scrollbar = ScrollbarState::new();
         }
 
         match (scope, root) {
@@ -382,6 +387,7 @@ impl Workspace {
         }
         let max_index = state.hits.len() - 1;
         state.selected = (state.selected as isize + delta).clamp(0, max_index as isize) as usize;
+        state.results_scroll.scroll_to_item(state.selected);
         cx.notify();
     }
 
@@ -654,7 +660,6 @@ impl Workspace {
 
         let mut results_list = div()
             .id("directory-search-results")
-            .mt(px(10.0))
             .w_full()
             .h(px(240.0))
             .rounded(px(6.0))
@@ -664,6 +669,7 @@ impl Workspace {
             .flex_col()
             .gap(px(2.0))
             .overflow_y_scroll()
+            .scrollbar_width(px(0.0))
             .track_scroll(&state.results_scroll);
 
         if state.hits.is_empty() {
@@ -698,6 +704,10 @@ impl Workspace {
                     format_size(hit.size)
                 };
                 let row_id: SharedString = format!("search-hit-{index}").into();
+                let full_path_tooltip = match &hit.path {
+                    EntryPath::Local(path) => path.as_str().to_string(),
+                    EntryPath::Remote(path) => path.as_str().to_string(),
+                };
                 results_list = results_list.child(
                     div()
                         .id(row_id)
@@ -712,6 +722,7 @@ impl Workspace {
                         })
                         .hover(|style| style.bg(theme.colors.element_hover))
                         .cursor_pointer()
+                        .tooltip(text_tooltip(full_path_tooltip))
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -754,11 +765,38 @@ impl Workspace {
             }
         }
 
+        let results_area = div()
+            .mt(px(10.0))
+            .w_full()
+            .h(px(240.0))
+            .relative()
+            .child(results_list)
+            .child(Scrollbar::vertical(
+                "directory-search-results-scrollbar",
+                state.results_scroll.clone(),
+                &state.results_scrollbar,
+                window,
+                cx,
+            ));
+
         let searching = state.searching;
         let selected_index = state.selected;
         let has_hits = !state.hits.is_empty();
+        let root_path_text = state.root.as_str().to_string();
         let mut card = native_modal_card(&theme, 520.0)
             .key_context("DirectorySearchModal")
+            .capture_action(cx.listener(
+                |workspace, _: &gpui_kit::base::input::MoveUp, _window, cx| {
+                    cx.stop_propagation();
+                    workspace.move_directory_search_selection(-1, cx);
+                },
+            ))
+            .capture_action(cx.listener(
+                |workspace, _: &gpui_kit::base::input::MoveDown, _window, cx| {
+                    cx.stop_propagation();
+                    workspace.move_directory_search_selection(1, cx);
+                },
+            ))
             .track_focus(&self.modal_focus)
             .on_key_down(
                 cx.listener(move |workspace, event: &KeyDownEvent, window, cx| {
@@ -799,6 +837,7 @@ impl Workspace {
                     )
                     .child(
                         div()
+                            .id("directory-search-root-path")
                             .flex_1()
                             .min_w_0()
                             .truncate()
@@ -806,7 +845,8 @@ impl Workspace {
                             .font_family(theme.fonts.mono_family.clone())
                             .text_role(&theme, theme.typography.label)
                             .text_color(theme.colors.text_muted)
-                            .child(state.root.as_str().to_string()),
+                            .tooltip(text_tooltip(root_path_text.clone()))
+                            .child(root_path_text),
                     ),
             )
             .child(
@@ -857,7 +897,7 @@ impl Workspace {
             );
         }
 
-        card = card.child(results_list).child(
+        card = card.child(results_area).child(
             div()
                 .mt(px(10.0))
                 .w_full()
@@ -869,10 +909,23 @@ impl Workspace {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_role(&theme, theme.typography.label)
-                        .text_color(theme.colors.text_muted)
-                        .child(status_summary),
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_muted)
+                                .child(status_summary),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_disabled)
+                                .child("↑↓ to select · ⌘Return to open · Esc to close"),
+                        ),
                 )
                 .child(
                     native_modal_button(
