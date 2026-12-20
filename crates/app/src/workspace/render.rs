@@ -1533,7 +1533,7 @@ impl crate::workspace::Workspace {
             .into_any_element();
             let profiles_action = text_button(
                 SharedString::from(format!("open-profiles-{slot_tag}")),
-                "Profiles…",
+                "Servers…",
             )
             .on_click(cx.listener(move |workspace, _event, window, cx| {
                 workspace.state.focused_slot = slot;

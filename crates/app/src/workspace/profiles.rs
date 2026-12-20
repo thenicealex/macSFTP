@@ -723,9 +723,9 @@ impl crate::workspace::Workspace {
             (0, skipped) => {
                 format!("Skipped {skipped} SSH config host(s) missing a username.")
             }
-            (count, 0) => format!("Imported {count} connection(s) from ~/.ssh/config."),
+            (count, 0) => format!("Imported {count} server(s) from ~/.ssh/config."),
             (count, skipped) => format!(
-                "Imported {count} connection(s) from ~/.ssh/config ({skipped} skipped without username)."
+                "Imported {count} server(s) from ~/.ssh/config ({skipped} skipped without username)."
             ),
         };
         self.show_status(message.into(), cx);
@@ -736,8 +736,7 @@ impl crate::workspace::Workspace {
         match cx.resources().profiles.next_profile_id() {
             Ok(profile_id) => Some(profile_id),
             Err(error) => {
-                self.status_message =
-                    Some(format!("A saved connection couldn’t be created: {error}").into());
+                self.status_message = Some(format!("A server couldn’t be created: {error}").into());
                 None
             }
         }
@@ -838,8 +837,7 @@ impl crate::workspace::Workspace {
             ProfileRouteKind::JumpHost => {
                 let Some(jump_profile_id) = jump_profile_id else {
                     if let Some(editor) = self.settings.profile_editor.as_mut() {
-                        editor.error =
-                            Some("Select a saved connection for the intermediate server.".into());
+                        editor.error = Some("Select a server for the intermediate server.".into());
                     }
                     cx.notify();
                     return;
@@ -847,7 +845,7 @@ impl crate::workspace::Workspace {
                 if jump_profile_id == profile_id {
                     if let Some(editor) = self.settings.profile_editor.as_mut() {
                         editor.error =
-                            Some("A connection can’t use itself as an intermediate server.".into());
+                            Some("A server can’t use itself as an intermediate server.".into());
                     }
                     cx.notify();
                     return;
@@ -977,12 +975,12 @@ impl crate::workspace::Workspace {
                             }
                         }
                     }
-                    self.show_status("Saved connection deleted.".into(), cx);
+                    self.show_status("Server deleted.".into(), cx);
                 }
             }
             Err(error) => {
                 self.status_message =
-                    Some(format!("The saved connection couldn’t be deleted: {error}").into());
+                    Some(format!("The server couldn’t be deleted: {error}").into());
             }
         }
         cx.notify();

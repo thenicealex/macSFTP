@@ -5,6 +5,18 @@ based on Keep a Changelog, and releases use semantic versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- **Compact Window-Level Toolbar**:
+  - Upgraded the transparent window titlebar chrome into a minimal window-level toolbar featuring a centered Command Palette trigger pill (showing the active window title and `⌘⇧P`) and right-aligned controls for **Compare Selected Files** (`⌘⇧D`), **Swap Active Tabs**, **Manage Servers**, and **Settings** (`⌘,`) while preserving native traffic-light clearance and window drag areas.
+- **Keyboard & Packaging Polish**:
+  - Added Return / `⌘Return` keyboard confirmation to the non-destructive large-file confirmation modals (`Edit Large File?`, `Preview Large File?`, and `Compare Large File(s)?`) so keyboard-driven workflows stay uninterrupted.
+  - Updated `scripts/build_dmg.sh` to use `diskutil image create from` when available (avoiding macOS 26/27+ `hdiutil create` deprecation warnings) while falling back to `hdiutil create` on older macOS runners.
+- **Unified "Servers" Terminology**:
+  - Renamed user-facing "Saved Connections" / "Profiles" labels, placeholders, and status messages across Settings, the Connect picker, Command Palette, and empty-tab launchers to **Servers** while preserving existing search keywords.
+- **Dependencies & Build Hygiene**:
+  - Upgraded workspace dependencies (`notify` 9, `ssh2-config` 0.10, `sha2` 0.11, `flume` 0.12, `pkcs1` 0.8.0, `aws-lc-rs` 1.20.0, `tokio` 1.54.2, `tracing` 0.1.45), cleared all yanked transitive dependencies from `Cargo.lock`, and removed the unused `macsftp-core` dependency from `macsftp-test-support` for zero compiler warnings.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

@@ -1354,7 +1354,7 @@ impl crate::workspace::Workspace {
                         .flex_none()
                         .text_role(&theme, theme.typography.label)
                         .text_color(theme.colors.text_muted)
-                        .child("Saved Connection"),
+                        .child("Server"),
                 )
                 .child(
                     div()
@@ -2719,7 +2719,7 @@ impl crate::workspace::Workspace {
             let profile = cx.resources().profiles.find_profile(profile_id)?;
             (
                 format!("Delete \u{201C}{}\u{201D}?", profile.name),
-                format!("Saved connection {}@{}.", profile.username, profile.host),
+                format!("Server {}@{}.", profile.username, profile.host),
             )
         };
         let theme = cx.theme().clone();

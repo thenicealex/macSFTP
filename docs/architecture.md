@@ -200,7 +200,7 @@ host-key mismatch 必须阻断连接，不提供一键覆盖。unknown key 可�
 
 Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读取 Keychain → 原子替换版本化 profiles 文件 → 未提交失败时补偿回滚 Keychain → 提交成功后 best-effort 删除孤立 secret，并把失败作为 warning 返回。
 
-- Profile 写入只有一个产品入口：Settings → Saved Connections 将编辑草稿转换为 `ProfileSaveRequest`，storage 通过 `ProfileStore::save_request` 提交。Connect 表单只选择已有 Profile 或建立临时连接，并通过 “Manage Connections…” 进入 Settings；禁止为 Connect 或其他 UI 增加并行的保存适配器。从 `~/.ssh/config` 预填 Connect 表单只填充内存草稿，不自动保存；Settings → Saved Connections 从 `~/.ssh/config` 导入时同样经 `ProfileStore::save_request` 提交。读取与解析 `~/.ssh/config` 由 `platform` 在后台线程执行（不阻塞 GPUI 主线程），解析出的 `IdentityFile` / `IdentityAgent` 路径不进入默认日志。
+- Profile 写入只有一个产品入口：Settings → Servers 将编辑草稿转换为 `ProfileSaveRequest`，storage 通过 `ProfileStore::save_request` 提交。Connect 表单只选择已有 Profile 或建立临时连接，并通过 “Manage Servers…” 进入 Settings；禁止为 Connect 或其他 UI 增加并行的保存适配器。从 `~/.ssh/config` 预填 Connect 表单只填充内存草稿，不自动保存；Settings → Servers 从 `~/.ssh/config` 导入时同样经 `ProfileStore::save_request` 提交。读取与解析 `~/.ssh/config` 由 `platform` 在后台线程执行（不阻塞 GPUI 主线程），解析出的 `IdentityFile` / `IdentityAgent` 路径不进入默认日志。
 - `ProfileStore::save_request` 是唯一公开保存入口；更底层的 profile-file 写入只允许 storage 内部调用，测试夹具只能使用 `#[cfg(test)]` helper。Connect 中手工输入的 credential 只用于当前连接，不得因曾选择 Profile 而回写持久化状态。
 - `profiles.json` v5 删除了从未有生产消费者的 `group_id` 预留字段；读取 v4 时忽略该字段，并在下一次成功写入时升级为 v5。未来真正实现 Profile group/folder 时必须重新设计模型和 migration，不能复用历史占位语义。
 - 损坏或不支持的未来版本（`> CURRENT_VERSION`）文件不能被空默认值静默覆盖。session 文件恢复失败时必须先保存原始 corrupt backup，成功后才重新开放 checkpoint。
@@ -218,7 +218,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 
 ```text
 +------------------------------------------------------+
-| Window Chrome (traffic lights | drag | Swap Tabs)    |
+| Window Chrome (traffic lights | Command Palette | Compare | Swap | Servers | Settings) |
 +--------------------------+---------------------------+
 | Left Pane Tab Bar (+)    | Right Pane Tab Bar (+)    |
 | path bar (when non-Empty)| path bar (when non-Empty) |
@@ -230,7 +230,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 +------------------------------------------------------+
 ```
 
-- 第一屏必须是可操作的文件工作区：新窗口默认左栏打开 Local（默认本地目录），右栏打开 `Empty` 位置启动器（提供 Local Files、Recent Connections、Saved Connections 与 Connect 入口）；`Empty` 空态隐藏禁用态路径栏与列表表头，不得出现营销页或说明墙。
+- 第一屏必须是可操作的文件工作区：新窗口默认左栏打开 Local（默认本地目录），右栏打开 `Empty` 位置启动器（提供 Local Files、Recent Connections、Servers 与 Connect 入口）；`Empty` 空态隐藏禁用态路径栏与列表表头，不得出现营销页或说明墙。
 - 任意一栏都可独立打开 Local、Remote 或 Empty tab，两侧视觉结构对称但彼此解耦；当前聚焦槽位（`PaneSlot::Left` / `Right`）有清晰而克制的 active indicator。
 - 两个 pane 之间有可拖动的分隔条：分栏以比例存储（不是像素），窗口改变尺寸后两侧保持同样的相对平衡；拖动 1:1 跟随指针，任一侧不得小于内容区的 20%，**并且不得窄于 300pt**——20% 在 720pt 窗口下只有 142pt，装不下路径栏的四组控件。窗口窄到两个 pane 都达不到 300pt 时退回 50/50，而不是把一侧压扁。pane 的 flex 三属性必须与 `flex_1()` 同义（grow 带比例、shrink 1、basis 0），否则长路径会挤动另一个 pane。
 - 拖拽的锚点是分隔条**自身**在窗口中的位置，不是指针位置：指针可能落在分隔条盒内的任何一点，用指针当锚点会让分隔条在第一次移动时跳到指针一侧。位移量按指针自抓取点起的行程计算。
@@ -343,14 +343,14 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 
 - Settings 使用主窗口内的独立 surface，不创建第二个窗口、不使用阻塞 modal；关闭后恢复原 tab、pane、selection 和 transfer drawer 状态。
 - Settings 可通过 `macSFTP > Settings…`、`⌘,` 和 `OpenSettings` action 打开，并通过 Done 或 Escape 返回工作区。
-- Settings 固定为三个分类：General（外观、行为、传输偏好、诊断）、Editor（外部编辑器与关联规则）、Saved Connections（Profile 管理）；不按单项设置拆分更多分类。
+- Settings 固定为三个分类：General（外观、行为、传输偏好、诊断）、Editor（外部编辑器与关联规则）、Servers（Profile 管理）；不按单项设置拆分更多分类。
 - 外观选择立即预览；`System` 跟随窗口 appearance，固定为 Light 或 Dark 时不被系统外观变化覆盖。
 - General 中的 `Confirm before delete` 是删除 modal 里 “Don’t ask again” 的唯一恢复入口；`Show hidden local files` 与 `Show hidden server files` 分别读写 `show_local_hidden_files` / `show_remote_hidden_files`（加载旧版 `config.json` 时兼容迁移 `show_hidden_files`），作为新建或切换到 `Local`/`Remote` tab 时的初始默认值；工作区路径栏按钮、右键菜单、View 菜单和 `⌘⇧.` 只切换当前活动 tab 的 `show_hidden`，不反向覆盖全局 `config.json`；本地隐藏判定覆盖点文件与 macOS `UF_HIDDEN` 标志（`LocalEntry::is_hidden`）。
 - 传输元数据偏好（保留 mtime / permissions）适用于用户发起的上传和下载；remote-edit 回传固定保留 mtime，因为其冲突基线由本地临时文件的 mtime 推导。`Settings → General → Transfers` 同时提供 **Notify on background transfers** 开关（持久化于 `config.json` 的 `transfer_notifications_enabled`，默认开启）、独立的 **Upload speed limit (KB/s)** 与 **Download speed limit (KB/s)** 输入（留空或 `0` 归一化为无限制），持久化于 `config.json` 的 `transfer_bandwidth_limits` 并在启动与修改时即时通过 `AppCommand::SetTransferBandwidthLimits` 下发；以及 **Exclude from folder transfers** 规则输入、可点击移除标签和常用预设一键添加（持久化于 `config.json` 的 `transfer_exclude_patterns`，默认留空）。
 - 配置保存失败必须在 Settings 内行内展示，且每个分类都要能看到该错误，不能使用 toast，也不能静默丢弃错误。
 - 离散配置写入统一经过 `Workspace::finish_config_change`：成功后清除错误并 `refresh_windows()`，让其他窗口的开关和菜单不保留旧快照；失败时写入同一行内错误。调用点不得各自复制 `match` 和错误文案；高频的编辑器输入通过同一错误收口，但不强制跨窗口重绘。
 - 文件表头的排序列使用嵌入的 `arrow_up.svg` / `arrow_down.svg` 图标，不用文本箭头；排序按钮的无障碍 label 必须保留方向和列名。
-- Settings → Saved Connections 是创建、编辑和删除保存 Profile 的唯一入口；Connect modal 只能选择已有 Profile 或填写临时连接，`Manage Connections…` 关闭 Connect 并进入 Settings。
+- Settings → Servers 是创建、编辑和删除保存 Profile 的唯一入口；Connect modal 只能选择已有 Profile 或填写临时连接，`Manage Servers…` 关闭 Connect 并进入 Settings。
 - Profile 列表使用紧凑双行条目：名称是主层级，`username@host` 是可截断的次层级，port 独立显示；选中、hover 和焦点不能改变条目高度或挤压地址文本。
 - Profile editor 明确显示认证与 route 字段；密码和 passphrase 输入遮罩，保存失败不得清空用户仍可修正的草稿。
 - About 是非阻塞浮层，只显示图标、应用名、从构建元数据派生的版本、简短说明和复制版本信息操作，不含设置功能或营销内容。
@@ -397,7 +397,7 @@ App 和 UI 通过 workspace 的 `gpui-kit = "=1.0.0"`（经 `gpui-pre` 兼容 fe
 
 - 每个生产窗口以 `gpui-base::Root` 承载 `Workspace`，Root 只管理组件浮层和交互；事件分发、远程编辑清理和 session checkpoint 必须读取其中的 Workspace，不能仅按窗口根类型筛选。
 - `Theme::install` 从 macSFTP 主题 token 派生 Base 语义主题并刷新所有窗口；项目的 `WindowPresentation` Root 插件统一设置 13px rem、字体、背景和文字色，明暗切换只通过该入口更新。
-- 普通输入由 `ui::OrdinaryTextField` 使用 `gpui-base::InputBase` / `Input` 绘制：Settings 外部编辑器、Connect、Saved Connections、路径跳转、重命名、新建目录、文件/Profile 筛选和 command palette 复用同一个 Base Entity。macSFTP theme 拥有尺寸、内边距、边框、焦点环、占位符、光标和选区色，保持冻结的紧凑高度（13px UI 字体下 19.5px），不读取 Component 输入外观 token。
+- 普通输入由 `ui::OrdinaryTextField` 使用 `gpui-base::InputBase` / `Input` 绘制：Settings 外部编辑器、Connect、Servers、路径跳转、重命名、新建目录、文件/Profile 筛选和 command palette 复用同一个 Base Entity。macSFTP theme 拥有尺寸、内边距、边框、焦点环、占位符、光标和选区色，保持冻结的紧凑高度（13px UI 字体下 19.5px），不读取 Component 输入外观 token。
 - `IconButton` / `TextButton` 使用 `gpui-base::Button`，保留 keyed focus、Enter/Space、Tab、无障碍 label 和禁用行为；macSFTP theme 拥有按钮尺寸、圆角、文字和焦点环，鼠标点击保留 pane/input 焦点；图标按钮保持冻结的 26×22px 尺寸，tooltip 使用项目 `Tooltip`。
 - Settings 的开关使用 `gpui-base::Toggle`：Base 负责 Tab、Enter/Space 和 `aria_toggled`，macSFTP theme 负责 track/knob 外观；不得用裸 `div().on_click` 实现设置开关。
 - Assets 只加载项目嵌入图标，未知资源返回 None，不回退到另一套控件资源。
@@ -432,7 +432,7 @@ App 和 UI 通过 workspace 的 `gpui-kit = "=1.0.0"`（经 `gpui-pre` 兼容 fe
 - 是否为 icon-only button 提供 tooltip 或 label？
 - 是否没有泄露 secret、私钥完整路径或内部 debug 字符串？
 - 是否覆盖 request id/session epoch 相关的 modal 过期场景？
-- Profile 写入是否仍然只发生在 Settings → Saved Connections？
+- Profile 写入是否仍然只发生在 Settings → Servers？
 - 远程编辑是否仍由用户明确触发回传，并在上传前执行实时冲突检查？
 - 所有可滚动区域是否在溢出、拖动、track 点击、滚轮和窗口 resize 下保持同步？
 
