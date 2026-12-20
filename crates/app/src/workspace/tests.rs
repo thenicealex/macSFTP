@@ -18432,3 +18432,88 @@ fn directory_search_arrow_keys_work_while_query_input_is_focused(cx: &mut TestAp
         );
     });
 }
+
+#[test]
+fn window_chrome_transfer_pill_prioritizes_active_failed_paused_queued_and_limits() {
+    use crate::workspace::render::{WindowTransferPillTone, window_chrome_transfer_pill};
+
+    assert!(window_chrome_transfer_pill(0, 0, 0, 0, None, None).is_none());
+
+    let limit_only =
+        window_chrome_transfer_pill(0, 0, 0, 0, None, Some("↑ 500 KB/s".into())).expect("limit");
+    assert_eq!(limit_only.label.as_ref(), "↑ 500 KB/s");
+    assert_eq!(limit_only.tone, WindowTransferPillTone::Accent);
+
+    let active = window_chrome_transfer_pill(
+        2,
+        1,
+        3,
+        1,
+        Some(2.0 * 1024.0 * 1024.0),
+        Some("↓ 5 MB/s".into()),
+    )
+    .expect("active");
+    assert!(active.label.contains("2 active"), "got {}", active.label);
+    assert_eq!(active.tone, WindowTransferPillTone::Accent);
+    assert!(active.tooltip.contains("↓ 5 MB/s"));
+
+    let failed = window_chrome_transfer_pill(0, 1, 0, 2, None, None).expect("failed");
+    assert_eq!(failed.label.as_ref(), "2 failed");
+    assert_eq!(failed.tone, WindowTransferPillTone::Error);
+
+    let paused = window_chrome_transfer_pill(0, 1, 2, 0, None, None).expect("paused");
+    assert_eq!(paused.label.as_ref(), "1 paused");
+    assert_eq!(paused.tone, WindowTransferPillTone::Warning);
+
+    let queued = window_chrome_transfer_pill(0, 0, 3, 0, None, None).expect("queued");
+    assert_eq!(queued.label.as_ref(), "3 queued");
+    assert_eq!(queued.tone, WindowTransferPillTone::Accent);
+}
+
+#[gpui_kit::test]
+fn window_chrome_transfer_pill_appears_when_collapsed_and_opens_drawer(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    // Idle with drawer open: pill stays hidden.
+    assert!(cx.debug_bounds("window-transfer-pill").is_none());
+
+    // Configure a bandwidth limit and collapse the drawer: pill appears clear of traffic lights.
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let mut limits = cx.resources().config.config().transfer_bandwidth_limits;
+        limits.upload_kbps = Some(512);
+        let _ = cx
+            .resources_mut()
+            .config
+            .set_transfer_bandwidth_limits(limits);
+        workspace.transfer_drawer.open = false;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let chrome = cx
+        .debug_bounds("window-chrome")
+        .expect("window chrome must render");
+    let pill = cx
+        .debug_bounds("window-transfer-pill")
+        .expect("transfer pill must render when drawer is collapsed and limit is active");
+    let palette = cx
+        .debug_bounds("window-command-palette-trigger")
+        .expect("palette trigger must render");
+    assert!(
+        pill.left() >= chrome.left() + px(crate::workspace::render::TRAFFIC_LIGHT_RESERVE)
+            && pill.right() <= palette.left(),
+        "transfer pill must sit between traffic lights and palette trigger: pill={pill:?} palette={palette:?} chrome={chrome:?}"
+    );
+
+    // Clicking the pill opens the transfer drawer and hides the pill.
+    cx.simulate_click(pill.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace.transfer_drawer.open,
+            "clicking transfer pill must open the transfer drawer"
+        );
+    });
+    assert!(cx.debug_bounds("window-transfer-pill").is_none());
+}

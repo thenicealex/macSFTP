@@ -7,7 +7,7 @@ use gpui_kit::{
 };
 use macsftp_core::{
     ConnectionState, EntryPath, FsSide, HistoryOp, LocalPath, PaneSlot, PaneTabState, PaneTarget,
-    RemotePath, TabId,
+    RemotePath, TabId, TransferState,
 };
 use macsftp_ui::{
     ActiveTheme, DragPreview, FileRowModel, IconName, TextRoleExt, connection_status, empty_state,
@@ -16,12 +16,13 @@ use macsftp_ui::{
 };
 
 use crate::palette_commands::{keybinding_for, labeled_shortcut};
-use crate::resources::ActiveResources;
+use crate::resources::{ActiveResources, ActiveTransfers};
 use crate::workspace::TextInputTarget;
 use crate::workspace::helpers::*;
 use crate::workspace::nav::{breadcrumb_display_indices, breadcrumb_segments};
 use crate::workspace::overlay::OverlayFade;
 use crate::workspace::profiles::SettingsSection;
+use crate::workspace::transfer_render::format_bandwidth_limit_badge;
 use crate::workspace::{WorkspaceSurface, pane_split, view_state};
 
 /// Left inset of the transparent titlebar reserved for the native macOS
@@ -114,6 +115,83 @@ pub(crate) struct TabDragPayload {
     pub(crate) title: SharedString,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowTransferPillTone {
+    Accent,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowTransferPill {
+    pub(crate) label: SharedString,
+    pub(crate) tone: WindowTransferPillTone,
+    pub(crate) tooltip: SharedString,
+}
+
+/// Compact transfer/bandwidth summary for the top window toolbar.
+///
+/// Shown only when the transfer drawer is collapsed and there is live transfer
+/// activity, a failed transfer, or an active bandwidth limit, so the idle
+/// titlebar stays uncluttered.
+pub(crate) fn window_chrome_transfer_pill(
+    active_count: usize,
+    paused_count: usize,
+    queued_count: usize,
+    failed_count: usize,
+    speed_bps: Option<f64>,
+    limit_badge: Option<SharedString>,
+) -> Option<WindowTransferPill> {
+    let base_tooltip = labeled_shortcut("Show Transfers", "ShowTransferDrawer");
+    let tooltip_with_limit = |limit: Option<&SharedString>| -> SharedString {
+        match limit {
+            Some(limit) => format!("{base_tooltip} · Speed limit {limit}").into(),
+            None => base_tooltip.clone().into(),
+        }
+    };
+
+    if active_count > 0 {
+        let label = match speed_bps {
+            Some(bps) => format!(
+                "{} · {active_count} active",
+                crate::rate_sampler::format_speed(Some(bps))
+            ),
+            None => format!("{active_count} active"),
+        };
+        return Some(WindowTransferPill {
+            label: label.into(),
+            tone: WindowTransferPillTone::Accent,
+            tooltip: tooltip_with_limit(limit_badge.as_ref()),
+        });
+    }
+    if failed_count > 0 {
+        return Some(WindowTransferPill {
+            label: format!("{failed_count} failed").into(),
+            tone: WindowTransferPillTone::Error,
+            tooltip: tooltip_with_limit(limit_badge.as_ref()),
+        });
+    }
+    if paused_count > 0 {
+        return Some(WindowTransferPill {
+            label: format!("{paused_count} paused").into(),
+            tone: WindowTransferPillTone::Warning,
+            tooltip: tooltip_with_limit(limit_badge.as_ref()),
+        });
+    }
+    if queued_count > 0 {
+        return Some(WindowTransferPill {
+            label: format!("{queued_count} queued").into(),
+            tone: WindowTransferPillTone::Accent,
+            tooltip: tooltip_with_limit(limit_badge.as_ref()),
+        });
+    }
+    limit_badge.map(|limit| WindowTransferPill {
+        tooltip: format!("{base_tooltip} · Speed limit {limit}").into(),
+        label: limit,
+        tone: WindowTransferPillTone::Accent,
+    })
+}
+
 fn tab_status_indicator(
     tab_state: &PaneTabState,
     theme: &macsftp_ui::Theme,
@@ -155,14 +233,70 @@ impl crate::workspace::Workspace {
     }
 
     /// Compact window titlebar chrome: reserves native traffic lights, acts as
-    /// the window drag strip, and hosts window-wide actions (Command Palette
-    /// trigger, Compare Selected Files, Swap Active Tabs, Profiles, Settings).
+    /// the window drag strip, and hosts window-wide actions (optional transfer
+    /// summary pill when drawer is collapsed, Command Palette trigger, Compare
+    /// Selected Files, Swap Active Tabs, Servers, Settings).
     pub(crate) fn render_window_chrome(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let window_title: SharedString = self.window_title().into();
         let palette_shortcut = keybinding_for("OpenCommandPalette");
         let can_compare = self.can_compare_selected_files();
         let can_switch_surface = self.can_switch_surface(cx);
+
+        let transfer_pill = if !self.transfer_drawer.open {
+            let mut active_count = 0usize;
+            let mut paused_count = 0usize;
+            let mut queued_count = 0usize;
+            let mut failed_count = 0usize;
+            let mut running = Vec::new();
+            for job in cx.transfers().visible_jobs() {
+                match &job.state {
+                    TransferState::Running {
+                        bytes_done,
+                        bytes_total,
+                        ..
+                    } => {
+                        running.push((job.id, *bytes_done, *bytes_total));
+                        active_count += 1;
+                    }
+                    TransferState::Planning
+                    | TransferState::Cancelling
+                    | TransferState::WaitingForConflictDecision { .. } => {
+                        active_count += 1;
+                    }
+                    TransferState::Paused { .. } => {
+                        paused_count += 1;
+                    }
+                    TransferState::Queued => {
+                        queued_count += 1;
+                    }
+                    TransferState::Failed { .. } => {
+                        failed_count += 1;
+                    }
+                    TransferState::Completed | TransferState::Skipped => {}
+                }
+            }
+            let speed_bps = if running.is_empty() {
+                None
+            } else {
+                cx.rates()
+                    .aggregate(&running, std::time::Instant::now())
+                    .speed_bps
+            };
+            let limit_badge = format_bandwidth_limit_badge(
+                cx.resources().config.config().transfer_bandwidth_limits,
+            );
+            window_chrome_transfer_pill(
+                active_count,
+                paused_count,
+                queued_count,
+                failed_count,
+                speed_bps,
+                limit_badge,
+            )
+        } else {
+            None
+        };
 
         div()
             .id("window-chrome")
@@ -179,7 +313,56 @@ impl crate::workspace::Workspace {
             // Transparent-titlebar mode: the whole strip drags the window;
             // controls paint above this hitbox and keep their clicks.
             .window_control_area(WindowControlArea::Drag)
-            .child(div().flex_1().min_w(px(TRAFFIC_LIGHT_RESERVE)).h_full())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(TRAFFIC_LIGHT_RESERVE))
+                    .h_full()
+                    .pl(px(TRAFFIC_LIGHT_RESERVE))
+                    .flex()
+                    .items_center()
+                    .when_some(transfer_pill, |left, pill| {
+                        let tone_color = match pill.tone {
+                            WindowTransferPillTone::Accent => theme.colors.accent,
+                            WindowTransferPillTone::Warning => theme.colors.warning,
+                            WindowTransferPillTone::Error => theme.colors.error,
+                        };
+                        left.child(
+                            div()
+                                .id("window-transfer-pill")
+                                .debug_selector(|| "window-transfer-pill".into())
+                                .flex()
+                                .flex_initial()
+                                .min_w_0()
+                                .max_w(px(180.0))
+                                .items_center()
+                                .gap(px(5.0))
+                                .h(px(22.0))
+                                .px(px(8.0))
+                                .rounded_md()
+                                .bg(theme.colors.background)
+                                .border_1()
+                                .border_color(theme.colors.border)
+                                .hover(|style| style.bg(theme.colors.element_hover))
+                                .active(|style| style.bg(theme.colors.element_active))
+                                .cursor_pointer()
+                                .tooltip(text_tooltip(pill.tooltip))
+                                .on_click(cx.listener(|workspace, _event, _window, cx| {
+                                    workspace.transfer_drawer.open = true;
+                                    cx.notify();
+                                }))
+                                .child(icon(IconName::Transfers, tone_color))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_role(&theme, theme.typography.label)
+                                        .text_color(tone_color)
+                                        .child(pill.label),
+                                ),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id("window-command-palette-trigger")
