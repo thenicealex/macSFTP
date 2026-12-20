@@ -181,7 +181,7 @@ impl crate::workspace::Workspace {
                             ))
                             .child(sidebar_item(
                                 "settings-section-profiles",
-                                "Saved Connections",
+                                "Servers",
                                 IconName::Server,
                                 SettingsSection::Profiles,
                                 cx,
@@ -1230,13 +1230,13 @@ impl crate::workspace::Workspace {
 
         let list_body: gpui_kit::AnyElement = if total_count == 0 {
             empty_state(
-                "No saved connections",
+                "No servers",
                 vec![
-                    text_button("settings-empty-new-profile", "Add Connection").on_click(
-                        cx.listener(|workspace, _event, _window, cx| {
+                    text_button("settings-empty-new-profile", "Add Server").on_click(cx.listener(
+                        |workspace, _event, _window, cx| {
                             workspace.start_new_profile(cx);
-                        }),
-                    ),
+                        },
+                    )),
                     text_button("settings-empty-import-ssh-config", "Import SSH Config").on_click(
                         cx.listener(|workspace, _event, _window, cx| {
                             workspace.open_ssh_config_import(cx);
@@ -1265,13 +1265,13 @@ impl crate::workspace::Workspace {
             div()
                 .text_role(&theme, theme.typography.body)
                 .text_color(theme.colors.text_muted)
-                .child("Add a connection to save your server details.")
+                .child("Add a server to save its connection details.")
                 .into_any_element()
         } else {
             div()
                 .text_role(&theme, theme.typography.body)
                 .text_color(theme.colors.text_muted)
-                .child("Select a saved connection or add a new one.")
+                .child("Select a server or add a new one.")
                 .into_any_element()
         };
 
@@ -1316,17 +1316,11 @@ impl crate::workspace::Workspace {
                                     )),
                             )
                             .child(
-                                icon_button(
-                                    "settings-new-profile",
-                                    IconName::Plus,
-                                    "Add Connection",
-                                )
-                                .emphasis(true)
-                                .on_click(cx.listener(
-                                    |workspace, _event, _window, cx| {
+                                icon_button("settings-new-profile", IconName::Plus, "Add Server")
+                                    .emphasis(true)
+                                    .on_click(cx.listener(|workspace, _event, _window, cx| {
                                         workspace.start_new_profile(cx);
-                                    },
-                                )),
+                                    })),
                             ),
                     )
                     .child(
@@ -1339,7 +1333,7 @@ impl crate::workspace::Workspace {
                                 div()
                                     .text_role(&theme, theme.typography.label)
                                     .text_color(theme.colors.text_muted)
-                                    .child("Connections"),
+                                    .child("Servers"),
                             )
                             .child(
                                 div()
@@ -1569,9 +1563,9 @@ impl crate::workspace::Workspace {
         let focused = editor.focused_field;
         let auth_method = editor.auth_method;
         let title = if editor.is_new {
-            "Add Connection"
+            "Add Server"
         } else {
-            "Edit Connection"
+            "Edit Server"
         };
 
         let mut form = div()
@@ -1685,7 +1679,7 @@ impl crate::workspace::Workspace {
             "",
             vec![
                 field_row(
-                    "Connection Name",
+                    "Server Name",
                     ProfileEditorField::Name,
                     &editor.name,
                     ProfileEditorField::Name.placeholder(),
@@ -1946,7 +1940,7 @@ impl crate::workspace::Workspace {
                         div()
                             .text_role(&theme, theme.typography.secondary)
                             .text_color(theme.colors.text_muted)
-                            .child("First, add a saved connection that uses Direct."),
+                            .child("First, add a server that uses Direct."),
                     );
                 }
                 route_elements.push(

@@ -1403,7 +1403,7 @@ impl crate::workspace::Workspace {
                         )),
                 )
                 .child(
-                    text_button("connect-manage-profiles", "Manage Connections…").on_click(
+                    text_button("connect-manage-profiles", "Manage Servers…").on_click(
                         cx.listener(|workspace, _event, window, cx| {
                             // OpenProfiles is gated on connect_form being closed;
                             // dismiss Connect first so Settings Profiles can open.
@@ -1429,7 +1429,7 @@ impl crate::workspace::Workspace {
                         .py(px(6.0))
                         .text_role(&theme, theme.typography.secondary)
                         .text_color(theme.colors.text_muted)
-                        .child("No saved connections. Add one in Settings."),
+                        .child("No servers. Add one in Settings."),
                 );
             } else if filtered.is_empty() {
                 list_items = list_items.child(

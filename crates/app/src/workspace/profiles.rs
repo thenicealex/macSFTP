@@ -763,7 +763,7 @@ impl crate::workspace::Workspace {
             let entered_name = editor.name.value().trim().to_string();
             if entered_name.chars().any(is_bidi_or_control) {
                 if let Some(editor) = self.settings.profile_editor.as_mut() {
-                    editor.error = Some("Connection name contains invalid characters.".into());
+                    editor.error = Some("Server name contains invalid characters.".into());
                 }
                 cx.notify();
                 return;

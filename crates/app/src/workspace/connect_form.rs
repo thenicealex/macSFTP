@@ -46,7 +46,7 @@ impl ConnectField {
     pub(crate) fn placeholder(self) -> &'static str {
         match self.as_connection_field() {
             Some(kind) => kind.placeholder(),
-            None => "Filter saved connections…",
+            None => "Filter servers…",
         }
     }
 }

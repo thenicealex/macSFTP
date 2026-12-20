@@ -33,7 +33,7 @@ impl Workspace {
             drafts.push((
                 TextInputTarget::ProfileFilter,
                 self.settings.profile_filter.value().to_string(),
-                "Filter saved connections…",
+                "Filter servers…",
             ));
         }
         if self.surface == WorkspaceSurface::Settings
