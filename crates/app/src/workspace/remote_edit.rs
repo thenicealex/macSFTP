@@ -568,7 +568,7 @@ impl Workspace {
 
         let card = native_modal_card(&theme, 300.0)
             .items_center()
-            .key_context("EditConflictModal")
+            .key_context("LargeEditConfirmModal")
             .track_focus(&self.modal_focus)
             .on_key_down(cx.listener(|workspace, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "enter"

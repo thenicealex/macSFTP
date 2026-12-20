@@ -1308,25 +1308,17 @@ impl crate::workspace::Workspace {
         };
 
         let max_connect_height = (window.viewport_size().height - px(32.0)).max(px(240.0));
-        let mut card = modal_card(&theme, 480.0)
+        let mut card = div()
             .id("connect-form-card")
+            .flex()
+            .flex_col()
+            .w_full()
             .p(px(16.0))
             .gap(px(12.0))
             .max_h(max_connect_height)
             .overflow_y_scroll()
-            .key_context(crate::app_actions::CONNECT_FORM_CONTEXT)
-            .on_action(cx.listener(
-                |workspace, _: &crate::app_actions::FocusNextField, window, cx| {
-                    workspace.cycle_connect_focus(false, window, cx);
-                },
-            ))
-            .on_action(cx.listener(
-                |workspace, _: &crate::app_actions::FocusPreviousField, window, cx| {
-                    workspace.cycle_connect_focus(true, window, cx);
-                },
-            ))
-            .track_focus(&self.connect_form_ui.focus)
-            .on_key_down(cx.listener(Self::handle_connect_form_key))
+            .scrollbar_width(px(0.0))
+            .track_scroll(&self.connect_form_ui.scroll)
             .child(modal_title(&theme, "Connect to Server"));
 
         if let Some(error) = &form.error {
@@ -1961,9 +1953,37 @@ impl crate::workspace::Workspace {
                 ),
         );
 
+        let connect_shell = modal_card(&theme, 480.0)
+            .relative()
+            .p(px(0.0))
+            .gap(px(0.0))
+            .max_h(max_connect_height)
+            .overflow_hidden()
+            .key_context(crate::app_actions::CONNECT_FORM_CONTEXT)
+            .on_action(cx.listener(
+                |workspace, _: &crate::app_actions::FocusNextField, window, cx| {
+                    workspace.cycle_connect_focus(false, window, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |workspace, _: &crate::app_actions::FocusPreviousField, window, cx| {
+                    workspace.cycle_connect_focus(true, window, cx);
+                },
+            ))
+            .track_focus(&self.connect_form_ui.focus)
+            .on_key_down(cx.listener(Self::handle_connect_form_key))
+            .child(card)
+            .child(macsftp_ui::Scrollbar::vertical(
+                "connect-form-scrollbar",
+                self.connect_form_ui.scroll.clone(),
+                &self.connect_form_ui.scrollbar,
+                window,
+                cx,
+            ));
+
         Some(
             modal_scrim("connect-form-scrim", &theme, fade.opacity())
-                .child(card)
+                .child(connect_shell)
                 .into_any_element(),
         )
     }

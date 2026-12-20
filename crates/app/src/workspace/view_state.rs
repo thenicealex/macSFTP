@@ -375,6 +375,8 @@ impl TransferDrawerUi {
 pub(crate) struct ConnectFormUi {
     pub(crate) form: Option<crate::workspace::connect_form::ConnectForm>,
     pub(crate) focus: gpui_kit::FocusHandle,
+    pub(crate) scroll: gpui_kit::ScrollHandle,
+    pub(crate) scrollbar: ScrollbarState,
     pub(crate) ssh_config_picker_scroll: gpui_kit::ScrollHandle,
     pub(crate) ssh_config_picker_scrollbar: ScrollbarState,
 }
@@ -384,6 +386,8 @@ impl ConnectFormUi {
         Self {
             form: None,
             focus,
+            scroll: gpui_kit::ScrollHandle::new(),
+            scrollbar: ScrollbarState::new(),
             ssh_config_picker_scroll: gpui_kit::ScrollHandle::new(),
             ssh_config_picker_scrollbar: ScrollbarState::new(),
         }

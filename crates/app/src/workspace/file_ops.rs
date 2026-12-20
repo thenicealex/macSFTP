@@ -16,7 +16,7 @@ use macsftp_core::{
 use macsftp_platform::{
     create_directory, delete_entry, local_fs_error, rename_entry, set_permissions,
 };
-use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, format_size, icon};
+use macsftp_ui::{ActiveTheme, IconName, InputState, TextRoleExt, format_size, icon, text_tooltip};
 
 use crate::resources::ActiveResources;
 use crate::workspace::helpers::{append_local_name, connected_transfer_session};
@@ -1096,10 +1096,31 @@ impl crate::workspace::Workspace {
         let octal_preview = format_octal_permissions(state.mode);
         let can_apply = state.error.is_none();
 
-        let bit_rows: [(&'static str, [(u32, &'static str); 3]); 3] = [
-            ("Owner", [(0o400, "R"), (0o200, "W"), (0o100, "X")]),
-            ("Group", [(0o040, "R"), (0o020, "W"), (0o010, "X")]),
-            ("Others", [(0o004, "R"), (0o002, "W"), (0o001, "X")]),
+        let bit_rows = [
+            (
+                "Owner",
+                [
+                    (0o400_u32, "R", "Read"),
+                    (0o200_u32, "W", "Write"),
+                    (0o100_u32, "X", "Execute"),
+                ],
+            ),
+            (
+                "Group",
+                [
+                    (0o040_u32, "R", "Read"),
+                    (0o020_u32, "W", "Write"),
+                    (0o010_u32, "X", "Execute"),
+                ],
+            ),
+            (
+                "Others",
+                [
+                    (0o004_u32, "R", "Read"),
+                    (0o002_u32, "W", "Write"),
+                    (0o001_u32, "X", "Execute"),
+                ],
+            ),
         ];
 
         let mut matrix = div()
@@ -1151,9 +1172,10 @@ impl crate::workspace::Workspace {
                     .text_color(theme.colors.text)
                     .child(row_label),
             );
-            for (bit, short) in bits {
+            for (bit, short, perm_label) in bits {
                 let checked = state.mode & bit != 0;
                 let id: SharedString = format!("chmod-bit-{bit:03o}").into();
+                let bit_tooltip = format!("{row_label} {perm_label} ({bit:03o})");
                 row = row.child(
                     div().flex_1().flex().justify_center().child(
                         div()
@@ -1172,10 +1194,18 @@ impl crate::workspace::Workspace {
                             } else {
                                 theme.colors.elevated_surface
                             })
+                            .when(!checked, |btn| {
+                                btn.hover(|style| {
+                                    style
+                                        .bg(theme.colors.element_hover)
+                                        .text_color(theme.colors.text)
+                                })
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
+                            .tooltip(text_tooltip(bit_tooltip))
                             .text_role(&theme, theme.typography.label)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if checked {
@@ -1227,7 +1257,11 @@ impl crate::workspace::Workspace {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     workspace.cancel_chmod_modal(window, cx);
-                } else if event.keystroke.key == "enter" && event.keystroke.modifiers.platform {
+                } else if event.keystroke.key == "enter"
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.shift
+                {
                     cx.stop_propagation();
                     workspace.submit_chmod_modal(window, cx);
                 }

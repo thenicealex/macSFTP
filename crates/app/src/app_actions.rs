@@ -190,6 +190,7 @@ pub(crate) fn keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("escape", CancelActiveModal, Some("HostKeyModal")),
         KeyBinding::new("escape", CancelActiveModal, Some("TransferConflictModal")),
         KeyBinding::new("escape", CancelActiveModal, Some("EditConflictModal")),
+        KeyBinding::new("escape", CancelActiveModal, Some("LargeEditConfirmModal")),
         KeyBinding::new(
             "escape",
             CancelActiveModal,
