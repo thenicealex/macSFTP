@@ -1087,10 +1087,13 @@ impl TransferManager {
             if !planning.paused {
                 planning.paused = true;
                 planning.cancel.cancel();
-                let _ = self
+                if let Err(error) = self
                     .event_tx
                     .send_async(AppEvent::TransferPlanPaused { plan_id })
-                    .await;
+                    .await
+                {
+                    warn!(error = %error, "plan pause event dropped");
+                }
             }
             return;
         }
@@ -1152,10 +1155,13 @@ impl TransferManager {
             return;
         };
         if let Some(command) = paused.planning_command {
-            let _ = self
+            if let Err(error) = self
                 .event_tx
                 .send_async(AppEvent::TransferPlanResumed { plan_id })
-                .await;
+                .await
+            {
+                warn!(error = %error, "plan resume event dropped");
+            }
             self.start_transfer(command, spawn_planning).await;
             return;
         }
@@ -2009,7 +2015,7 @@ impl TransferManager {
                                 Err(error) if error.code == ErrorCode::Cancelled => {
                                     std::mem::drop(channel_lease);
                                     if is_pause_requested(&stop_reason) {
-                                        let _ = event_tx
+                                        if let Err(error) = event_tx
                                             .send_async(AppEvent::TransferPaused {
                                                 transfer_id,
                                                 bytes_done: resume_checkpoint
@@ -2019,7 +2025,10 @@ impl TransferManager {
                                                     .as_ref()
                                                     .map(|cp| cp.source_size),
                                             })
-                                            .await;
+                                            .await
+                                        {
+                                            warn!(error = %error, "transfer pause event dropped");
+                                        }
                                         return CompletedTransfer {
                                             transfer_id,
                                             retry_route: None,
@@ -2267,7 +2276,7 @@ impl TransferManager {
                                     std::mem::drop(source_lease);
                                     std::mem::drop(dest_lease);
                                     if is_pause_requested(&stop_reason) {
-                                        let _ = event_tx
+                                        if let Err(error) = event_tx
                                             .send_async(AppEvent::TransferPaused {
                                                 transfer_id,
                                                 bytes_done: resume_checkpoint
@@ -2277,7 +2286,10 @@ impl TransferManager {
                                                     }),
                                                 bytes_total: None,
                                             })
-                                            .await;
+                                            .await
+                                        {
+                                            warn!(error = %error, "transfer pause event dropped");
+                                        }
                                         return CompletedTransfer {
                                             transfer_id,
                                             retry_route: None,
@@ -2360,7 +2372,7 @@ impl TransferManager {
                                     std::mem::drop(source_lease);
                                     std::mem::drop(dest_lease);
                                     if is_pause_requested(&stop_reason) {
-                                        let _ = event_tx
+                                        if let Err(error) = event_tx
                                             .send_async(AppEvent::TransferPaused {
                                                 transfer_id,
                                                 bytes_done: resume_checkpoint
@@ -2370,7 +2382,10 @@ impl TransferManager {
                                                     }),
                                                 bytes_total: None,
                                             })
-                                            .await;
+                                            .await
+                                        {
+                                            warn!(error = %error, "transfer pause event dropped");
+                                        }
                                         return CompletedTransfer {
                                             transfer_id,
                                             retry_route: None,
