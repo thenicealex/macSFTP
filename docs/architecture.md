@@ -121,10 +121,10 @@ AND event.session_epoch == tab.session_epoch
 
 认证支持：
 
-- Password：值只驻留于 zeroize 容器或 Keychain；
+- Password：值只驻留于 zeroize 容器或 Keychain；进入 russh 认证后 `Method::Password` 持有 `Zeroizing<String>`（认证成功、失败或连接丢弃时立即释放清零），`Method` 使用自定义 `Debug` 将密码输出为 `<redacted>`，避免 `Msg`/`Encrypted` 的 `Debug` 格式化泄漏明文；认证请求在 `Encrypted::write` 加密发送前以明文暂存，flush 清空时对该缓冲执行 `zeroize()`，且 russh 认证相关日志只记录包类型与长度、不打印负载字节；
 - Private key：Ed25519/ECDSA 由 ssh-key/russh 路径处理，RSA-SHA2 私钥签名使用 AWS-LC；
-- Keyboard-interactive：支持多轮 prompt，每轮 request 绑定 tab/session/epoch，回答跨 runtime channel 后仍需清零；
-- SSH agent：支持默认 `SSH_AUTH_SOCK` 或显式 socket，遍历普通 key 和 certificate；agent comment、key blob、签名输入输出禁止记录。
+- Keyboard-interactive：支持多轮 prompt，每轮 request 绑定 tab/session/epoch，回答跨 runtime channel 后仍需清零（channel 消息用 `Zeroizing<Vec<String>>` 包装，认证写缓冲同样在 flush 后 zeroize）；
+- SSH agent：支持默认 `SSH_AUTH_SOCK` 或显式 socket，遍历普通 key 和 certificate，单次认证最多尝试 `MAX_AGENT_AUTH_KEYS`（8）个 key，该常量同时驱动连接池 peer deadline 预算，避免超预算误判 stale；agent comment、key blob、签名输入输出禁止记录。
 
 route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 Direct）和 ProxyCommand。ProxyCommand 通过 `/bin/sh -c` 执行用户显式配置的命令，并安全替换 `%h`、`%p`、`%r`、`%%`；它是明确的代码执行能力，UI 必须显示风险提示，日志不能记录完整命令。
 
@@ -132,7 +132,9 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 
 目录传输必须使用 `TransferPlan`，不能伪装成单文件 job。planning 流式发布 child jobs；首个 child 立即可见，后续批量发布。`TransferManager` 是唯一的进程级传输调度 owner，统一承接四类传输方向（`Upload`、`Download`、`LocalCopy`、`RemoteTransfer`，见 ADR-0004、ADR-0008、ADR-0009），runtime 将传输、暂停/恢复、限速更新、取消、重试和冲突决定交给它；browsing actor 只提供连接 lease 与远端规划（`PlanRemoteDownload`）所需的独立 channel，不维护另一条传输队列。传输状态至少区分 planning、queued、running、paused、waiting-for-conflict、completed、skipped、cancelled 和 failed。
 
-暂停/恢复与上传/下载独立限速遵循 ADR-0009：暂停在途 plan 时通过 `STOP_REASON_PAUSE` 协作中止 worker，保留 `.macsftp-part-<id>` 并记录内存 `ResumeCheckpoint { part_path, committed_offset, source_size, source_mtime }`，同时立即丢弃该 plan 的全部 `TransferChannelLease` 与 `IdleChannelLease` 以归还服务器 `MaxSessions` 槽位；恢复前重新校验源 `(size, mtime)` 与 part 长度，一致则截断/seek 从 `committed_offset` 续传，不一致则清理旧 part 从 `0` 重传；对已暂停 plan 再次取消或应用退出时立即清理保留的 `.macsftp-part-*`（失败记入 `ResidualTempStore`）。进程级 `BandwidthLimiter` 维护独立的 `upload` 与 `download` 异步令牌桶（`AtomicU64` 速率，`0` 为零锁无限速快路，动态调速通过 `Notify` 即刻生效且响应 `CancellationToken`）：上传扣 `upload` 桶、下载扣 `download` 桶、`RemoteTransfer` 双向各扣对应桶、`LocalCopy` 不限速。
+暂停/恢复与上传/下载独立限速遵循 ADR-0009：暂停在途 plan 时通过 `STOP_REASON_PAUSE` 协作中止 worker，保留 `.macsftp-part-<id>` 并记录内存 `ResumeCheckpoint { part_path, committed_offset, source_size, source_mtime }`，同时立即丢弃该 plan 的全部 `TransferChannelLease` 与 `IdleChannelLease` 以归还服务器 `MaxSessions` 槽位；恢复前重新校验源 `(size, mtime)` 与 part 长度，一致则截断/seek 从 `committed_offset` 续传，不一致则清理旧 part 从 `0` 重传；对已暂停 plan 再次取消或应用退出时立即清理保留的 `.macsftp-part-*`（失败记入 `ResidualTempStore`）。进程级 `BandwidthLimiter` 维护独立的 `upload` 与 `download` 异步令牌桶（`AtomicU64` 速率，`0` 为零锁无限速快路，动态调速通过 `Notify` 即刻生效且响应 `CancellationToken`）：上传扣 `upload` 桶、下载扣 `download` 桶、`RemoteTransfer` 双向各扣对应桶、`LocalCopy` 不限速。暂停 checkpoint 同样适用于 `LocalCopy` 与 `RemoteTransfer`（本机直连中继）：中继按连续写入偏移推进 `committed_offset`，恢复时校验源 size/mtime 与目标端 part 长度，多余尾部先截断到 `committed_offset` 再从该偏移写入，截断失败则清理 part 从 0 重传；`LocalCopy` 在 `(dev, ino)` 防自覆盖校验之外复用同一 `.macsftp-part-<id>` 续传协议。恢复整个暂停 plan 是全有或全无的：只要任一 job 的连接（含 `DualRemote` 任一端）尚未恢复，整个 plan 保持 `paused` 并发出非终态 `TransferWarning`，禁止部分 job 被 core `PlanResumed` 重置后丢失或状态错位。
+
+覆盖下载（`ConflictPolicy::OverwriteAll`）不再先删目标再提交：普通文件直接把 `.macsftp-part-<id>` `rename` 到目标路径（若目标已是目录则报 `Destination Changed Type` 失败而不删除目录），软链先写临时同级链接再 `rename` 替换，消除“删了旧文件但新文件提交失败”的丢数据窗口。
 
 传输 session 按 plan + 方向复用，不为每个文件新开 channel（`RemoteTransfer` 为源读/目标写按各自方向分桶复用，互不挤占槽位）。channel open、subsystem、SFTP INIT 和 limits 协商要 4 个 RTT，在大量小文件的目录传输里比数据本身更贵：`TransferManager` 在 plan 内保留 idle 的 `TransferSessionSlot`（并随 `IdleChannelLease` 计入连接总通道数），job 正常完成或在冲突判定阶段跳过后才归还；下载/中转过程中取消或失败的 session 不复用。plan 没有 pending/running 时立即丢弃（server 端的 sftp 进程随之退出并自动释放通道计数）；同 plan 复用自身 idle session 时不重复扣减新通道预算，跨 plan 或新 tab 并发时则受总通道上限约束并在阻塞时按需淘汰空闲 session。session 必须在 job task 内打开，禁止在调度循环里 await——否则每个 start 串行付出 4 个 RTT，小文件吞吐会被钉在一组 RTT 一个文件。
 
@@ -151,7 +153,7 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 - running transfer 使用显式 cancellation token；
 - retry 重新获得可用连接（`DualRemote` 同时解析源/目标两端，`LocalOnly` 离线直接重试），不长期强持有失败连接；
 - `.macsftp-part-*` 不是正常目标冲突；
-- temp cleanup 失败写入 `ResidualTempStore`（`remote_records_for` 覆盖 `Upload` 与 `RemoteTransfer`，按目标主机清理），后续只清理由 macSFTP 记录的路径；同服多 tab 并发连接时通过 `in_flight_residual_cleanups` 按 `(transfer_id, path)` 去重，收到 `ResidualTempCleared` 后移除去重项；
+- temp cleanup 失败写入 `ResidualTempStore`（`remote_records_for` 覆盖 `Upload` 与 `RemoteTransfer`，按目标主机清理），后续只清理由 macSFTP 记录的路径；残留记录与 `RemoveRemoteTempFile` 共享 `is_valid_residual_temp_path` 校验，额外要求以 `/` 开头的绝对路径，避免相对路径解析到进程 CWD 或服务端当前目录造成误删（进行中的 `is_valid_transfer_temp_path` 允许相对临时路径以兼容 home 相对远端目标）；同服多 tab 并发连接时通过 `in_flight_residual_cleanups` 按 `(transfer_id, path)` 去重，收到 `ResidualTempCleared` 后移除去重项；
 - residual cleanup command 无法路由到 live actor 时保留记录并写结构化 WARN，等待下一次连接重试，不能静默当作成功；
 - 权限或 mtime 保留失败通常产生 warning，不推翻已成功的数据传输；
 - symlink 默认复制 link 本身，不解引用；下载时 target 为空、绝对路径、含 `\`、Windows 盘符前缀、控制/Bidi 字符、前导 `..` 层数越出下载根目录，或在任意普通路径段之后再出现 `..`（例如 `hop/..`，若 `hop` 本身是软链会引发链式逃逸）的符号链接一律拒绝（`UnsupportedSymlink`）；仅允许前导 `..` 严格落在真实父目录深度内且后续段不含 `..` 的相对符号链接作为 link 复制；
@@ -186,15 +188,17 @@ Editing
 
 ## 10. Known Hosts
 
-host-key mismatch 必须阻断连接，不提供一键覆盖。unknown key 可以通过绑定 request/session 的 modal 选择信任并写入应用 known_hosts。
+host-key mismatch 必须阻断连接，不提供一键覆盖。unknown key 可以通过绑定 request/session 的 modal 选择信任并写入应用 known_hosts。RSA host key 模长小于 2048 bit 一律在 `check_server_key` 最前置拒绝：即使已被 known_hosts 固定也不弹 trust/mismatch 框、不可覆盖，返回不可重试错误。
 
 解析目标是 OpenSSH-compatible 子集，包含项目测试覆盖的普通、hashed 和 revoked entry。无法解析的行按行忽略并记录 WARN，不能使整个文件不可用。
+
+每次握手检查 host key 与查询期望指纹前调用 `KnownHostsStore::reload_if_changed()`，按文件原始字节快照（而非 mtime）检测外部修改、吊销或删除：内容未变零重解析；非 `NotFound` 读取错误保留上次已加载的 pin（fail-closed），`NotFound` 视为文件清空；`add_trusted` 落盘追加后使字节缓存失效以便下次完整重读。
 
 比较必须只比较 key 内容，例如 `key_data()`；不能比较带 comment 等展示字段的整个对象。
 
 ## 11. Profile、Keychain 与持久化
 
-普通配置只保存非敏感字段和 `SecretRef`。password 和 private-key passphrase 只能进入 Keychain；agent socket、私钥路径和 ProxyCommand 也不能出现在默认诊断日志中。
+普通配置只保存非敏感字段和 `SecretRef`。password 和 private-key passphrase 只能进入 Keychain；从 Keychain 读出的字节必须是合法 UTF-8，非 UTF-8 返回 `KeychainError::Os` 而不是 `from_utf8_lossy` 静默改写凭据；agent socket、私钥路径和 ProxyCommand 也不能出现在默认诊断日志中。
 
 `config.json` 的 `metadata_policy.preserve_mtime` / `.preserve_permissions` 是新建用户上传、下载的默认元数据策略；旧文件缺少该字段时按 `true` 读取，因此新增字段只使用 `serde(default)`，不 bump `CURRENT_VERSION`。偏好只影响新 plan：retry 复用 job 已捕获的策略；remote-edit 回传固定保留 mtime，因为其冲突基线由本地临时文件的 mtime 推导。UI 不暴露没有生产消费者的 `preserve_symlinks`。目标端无法应用元数据时只能记录 warning，已成功传输的数据不能因此变成整体失败。
 
@@ -332,7 +336,7 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - 面向具体 tab 的浮层（`ConnectForm`、`GoToPathUi`、`InlineEdit`、`DeleteConfirmState`、`ChmodModal`、`DirectorySearchModal`、`LargeEditConfirm`、`LargeCompareConfirm`、`LargePreviewConfirm`）打开时捕获不可变 `target_tab_id`（大文件对比绑定涉事远端 tab），提交时显式按目标 tab 寻址并刷新远端 epoch，禁止读取隐式活动 tab。
 - 递归目录搜索（`SearchDirectory` / `⌘⇧F`，同步出现在 View 菜单、Command Palette 与本地/远端背景右键菜单）：统一支持本地（GPUI 后台线程 `search_local_directory`）与远端（独立 SFTP 通道 `AppCommand::SearchRemoteDir`，流式 `RemoteSearchBatch` 不阻塞主浏览 actor）。采用迭代 BFS、严格跳过符号链接防死循环，受深度（16）/命中数（500）/扫描目录数（5,000）三重上限保护；取消、关闭弹窗、发起新搜索或关闭/断连 tab 时立即中止任务并释放通道；点击结果可直接进入目录或导航至父目录并在加载完成后自动选中目标文件。
 - 权限修改（`ChangePermissions` / `⌘⇧I`，同步出现在 File 菜单、Command Palette 与本地/远端文件右键菜单）：通过 `FsOp::SetPermissions` 统一支持本地与远端标准 9 位 POSIX 权限（`000`–`777`，接受 `755` 或前导零 `0755`，剥离 setuid/setgid/sticky 位）。弹窗提供 Owner/Group/Others × R/W/X 矩阵与八进制输入双向同步；选中目录时可选递归应用，执行端采用迭代遍历后序改目录权限、严格跳过符号链接并拒绝根目录 `/`，远端执行过程响应取消与断连令牌。
-- 双栏文件对比（`CompareSelectedFiles` / `⌘⇧D`，同步出现在 File 菜单、Command Palette 与普通文件右键菜单）：仅当左右活动 tab 各自恰好选中 1 个普通文件且远端已连接时可用。远端临时副本落地于与 `edits_dir` 物理隔离的 `comparisons_dir/<run-id>/<request-id>/{left,right}/<name>`（避免同名碰撞，不进入 `RemoteEditLifecycle`，跳过 `com.apple.quarantine`）；总远端体积超过 `EDIT_SIZE_WARN_THRESHOLD`（100 MiB）时经 `LargeCompareConfirm` 确认；任一侧下载失败或取消时立即清理临时目录并忽略对侧迟到结果，成功启动后由下次启动与退出统一清理 `comparisons_dir`。
+- 双栏文件对比（`CompareSelectedFiles` / `⌘⇧D`，同步出现在 File 菜单、Command Palette 与普通文件右键菜单）：仅当左右活动 tab 各自恰好选中 1 个普通文件且远端已连接时可用。远端临时副本落地于与 `edits_dir` 物理隔离的 `comparisons_dir/<run-id>/<request-id>/{left,right}/<name>`（避免同名碰撞，不进入 `RemoteEditLifecycle`，跳过 `com.apple.quarantine`）；总远端体积超过 `EDIT_SIZE_WARN_THRESHOLD`（100 MiB）时经 `LargeCompareConfirm` 确认；任一侧下载失败或命令派发失败时立即取消对侧在途下载（按 plan 取消），临时目录必须等对侧所有已启动 job 到达 job 级终态事件（或 15s 兜底超时）后才删除，不能收到先于 worker 退出的 `TransferPlanCancelled` 就删目录——否则仍在写入的对侧 worker 会把数据写进已清理路径或触发迟到落盘；失败 session 保留至 peer 静默，期间忽略对侧迟到结果，成功启动后由下次启动与退出统一清理 `comparisons_dir`。远程编辑的本地 metadata 读取（`read_local_facts`）在 `background_executor` 执行，不阻塞 GPUI 主线程，异步返回后必须重新校验 edit session 仍然匹配再推进状态机。
 - 轻量只读预览（`QuickLookSelection` / `⌘Y` / 文件列表内无活跃 type-select 前缀时的 `Space`，同步出现在 File 菜单、Command Palette 与普通文件右键菜单）：本地单文件零下载直启 `/usr/bin/qlmanage -p`；远端单文件落地于与 `edits_dir`/`comparisons_dir` 物理隔离的 `previews_dir/<run-id>/<request-id>/<name>`（不进入 `RemoteEditLifecycle`，跳过 `com.apple.quarantine`）；远端文件超过 `PREVIEW_SIZE_WARN_THRESHOLD`（20 MiB）时经 `LargePreviewConfirm` 确认；最新请求优先，被覆盖或失败的旧预览下载自动静默清理，成功启动后由启动与退出统一清理 `previews_dir`。
 - modal 卡片统一采用 `theme.sizes.modal_radius`（10px）圆角与 `theme.shadow_modal()`，主标题采用 SEMIBOLD 字重突出视觉层级；卡片内部详情面板（指纹、冲突比对等）采用 `surface` 底色与小圆角区分，不在卡片内嵌套带边框的子卡片。
 - 主操作位于固定位置，具有危险性时使用危险语义色。

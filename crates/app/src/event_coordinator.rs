@@ -812,22 +812,56 @@ fn advance_edit_sessions(event: &TransferEvent, cx: &mut App) {
     ) {
         return;
     }
-    // Exactly one endpoint is local for an edit transfer; that is the temp path.
-    let local_facts = match (&source, &destination) {
-        (_, TransferEndpoint::Local(path)) => read_local_facts(path),
-        (TransferEndpoint::Local(path), _) => read_local_facts(path),
+    let local_path = match (&source, &destination) {
+        (_, TransferEndpoint::Local(path)) => path.clone(),
+        (TransferEndpoint::Local(path), _) => path.clone(),
         _ => return,
     };
-    let effects = cx.resources_mut().edit_sessions.on_transfer_finished(
-        EditTransferFinished {
-            direction,
-            source,
-            destination,
-            succeeded,
-        },
-        local_facts,
-    );
-    apply_edit_effects(cx, effects);
+    let finished = EditTransferFinished {
+        direction,
+        source,
+        destination,
+        succeeded,
+    };
+    let Some(session_id) = cx
+        .resources()
+        .edit_sessions
+        .matching_transfer_session(&finished)
+    else {
+        return;
+    };
+    if !succeeded {
+        let effects = cx
+            .resources_mut()
+            .edit_sessions
+            .on_transfer_finished(finished, None);
+        apply_edit_effects(cx, effects);
+        return;
+    }
+
+    cx.spawn(async move |cx| {
+        let facts_path = local_path.clone();
+        let read_task = cx
+            .background_executor()
+            .spawn(async move { read_local_facts(&facts_path) });
+        let local_facts = read_task.await;
+        cx.update(|cx| {
+            if cx
+                .resources()
+                .edit_sessions
+                .matching_transfer_session(&finished)
+                != Some(session_id)
+            {
+                return;
+            }
+            let effects = cx
+                .resources_mut()
+                .edit_sessions
+                .on_transfer_finished(finished, local_facts);
+            apply_edit_effects(cx, effects);
+        });
+    })
+    .detach();
 }
 
 fn edit_transfer_shape_for_job(
@@ -1145,14 +1179,23 @@ fn conflict_prompt(conflict: ConflictRequest) -> TransferConflictPrompt {
 
 fn handle_local_edit_modified(session_id: EditSessionId, temp_path: &str, cx: &mut App) {
     let path = LocalPath::new(temp_path.to_string());
-    let facts = read_local_facts(&path);
-    if cx
-        .resources_mut()
-        .edit_sessions
-        .record_local_modified(session_id, &path, facts)
-    {
-        cx.refresh_windows();
-    }
+    cx.spawn(async move |cx| {
+        let facts_path = path.clone();
+        let read_task = cx
+            .background_executor()
+            .spawn(async move { read_local_facts(&facts_path) });
+        let facts = read_task.await;
+        cx.update(|cx| {
+            if cx
+                .resources_mut()
+                .edit_sessions
+                .record_local_modified(session_id, &path, facts)
+            {
+                cx.refresh_windows();
+            }
+        });
+    })
+    .detach();
 }
 
 fn show_status_in_owning_window(tab_id: TabId, message: String, cx: &mut App) {
@@ -1201,6 +1244,15 @@ fn advance_file_compare(event: &TransferEvent, cx: &mut App) {
             let Some(dest_path) = compare_destination_for_plan(*plan_id, cx) else {
                 return;
             };
+            if cx
+                .resources()
+                .compare_sessions
+                .is_failed_destination(&dest_path)
+            {
+                // PlanCancelled fires before cancelled workers finish draining;
+                // wait for their job-level terminal events before deleting files.
+                return;
+            }
             (
                 dest_path,
                 Err("Comparison download was cancelled.".to_string()),
@@ -1222,6 +1274,14 @@ fn advance_file_compare(event: &TransferEvent, cx: &mut App) {
         .resources_mut()
         .compare_sessions
         .on_destination_finished(&dest_path, outcome);
+    handle_compare_advance(advance, cx);
+}
+
+/// Maximum time to wait for cancelled peer downloads to report job-level
+/// terminal events before removing the comparison temp directory anyway.
+const COMPARE_PEER_CLEANUP_TIMEOUT_SECS: u64 = 15;
+
+pub(crate) fn handle_compare_advance(advance: CompareAdvance, cx: &mut App) {
     match advance {
         CompareAdvance::NotMatched | CompareAdvance::Waiting => {}
         CompareAdvance::Failed {
@@ -1229,9 +1289,37 @@ fn advance_file_compare(event: &TransferEvent, cx: &mut App) {
             owner_tab_id,
             message,
             cleanup_dir,
+            peer_destinations,
+        } => {
+            if peer_destinations.is_empty() {
+                cleanup_comparison_dir_in_background(request_id, cleanup_dir, cx);
+            } else {
+                cancel_peer_compare_downloads(&peer_destinations, owner_tab_id, cx);
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(
+                            COMPARE_PEER_CLEANUP_TIMEOUT_SECS,
+                        ))
+                        .await;
+                    cx.update(|cx| {
+                        if let Some(dir) = cx
+                            .resources_mut()
+                            .compare_sessions
+                            .expire_failed_request(request_id)
+                        {
+                            cleanup_comparison_dir_in_background(request_id, dir, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            show_status_in_owning_window(owner_tab_id, message, cx);
+        }
+        CompareAdvance::CleanupAfterFailure {
+            request_id,
+            cleanup_dir,
         } => {
             cleanup_comparison_dir_in_background(request_id, cleanup_dir, cx);
-            show_status_in_owning_window(owner_tab_id, message, cx);
         }
         CompareAdvance::ReadyToLaunch {
             request_id,
@@ -1418,6 +1506,84 @@ fn advance_conflict_compare(event: &TransferEvent, cx: &mut App) {
         _ => return,
     };
     apply_compare_outcome(&dest_path, outcome, cx);
+}
+
+fn cancel_peer_compare_downloads(
+    peer_destinations: &[LocalPath],
+    owner_tab_id: TabId,
+    cx: &mut App,
+) {
+    let mut cancel_targets: Vec<(TransferId, Option<TransferPlanId>)> = Vec::new();
+    for job in &cx.transfers().jobs {
+        let TransferEndpoint::Local(path) = &job.destination else {
+            continue;
+        };
+        if !peer_destinations.contains(path)
+            || matches!(
+                job.state,
+                macsftp_core::TransferState::Completed
+                    | macsftp_core::TransferState::Skipped
+                    | macsftp_core::TransferState::Failed { .. }
+            )
+        {
+            continue;
+        }
+        let Some(existing_plan_id) = cx.transfers().plan_id_for_job(job.id) else {
+            continue;
+        };
+        let (transfer_id, plan_id) = match cx.transfers().find_plan(existing_plan_id) {
+            Some(plan)
+                if !matches!(
+                    plan.state,
+                    macsftp_core::TransferPlanState::Completed
+                        | macsftp_core::TransferPlanState::Cancelled
+                        | macsftp_core::TransferPlanState::Failed { .. }
+                ) =>
+            {
+                (plan.root_job_id, Some(plan.id))
+            }
+            _ => (job.id, None),
+        };
+        if !cancel_targets.contains(&(transfer_id, plan_id)) {
+            cancel_targets.push((transfer_id, plan_id));
+        }
+    }
+    if cancel_targets.is_empty() {
+        return;
+    }
+
+    let mut windows = workspace_windows(cx);
+    windows.sort_by_key(|window| {
+        !window
+            .read(cx)
+            .map(|workspace| workspace.owns_tab(owner_tab_id))
+            .unwrap_or(false)
+    });
+    for window in windows {
+        let sent_ids: Vec<TransferId> = match window.update(cx, |workspace, _window, cx| {
+            let mut sent = Vec::new();
+            for (transfer_id, plan_id) in &cancel_targets {
+                if workspace.send_command(
+                    AppCommand::CancelTransfer {
+                        transfer_id: *transfer_id,
+                        plan_id: *plan_id,
+                    },
+                    cx,
+                ) {
+                    sent.push(*transfer_id);
+                }
+            }
+            sent
+        }) {
+            Ok(sent) => sent,
+            Err(_) => continue,
+        };
+        for transfer_id in sent_ids {
+            cx.mark_transfer_cancelling(transfer_id);
+        }
+        cx.refresh_windows();
+        return;
+    }
 }
 
 fn compare_destination_for_transfer(transfer_id: TransferId, cx: &App) -> Option<LocalPath> {
@@ -1751,6 +1917,7 @@ mod tests {
         cx.update(|cx| {
             dispatch_event(AppEvent::TransferCompleted { transfer_id }, cx);
         });
+        cx.run_until_parked();
 
         cx.read(|cx| {
             let session = cx
@@ -1904,6 +2071,7 @@ mod tests {
         cx.update(|cx| {
             dispatch_event(AppEvent::TransferCompleted { transfer_id }, cx);
         });
+        cx.run_until_parked();
 
         let rebased = cx.read(|cx| {
             let session = cx
@@ -1975,6 +2143,7 @@ mod tests {
         cx.update(|cx| {
             dispatch_event(AppEvent::TransferCompleted { transfer_id }, cx);
         });
+        cx.run_until_parked();
 
         cx.read(|cx| {
             let session = cx
@@ -3082,6 +3251,7 @@ mod tests {
                 cx,
             );
         });
+        cx.run_until_parked();
 
         let modified_after_suppression = cx.read(|cx| {
             cx.resources()
@@ -3108,6 +3278,7 @@ mod tests {
                 cx,
             );
         });
+        cx.run_until_parked();
 
         let modified_after_change = cx.read(|cx| {
             cx.resources()
@@ -4360,7 +4531,7 @@ mod reload_tests {
     }
 
     #[gpui_kit::test]
-    fn failed_file_compare_cleans_temp_dir_and_ignores_late_peer_completion(
+    fn failed_file_compare_cancels_peer_and_cleans_only_after_peer_quiesces(
         cx: &mut TestAppContext,
     ) {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4377,7 +4548,8 @@ mod reload_tests {
         let _guard = set_diff_tool_override(Some(Some("MockDiff")), Some(counting_launcher));
 
         install_globals(cx, "failed-remote-compare");
-        let (window, _channels) = connected_window(cx);
+        let (window, channels) = connected_window(cx);
+        while channels.command_rx.try_recv().is_ok() {}
         let owner_tab_id = window
             .read_with(cx, |workspace, _cx| {
                 workspace.left_tab().expect("left tab").id
@@ -4434,7 +4606,6 @@ mod reload_tests {
             },
         );
 
-        // First side fails with PlanFailed -> cleans up temp dir & surfaces error.
         cx.update(|cx| {
             dispatch_event(
                 AppEvent::TransferPlanFailed {
@@ -4449,12 +4620,58 @@ mod reload_tests {
             );
         });
         cx.run_until_parked();
-        cx.run_until_parked();
 
+        let cancel_command = channels
+            .command_rx
+            .try_recv()
+            .expect("peer cancellation command must be dispatched");
+        assert!(
+            matches!(
+                cancel_command,
+                AppCommand::CancelTransfer {
+                    transfer_id: TransferId(92),
+                    plan_id: Some(TransferPlanId(92)),
+                }
+            ),
+            "unexpected command: {cancel_command:?}"
+        );
+        assert!(
+            std::path::Path::new(cleanup_dir.as_str()).exists(),
+            "cleanup dir must survive while the peer download is still active"
+        );
+
+        // PlanCancelled is emitted before cancelled workers exit; it must not
+        // trigger deletion of the peer's directory.
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferPlanCancelled {
+                    plan_id: TransferPlanId(92),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(
+            std::path::Path::new(cleanup_dir.as_str()).exists(),
+            "PlanCancelled alone must not remove the directory under draining workers"
+        );
+
+        // Job-level terminal event for the peer means its worker has exited.
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferSkipped {
+                    transfer_id: TransferId(92),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.run_until_parked();
         assert!(
             !std::path::Path::new(cleanup_dir.as_str()).exists(),
-            "failed comparison must remove its temporary directory"
+            "cleanup runs once the peer job reaches a terminal state"
         );
+        cx.read(|cx| assert_eq!(cx.resources().compare_sessions.active_count(), 0));
 
         // Late completion from the peer side must be ignored and never launch diff.
         cx.update(|cx| {
@@ -4465,7 +4682,6 @@ mod reload_tests {
                 cx,
             );
         });
-        cx.run_until_parked();
         cx.run_until_parked();
 
         assert_eq!(

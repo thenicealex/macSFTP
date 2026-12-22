@@ -54,6 +54,7 @@ pub struct HostKeyMismatchDetails {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostKeyRejection {
     Mismatch(HostKeyMismatchDetails),
+    WeakRsa { rsa_bits: u32 },
     UserRejected,
     PromptTimeout,
     LeaderCancelled,
@@ -273,12 +274,23 @@ pub(crate) fn handshake_timeout_error(phase: &'static str) -> UserFacingError {
     error
 }
 
-fn legacy_rsa_host_key_bits(server_key: &russh::keys::PublicKey) -> Option<u32> {
+fn weak_rsa_host_key_bits(server_key: &russh::keys::PublicKey) -> Option<u32> {
     server_key
         .key_data()
         .rsa()
         .map(|public_key| public_key.key_size())
         .filter(|bits| *bits < 2048)
+}
+
+fn weak_rsa_host_key_error(rsa_bits: u32) -> UserFacingError {
+    UserFacingError::new(
+        ErrorCode::Unknown,
+        "RSA Host Key Too Weak",
+        format!(
+            "The server’s RSA host key is {rsa_bits} bits; macSFTP requires at least 2048 bits. Replace the server’s RSA host key with a stronger key (or use Ed25519). Weak host keys cannot be trusted here."
+        ),
+    )
+    .with_retryable(false)
 }
 
 impl client::Handler for ClientHandler {
@@ -288,7 +300,7 @@ impl client::Handler for ClientHandler {
         &mut self,
         server_key: &russh::keys::PublicKey,
     ) -> Result<bool, Self::Error> {
-        if let Some(rsa_bits) = legacy_rsa_host_key_bits(server_key) {
+        if let Some(rsa_bits) = weak_rsa_host_key_bits(server_key) {
             warn!(
                 target: "macsftp_sftp::connection",
                 host = self.host.as_str(),
@@ -297,10 +309,16 @@ impl client::Handler for ClientHandler {
                 session_id = self.scope.session_id.0,
                 session_epoch = self.scope.session_epoch,
                 rsa_bits,
-                "legacy RSA host key accepted; server upgrade recommended"
+                "weak RSA host key rejected; connection blocked"
             );
+            self.record_rejection(HostKeyRejection::WeakRsa { rsa_bits });
+            return Ok::<bool, russh::Error>(false);
         }
-        let check_result = lock_store(&self.known_hosts).check(&self.host, self.port, server_key);
+        let check_result = {
+            let mut store = lock_store(&self.known_hosts);
+            store.reload_if_changed();
+            store.check(&self.host, self.port, server_key)
+        };
 
         match check_result {
             HostKeyCheckResult::Match => {
@@ -325,8 +343,11 @@ impl client::Handler for ClientHandler {
                     session_epoch = self.scope.session_epoch,
                     "host key MISMATCH — connection blocked (potential MITM)"
                 );
-                let expected =
-                    lock_store(&self.known_hosts).expected_fingerprint(&self.host, self.port);
+                let expected = {
+                    let mut store = lock_store(&self.known_hosts);
+                    store.reload_if_changed();
+                    store.expected_fingerprint(&self.host, self.port)
+                };
                 let actual = fingerprint_sha256(server_key);
                 let details = HostKeyMismatchDetails {
                     host: self.host.clone(),
@@ -1074,6 +1095,11 @@ async fn authenticate_keyboard_interactive(
     }
 }
 
+/// Upper bound on agent identities tried per authentication round. Shared with
+/// `pool::compute_attempt_peer_budget` so the peer deadline budget covers the
+/// worst-case number of key attempts.
+pub(crate) const MAX_AGENT_AUTH_KEYS: usize = 8;
+
 async fn authenticate_ssh_agent(
     handle: &mut client::Handle<ClientHandler>,
     settings: &ConnectionSettings,
@@ -1146,7 +1172,7 @@ async fn authenticate_ssh_agent(
         }
     })?;
     let mut last_failure = None;
-    for identity in identities {
+    for identity in identities.into_iter().take(MAX_AGENT_AUTH_KEYS) {
         let public_key = identity.public_key();
         let hash = if matches!(public_key.algorithm(), Algorithm::Rsa { .. }) {
             match rsa_hash_support {
@@ -1249,7 +1275,10 @@ async fn authenticate(
         AuthCredential::Password { password } => bounded_handshake(
             handshake_timeout,
             "password authentication",
-            handle.authenticate_password(settings.username.clone(), password.clone()),
+            handle.authenticate_password(
+                settings.username.clone(),
+                zeroize::Zeroizing::new(password.clone()),
+            ),
         )
         .await
         .map_err(|error| match error {
@@ -1634,6 +1663,9 @@ where
                 Some(HostKeyRejection::UserRejected) => ConnectFailure::TrustRejected,
                 Some(HostKeyRejection::PromptTimeout) => ConnectFailure::TrustTimeout,
                 Some(HostKeyRejection::LeaderCancelled) => ConnectFailure::LeaderCancelled,
+                Some(HostKeyRejection::WeakRsa { rsa_bits }) => {
+                    ConnectFailure::Connection(weak_rsa_host_key_error(rsa_bits))
+                }
                 None => ConnectFailure::Connection(connection_error(
                     &settings.host,
                     settings.port,
@@ -2005,7 +2037,8 @@ mod tests {
         MidSessionDisconnect, PhysicalDisconnectCause, TransportFailureKind,
         bounded_handshake_with_trust_prompt, classify_mid_session_disconnect, client_config,
         connect_tcp_stream, connection_error, expand_proxy_command, host_key_mismatch_event,
-        legacy_rsa_host_key_bits, private_key_file_name, sftp_connection_error,
+        private_key_file_name, sftp_connection_error, weak_rsa_host_key_bits,
+        weak_rsa_host_key_error,
     };
     use crate::session_actor::HostTrustConfig;
     use crate::trust::TrustRegistry;
@@ -2143,13 +2176,23 @@ mod tests {
     }
 
     #[test]
-    fn legacy_rsa_host_key_is_identified_for_diagnostics() {
+    fn weak_rsa_host_key_is_identified_by_bit_length() {
         let public_key = ssh_key::PublicKey::from_openssh(
             "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDRlWNDvO+ijXnvpTOKXqqFDPe2SdQjjo2INk7DrpiRlhr0x4xGtl9prDIy/ETQfnT/a6W6/ljLyZNGQPqei6bvnUXq9iYfQM0O0miFYREV8fo0J6oEI++Tz3iuwVVWb6LKggTNeNT+h1rx0Rb9fG/YBTjVrt+7/bmU4OI3U47gXQ==",
         )
         .expect("static RSA host-key diagnostic vector must parse");
 
-        assert_eq!(legacy_rsa_host_key_bits(&public_key), Some(1024));
+        assert_eq!(weak_rsa_host_key_bits(&public_key), Some(1024));
+
+        let mut modulus_bytes = [0u8; 257];
+        modulus_bytes[1] = 0x80;
+        modulus_bytes[256] = 1;
+        let modulus = ssh_key::Mpint::from_bytes(&modulus_bytes).expect("2048-bit modulus mpint");
+        let exponent = ssh_key::Mpint::from_bytes(&[1, 0, 1]).expect("exponent mpint");
+        let rsa = ssh_key::public::RsaPublicKey::new(exponent, modulus)
+            .expect("synthetic 2048-bit RSA public key");
+        let key_2048 = russh::keys::PublicKey::new(ssh_key::public::KeyData::Rsa(rsa), "");
+        assert_eq!(weak_rsa_host_key_bits(&key_2048), None);
     }
 
     #[test]
@@ -2357,6 +2400,62 @@ mod tests {
             ),
             "rejection must be recorded as LeaderCancelled for follower handoff"
         );
+    }
+
+    #[tokio::test]
+    async fn check_server_key_rejects_weak_rsa_without_trust_or_mismatch_prompt() {
+        use russh::client::Handler;
+
+        let public_key = russh::keys::PublicKey::from_openssh(
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQDRlWNDvO+ijXnvpTOKXqqFDPe2SdQjjo2INk7DrpiRlhr0x4xGtl9prDIy/ETQfnT/a6W6/ljLyZNGQPqei6bvnUXq9iYfQM0O0miFYREV8fo0J6oEI++Tz3iuwVVWb6LKggTNeNT+h1rx0Rb9fG/YBTjVrt+7/bmU4OI3U47gXQ==",
+        )
+        .expect("static 1024-bit RSA key parses");
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("macsftp-weak-rsa-test-{}", std::process::id()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let known_hosts_path = temp_dir.join("known_hosts");
+        std::fs::write(
+            &known_hosts_path,
+            format!(
+                "example.com {}\n",
+                public_key.to_openssh().expect("openssh encoding")
+            ),
+        )
+        .expect("write pinned weak key to known_hosts");
+
+        for pinned in [false, true] {
+            let mut handler = test_handler();
+            if pinned {
+                handler.known_hosts = Arc::new(Mutex::new(
+                    crate::known_hosts::KnownHostsStore::load(&known_hosts_path, None),
+                ));
+            }
+            let (event_tx, event_rx) = flume::bounded(8);
+            handler.event_tx = event_tx;
+
+            let accepted = handler
+                .check_server_key(&public_key)
+                .await
+                .expect("weak RSA check returns Ok(false)");
+            assert!(
+                !accepted,
+                "weak RSA host key must be rejected (pinned={pinned})"
+            );
+            assert!(
+                event_rx.try_recv().is_err(),
+                "weak RSA rejection must not emit trust or mismatch prompt events"
+            );
+            assert_eq!(
+                *handler.rejection.lock().expect("lock rejection"),
+                Some(super::HostKeyRejection::WeakRsa { rsa_bits: 1024 })
+            );
+        }
+        std::fs::remove_dir_all(&temp_dir).expect("remove temp dir");
+
+        let error = weak_rsa_host_key_error(1024);
+        assert!(!error.retryable);
+        assert!(error.message.contains("2048"));
     }
 
     #[tokio::test]

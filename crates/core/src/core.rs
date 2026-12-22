@@ -136,19 +136,21 @@ pub fn is_bidi_or_control(ch: char) -> bool {
         )
 }
 
-/// Validate that `path` points to a macSFTP temporary transfer file
-/// (`*.macsftp-part-<digits>` in the final path component, with no `..`
+/// Validate that `path` is an absolute path to a macSFTP temporary transfer
+/// file (`*.macsftp-part-<digits>` in the final path component, with no `..`
 /// traversal, backslash, NUL, or control/Bidi characters).
 ///
 /// Single source of truth shared by `storage` (`ResidualTempFile::load`),
 /// `sftp` (`cleanup_local_temp`, `RemoveRemoteTempFile`), and `app`
 /// (`reconcile_local_residual_temps` and remote residual cleanup dispatch).
 pub fn is_valid_residual_temp_path(path: &str) -> bool {
-    is_valid_temp_path_with_optional_probe(path, false)
+    path.starts_with('/') && is_valid_temp_path_with_optional_probe(path, false)
 }
 
 /// Like [`is_valid_residual_temp_path`], also permitting the `.commit-probe`
-/// suffix used by remote hardlink capability verification.
+/// suffix used by remote hardlink capability verification. Relative paths are
+/// allowed here because in-flight remote temp cleanup resolves destinations
+/// against the remote session's working directory.
 pub fn is_valid_transfer_temp_path(path: &str) -> bool {
     is_valid_temp_path_with_optional_probe(path, true)
 }
@@ -4973,6 +4975,43 @@ mod tests {
         TransferStore, TrustRequest, TrustRequestId, WindowEvent,
     };
     use super::{PaneSlot, PaneTabState, PaneTabStore};
+
+    #[test]
+    fn residual_temp_path_requires_absolute_path_and_transfer_temp_allows_relative() {
+        assert!(super::is_valid_residual_temp_path(
+            "/tmp/.download.bin.macsftp-part-42"
+        ));
+        assert!(super::is_valid_residual_temp_path(
+            "/srv/.archive.tar.macsftp-part-7"
+        ));
+        assert!(super::is_valid_transfer_temp_path(
+            "/srv/.archive.tar.macsftp-part-7.commit-probe"
+        ));
+
+        for invalid in [
+            ".download.bin.macsftp-part-42",
+            "uploads/.download.bin.macsftp-part-42",
+            "/.macsftp-part-42",
+            "/tmp/.download.bin.macsftp-part-",
+            "/tmp/.macsftp-part-42/child",
+            "relative/.a.macsftp-part-1/../../etc/passwd",
+        ] {
+            assert!(
+                !super::is_valid_residual_temp_path(invalid),
+                "expected residual temp path to be rejected: {invalid:?}"
+            );
+        }
+
+        assert!(super::is_valid_transfer_temp_path(
+            ".upload.txt.macsftp-part-9"
+        ));
+        assert!(super::is_valid_transfer_temp_path(
+            ".upload.txt.macsftp-part-9.commit-probe"
+        ));
+        assert!(!super::is_valid_residual_temp_path(
+            ".upload.txt.macsftp-part-9.commit-probe"
+        ));
+    }
 
     #[test]
     fn path_join_and_parent_round_trip() {

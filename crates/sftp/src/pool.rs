@@ -16,7 +16,7 @@ use tracing::{info, warn};
 use crate::keyboard_interactive::KeyboardInteractiveRegistry;
 use crate::known_hosts::KnownHostsStore;
 use crate::physical_connection::{
-    AttemptDeadline, ClientHandler, ConnectFailure, PhysicalDisconnectCause,
+    AttemptDeadline, ClientHandler, ConnectFailure, MAX_AGENT_AUTH_KEYS, PhysicalDisconnectCause,
     establish_physical_connection, handshake_timeout_error, sftp_connection_error,
 };
 use crate::session_actor::HostTrustConfig;
@@ -554,7 +554,8 @@ pub fn compute_attempt_peer_budget(
             AuthCredential::Password { .. } => 3, // password + possible kbd-interactive fallback
             AuthCredential::PrivateKey { .. } => 4, // rsa negotiation + publickey + possible kbd fallback
             AuthCredential::KeyboardInteractive => 4, // start + up to 3 prompt rounds
-            AuthCredential::SshAgent { .. } => 11,  // connect + list + rsa neg + up to 8 keys
+            // connect + list + rsa neg + bounded agent key attempts
+            AuthCredential::SshAgent { .. } => 3 + MAX_AGENT_AUTH_KEYS as u32,
         }
     }
 

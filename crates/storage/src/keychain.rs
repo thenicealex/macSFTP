@@ -74,7 +74,7 @@ impl KeychainBackend for OsKeychain {
     #[cfg(target_os = "macos")]
     fn load(&self, secret_ref: &SecretRef) -> Result<Option<String>, KeychainError> {
         match get_generic_password(SERVICE, secret_ref.as_str()) {
-            Ok(data) => Ok(Some(String::from_utf8_lossy(&data).into_owned())),
+            Ok(data) => decode_keychain_secret(data).map(Some),
             // No matching entry: treat as "not found", not an error.
             Err(error) if error.code() == ERRSEC_ITEM_NOT_FOUND => Ok(None),
             Err(error) => Err(KeychainError::Os(error.to_string())),
@@ -100,6 +100,13 @@ impl KeychainBackend for OsKeychain {
     fn delete(&self, _secret_ref: &SecretRef) -> Result<(), KeychainError> {
         Err(unsupported_platform_error())
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn decode_keychain_secret(data: Vec<u8>) -> Result<String, KeychainError> {
+    String::from_utf8(data).map_err(|_| {
+        KeychainError::Os("credential data in Keychain is not valid UTF-8".to_string())
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -255,6 +262,22 @@ mod tests {
 
         store.delete(&secret_ref).expect("delete");
         assert_eq!(store.load(&secret_ref).expect("load after delete"), None);
+    }
+
+    #[test]
+    fn non_utf8_keychain_bytes_fail_closed_without_leaking_bytes() {
+        let invalid = b"s3cr3t\xff\xfe".to_vec();
+        let error = decode_keychain_secret(invalid)
+            .expect_err("non-UTF-8 credential bytes must return an error, not lossy replacement");
+        assert!(matches!(error, KeychainError::Os(_)));
+        assert!(error.to_string().contains("not valid UTF-8"));
+        assert!(!error.to_string().contains("s3cr3t"));
+
+        assert_eq!(
+            decode_keychain_secret("pässw0rd".as_bytes().to_vec())
+                .expect("valid UTF-8 credential bytes decode"),
+            "pässw0rd"
+        );
     }
 
     #[test]

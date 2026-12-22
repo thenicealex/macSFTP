@@ -469,6 +469,31 @@ impl RemoteEditLifecycle {
         }
     }
 
+    /// In-memory correlation check used before reading local file facts.
+    pub fn matching_transfer_session(
+        &self,
+        finished: &EditTransferFinished,
+    ) -> Option<EditSessionId> {
+        let temp_path = match (&finished.source, &finished.destination) {
+            (_, TransferEndpoint::Local(path)) => path,
+            (TransferEndpoint::Local(path), _) => path,
+            _ => return None,
+        };
+        let session = self.store.find_by_temp_path(temp_path)?;
+        let matches_phase = match &session.phase {
+            EditPhase::Downloading => {
+                finished.direction == TransferDirection::Download
+                    && matches!(&finished.source, TransferEndpoint::Remote(remote) if remote == &session.io_path)
+            }
+            EditPhase::UploadingBack => {
+                finished.direction == TransferDirection::Upload
+                    && matches!(&finished.destination, TransferEndpoint::Remote(remote) if remote == &session.io_path)
+            }
+            _ => false,
+        };
+        matches_phase.then_some(session.id)
+    }
+
     /// Advance a `Downloading` or `UploadingBack` session whose transfer just
     /// finished. `local_facts` is the temp file's `(size, mtime)` where the app
     /// could read it.

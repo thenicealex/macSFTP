@@ -193,12 +193,11 @@ impl<R: AsyncRead + AsyncWrite + Unpin + Send> Signer
     }
 }
 
-#[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 pub enum Method {
     None,
     Password {
-        password: String,
+        password: zeroize::Zeroizing<String>,
     },
     PublicKey {
         key: PrivateKeyWithHashAlg,
@@ -221,6 +220,41 @@ pub enum Method {
         submethods: String,
     },
     // Hostbased,
+}
+
+impl std::fmt::Debug for Method {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => formatter.write_str("None"),
+            Self::Password { .. } => formatter
+                .debug_struct("Password")
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::PublicKey { key } => formatter
+                .debug_struct("PublicKey")
+                .field("key", key)
+                .finish(),
+            Self::OpenSshCertificate { key, cert } => formatter
+                .debug_struct("OpenSshCertificate")
+                .field("key", key)
+                .field("cert", cert)
+                .finish(),
+            Self::FuturePublicKey { key, hash_alg } => formatter
+                .debug_struct("FuturePublicKey")
+                .field("key", key)
+                .field("hash_alg", hash_alg)
+                .finish(),
+            Self::FutureCertificate { cert, hash_alg } => formatter
+                .debug_struct("FutureCertificate")
+                .field("cert", cert)
+                .field("hash_alg", hash_alg)
+                .finish(),
+            Self::KeyboardInteractive { submethods } => formatter
+                .debug_struct("KeyboardInteractive")
+                .field("submethods", submethods)
+                .finish(),
+        }
+    }
 }
 
 #[doc(hidden)]
@@ -309,5 +343,30 @@ impl AuthRequest {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Method;
+
+    #[test]
+    fn password_method_and_msg_debug_redact_password() {
+        let secret = "s3cr3t-passphrase-do-not-leak";
+        let method = Method::Password {
+            password: zeroize::Zeroizing::new(secret.to_string()),
+        };
+        assert!(!format!("{method:?}").contains(secret));
+
+        let msg = crate::client::Msg::Authenticate {
+            user: "alice".to_string(),
+            method,
+        };
+        let debug = format!("{msg:?}");
+        assert!(
+            !debug.contains(secret),
+            "Msg Debug leaked password: {debug}"
+        );
+        assert!(debug.contains("<redacted>"));
     }
 }
