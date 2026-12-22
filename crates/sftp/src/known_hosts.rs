@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
@@ -32,6 +32,13 @@ pub enum HostKeyCheckResult {
 pub struct KnownHostsStore {
     app_entries: Vec<Entry>,
     user_entries: Vec<Entry>,
+    app_path: Option<PathBuf>,
+    user_path: Option<PathBuf>,
+    /// Raw file bytes currently reflected by the in-memory entries.
+    /// Content comparison (not mtime) avoids filesystem timestamp-granularity
+    /// misses; `None` means "invalidate / never loaded".
+    app_file_bytes: Option<Vec<u8>>,
+    user_file_bytes: Option<Vec<u8>>,
 }
 
 impl KnownHostsStore {
@@ -41,11 +48,18 @@ impl KnownHostsStore {
     /// Parse failures on individual lines are skipped with a WARN log;
     /// the rest of the file is still loaded.
     pub fn load(app_path: &Path, user_path: Option<&Path>) -> Self {
-        let app_entries = load_file(app_path);
-        let user_entries = user_path.map(load_file).unwrap_or_default();
+        let (app_file_bytes, app_entries) = load_file_state(app_path);
+        let (user_file_bytes, user_entries) = match user_path {
+            Some(path) => load_file_state(path),
+            None => (None, Vec::new()),
+        };
         Self {
             app_entries,
             user_entries,
+            app_path: Some(app_path.to_path_buf()),
+            user_path: user_path.map(Path::to_path_buf),
+            app_file_bytes,
+            user_file_bytes,
         }
     }
 
@@ -54,6 +68,33 @@ impl KnownHostsStore {
         Self {
             app_entries: Vec::new(),
             user_entries: Vec::new(),
+            app_path: None,
+            user_path: None,
+            app_file_bytes: None,
+            user_file_bytes: None,
+        }
+    }
+
+    /// Reload entries from disk when either backing file changed since it was
+    /// loaded. Must be called before trusting a key lookup on a shared store.
+    ///
+    /// Read errors other than `NotFound` keep the last successfully loaded
+    /// entries and cached bytes, so a transient permission/IO failure cannot
+    /// silently unpin trusted hosts. `NotFound` clears that file's entries.
+    pub fn reload_if_changed(&mut self) {
+        if let Some(path) = self.app_path.clone() {
+            let (bytes, entries) = load_file_state(&path);
+            if bytes.is_some() && bytes != self.app_file_bytes {
+                self.app_entries = entries;
+                self.app_file_bytes = bytes;
+            }
+        }
+        if let Some(path) = self.user_path.clone() {
+            let (bytes, entries) = load_file_state(&path);
+            if bytes.is_some() && bytes != self.user_file_bytes {
+                self.user_entries = entries;
+                self.user_file_bytes = bytes;
+            }
         }
     }
 
@@ -153,6 +194,9 @@ impl KnownHostsStore {
             .map_err(KnownHostsError::Io)?;
 
         self.app_entries.push(entry);
+        // Force a re-read on the next check so concurrent external edits made
+        // around our append are not masked by a guessed byte snapshot.
+        self.app_file_bytes = None;
         Ok(())
     }
 
@@ -228,21 +272,29 @@ fn entry_matches_host(entry: &Entry, pattern: &str) -> bool {
 }
 
 /// Load a known_hosts file, skipping unparseable content with a WARN.
-/// A missing file is the normal first-launch state — no warning.
-fn load_file(path: &Path) -> Vec<Entry> {
+/// Returns `(None, ...)` on non-NotFound read errors so callers can distinguish
+/// "unreadable" (keep old pins) from "missing/empty" (clear pins).
+fn load_file_state(path: &Path) -> (Option<Vec<u8>>, Vec<Entry>) {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Some(Vec::new()), Vec::new());
+        }
         Err(error) => {
-            warn!(path = %path.display(), error = %error, "known_hosts: failed to read file");
-            return Vec::new();
+            warn!(path = %path.display(), error = %error, "known_hosts: failed to read file; keeping previously loaded entries");
+            return (None, Vec::new());
         }
     };
+    let entries = parse_entries(&bytes, path);
+    (Some(bytes), entries)
+}
+
+fn parse_entries(bytes: &[u8], path: &Path) -> Vec<Entry> {
     // Decode lossily so one non-UTF-8 comment cannot hide every other pinned
     // entry: unreadable bytes only affect the line that contains them, and the
     // parser below skips that line with a WARN. Entry lines themselves are
     // ASCII in practice, so a pinned key is never mangled by this conversion.
-    let input = String::from_utf8_lossy(&bytes);
+    let input = String::from_utf8_lossy(bytes);
 
     input
         .lines()
@@ -323,6 +375,98 @@ mod tests {
         let mut hash = [0u8; 20];
         hash.copy_from_slice(&bytes);
         HostPatterns::HashedName { salt, hash }
+    }
+
+    #[test]
+    fn reload_picks_up_external_edits_revocation_and_removal_without_mtime_sleep() {
+        let key1 = test_key(101);
+        let key2 = test_key(102);
+        let path = write_temp_known_hosts(
+            "reload_external",
+            &format!("example.com {}\n", key1.to_string()),
+        );
+        let mut store = KnownHostsStore::load(&path, None);
+        assert_eq!(
+            store.check("example.com", 22, &key1),
+            HostKeyCheckResult::Match
+        );
+
+        // External rewrite within the same timestamp tick must be detected.
+        std::fs::write(&path, format!("example.com {}\n", key2.to_string()))
+            .expect("rewrite known_hosts");
+        store.reload_if_changed();
+        assert_eq!(
+            store.check("example.com", 22, &key1),
+            HostKeyCheckResult::Mismatch
+        );
+        assert_eq!(
+            store.check("example.com", 22, &key2),
+            HostKeyCheckResult::Match
+        );
+
+        // External revocation of the new key blocks it too.
+        std::fs::write(
+            &path,
+            format!("@revoked example.com {}\n", key2.to_string()),
+        )
+        .expect("write revoked entry");
+        store.reload_if_changed();
+        assert_eq!(
+            store.check("example.com", 22, &key2),
+            HostKeyCheckResult::Mismatch
+        );
+
+        // Deleting the file removes its pins rather than serving stale trust.
+        std::fs::remove_file(&path).expect("delete known_hosts");
+        store.reload_if_changed();
+        assert_eq!(
+            store.check("example.com", 22, &key2),
+            HostKeyCheckResult::NotFound
+        );
+    }
+
+    #[test]
+    fn reload_keeps_previous_pins_on_read_error_and_add_trusted_survives_reload() {
+        let key1 = test_key(103);
+        let key2 = test_key(104);
+        let path = write_temp_known_hosts(
+            "reload_error_keep",
+            &format!("example.com {}\n", key1.to_string()),
+        );
+        let mut store = KnownHostsStore::load(&path, None);
+        assert_eq!(
+            store.check("example.com", 22, &key1),
+            HostKeyCheckResult::Match
+        );
+
+        // Point the app file at a directory to force a non-NotFound read error.
+        let original_path = store.app_path.clone();
+        store.app_path = Some(std::env::temp_dir().to_path_buf());
+        store.reload_if_changed();
+        assert_eq!(
+            store.check("example.com", 22, &key1),
+            HostKeyCheckResult::Match,
+            "read error must not erase pinned keys"
+        );
+        store.app_path = original_path;
+
+        // Entries added by add_trusted survive subsequent reloads without duplication.
+        store
+            .add_trusted("second.example", 22, &key2, &path)
+            .expect("add_trusted");
+        store.reload_if_changed();
+        store.reload_if_changed();
+        assert_eq!(store.entry_count(), 2);
+        assert_eq!(
+            store.check("example.com", 22, &key1),
+            HostKeyCheckResult::Match
+        );
+        assert_eq!(
+            store.check("second.example", 22, &key2),
+            HostKeyCheckResult::Match
+        );
+
+        std::fs::remove_file(path).expect("remove temp file");
     }
 
     #[test]

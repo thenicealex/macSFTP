@@ -309,11 +309,15 @@ impl<H: Handler> Handle<H> {
     }
 
     /// Perform password-based SSH authentication.
-    pub async fn authenticate_password<U: Into<String>, P: Into<String>>(
+    pub async fn authenticate_password<U, P>(
         &mut self,
         user: U,
         password: P,
-    ) -> Result<AuthResult, crate::Error> {
+    ) -> Result<AuthResult, crate::Error>
+    where
+        U: Into<String>,
+        P: Into<Zeroizing<String>>,
+    {
         let user = user.into();
         self.sender
             .send(Msg::Authenticate {

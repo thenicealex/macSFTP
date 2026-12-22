@@ -1160,49 +1160,44 @@ impl TransferManager {
             return;
         }
         if paused.jobs.is_empty() {
+            self.paused_plans.insert(plan_id, paused);
             return;
         }
 
         let mut resolved_jobs = Vec::with_capacity(paused.jobs.len());
-        let mut unresolved = Vec::new();
-        for entry in paused.jobs {
+        let mut unresolved_job_id = None;
+        for entry in &paused.jobs {
             if let Some(target) = self.resolve_retry_connection(&entry.target) {
-                resolved_jobs.push((target, entry.job, entry.checkpoint));
+                resolved_jobs.push((target, entry.job.clone(), entry.checkpoint.clone()));
             } else {
-                unresolved.push(entry);
+                unresolved_job_id.get_or_insert(entry.job.id);
             }
         }
 
-        if !unresolved.is_empty() {
-            // Connection(s) dropped while paused; keep the plan paused and surface
-            // a retryable error on the first affected job so the user knows to reconnect.
-            let first_id = unresolved[0].job.id;
-            self.paused_plans.insert(
-                plan_id,
-                PausedPlan {
-                    planning_command: None,
-                    jobs: unresolved,
-                },
-            );
-            let _ = self
-                .event_tx
-                .send_async(AppEvent::TransferFailed(TransferFailure {
-                    transfer_id: first_id,
-                    error: UserFacingError::new(
-                        ErrorCode::ChannelClosed,
-                        "Reconnect before resuming",
-                        "The previous connection is no longer available. Reconnect and resume the transfer.",
-                    )
-                    .with_retryable(true),
-                }))
-                .await;
+        if let Some(transfer_id) = unresolved_job_id {
+            // PlanResumed resets every paused job in core. Resume atomically so
+            // resolved jobs and their checkpoints are never dropped or desynced.
+            self.paused_plans.insert(plan_id, paused);
+            let warning = AppEvent::TransferWarning(macsftp_core::TransferWarning::new(
+                transfer_id,
+                ErrorCode::ChannelClosed,
+                "Reconnect before resuming",
+            ));
+            if let Err(error) = self.event_tx.send_async(warning).await {
+                warn!(error = %error, "paused resume warning event dropped");
+            }
             return;
         }
 
-        let _ = self
+        if let Err(error) = self
             .event_tx
             .send_async(AppEvent::TransferPlanResumed { plan_id })
-            .await;
+            .await
+        {
+            warn!(error = %error, "plan resume event dropped");
+            self.paused_plans.insert(plan_id, paused);
+            return;
+        }
 
         for (target, job, checkpoint) in resolved_jobs {
             if let Some(cp) = checkpoint {
@@ -1371,7 +1366,26 @@ impl TransferManager {
                                 .await;
                             }
                         }
-                        TransferDirection::RemoteTransfer => {}
+                        TransferDirection::RemoteTransfer => {
+                            if let RetryConnection::DualRemote {
+                                destination_key,
+                                destination,
+                                ..
+                            } = target
+                                && let Some(conn) = destination
+                                    .upgrade()
+                                    .filter(|c| !c.connection_lost.is_cancelled())
+                                    .or_else(|| connection_manager.connected(&destination_key))
+                            {
+                                cleanup_paused_remote_part(
+                                    &conn,
+                                    &checkpoint.part_path,
+                                    transfer_id,
+                                    &event_tx,
+                                )
+                                .await;
+                            }
+                        }
                     }
                 }));
             }
@@ -1889,6 +1903,7 @@ impl TransferManager {
                             conflict_context,
                             facts,
                             may_clear_destination,
+                            resume_checkpoint,
                         )
                         .await;
                         match outcome {
@@ -2255,7 +2270,11 @@ impl TransferManager {
                                         let _ = event_tx
                                             .send_async(AppEvent::TransferPaused {
                                                 transfer_id,
-                                                bytes_done: 0,
+                                                bytes_done: resume_checkpoint
+                                                    .as_ref()
+                                                    .map_or(0, |checkpoint| {
+                                                        checkpoint.committed_offset
+                                                    }),
                                                 bytes_total: None,
                                             })
                                             .await;
@@ -2276,7 +2295,7 @@ impl TransferManager {
                                                     destination: Arc::downgrade(&destination),
                                                 },
                                                 job: retry_job,
-                                                checkpoint: None,
+                                                checkpoint: resume_checkpoint.clone(),
                                             }),
                                         };
                                     }
@@ -2344,7 +2363,11 @@ impl TransferManager {
                                         let _ = event_tx
                                             .send_async(AppEvent::TransferPaused {
                                                 transfer_id,
-                                                bytes_done: 0,
+                                                bytes_done: resume_checkpoint
+                                                    .as_ref()
+                                                    .map_or(0, |checkpoint| {
+                                                        checkpoint.committed_offset
+                                                    }),
                                                 bytes_total: None,
                                             })
                                             .await;
@@ -2365,7 +2388,7 @@ impl TransferManager {
                                                     destination: Arc::downgrade(&destination),
                                                 },
                                                 job: retry_job,
-                                                checkpoint: None,
+                                                checkpoint: resume_checkpoint.clone(),
                                             }),
                                         };
                                     }
@@ -2420,6 +2443,7 @@ impl TransferManager {
                             conflict_context,
                             dest_host_port,
                             same_server,
+                            resume_checkpoint,
                         )
                         .await;
                         match outcome {
@@ -2998,6 +3022,91 @@ mod tests {
             warnings: Vec::new(),
             created_at: Timestamp::from_secs_since_epoch(0),
         }
+    }
+
+    #[tokio::test]
+    async fn disconnected_resume_keeps_whole_plan_paused_without_dropping_jobs() {
+        let (event_tx, event_rx) = flume::bounded(16);
+        let mut manager = TransferManager::new_for_test(
+            event_tx,
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(ConnectionManager::new()),
+        );
+        let plan_id = TransferPlanId(7788);
+        let unavailable = RetryConnection::Remote {
+            connection_key: ConnectionKey {
+                host: "127.0.0.1".to_string(),
+                port: 2222,
+                username: "offline".to_string(),
+                identity: ConnectionPoolIdentity::Ephemeral(SessionId(99)),
+            },
+            connection: Weak::new(),
+        };
+        let mut local_job = dummy_job(901, TransferDirection::LocalCopy);
+        local_job.destination = TransferEndpoint::Local(LocalPath::new("/tmp/dst-901"));
+        manager.paused_plans.insert(
+            plan_id,
+            PausedPlan {
+                planning_command: None,
+                jobs: vec![
+                    PausedJob {
+                        target: RetryConnection::LocalOnly,
+                        job: local_job,
+                        checkpoint: Some(ResumeCheckpoint {
+                            part_path: "/tmp/part-901".to_string(),
+                            committed_offset: 4096,
+                            source_size: 8192,
+                            source_mtime: None,
+                        }),
+                    },
+                    PausedJob {
+                        target: unavailable,
+                        job: dummy_job(902, TransferDirection::Upload),
+                        checkpoint: None,
+                    },
+                ],
+            },
+        );
+
+        manager.resume_plan(plan_id, false).await;
+
+        assert!(manager.pending.is_empty(), "no partial jobs may be queued");
+        assert!(manager.resume_checkpoints.is_empty());
+        let paused = manager
+            .paused_plans
+            .get(&plan_id)
+            .expect("plan must remain resumable while disconnected");
+        assert_eq!(paused.jobs.len(), 2, "resolved jobs must not be dropped");
+        assert!(
+            paused
+                .jobs
+                .iter()
+                .any(|entry| entry.job.id == TransferId(901))
+        );
+        let events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AppEvent::TransferWarning(warning) if warning.transfer_id == TransferId(902)
+        )));
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AppEvent::TransferFailed(_)
+                | AppEvent::TransferPlanFailed { .. }
+                | AppEvent::TransferPlanResumed { .. }
+        )));
+
+        manager.paused_plans.insert(
+            plan_id,
+            PausedPlan {
+                planning_command: None,
+                jobs: Vec::new(),
+            },
+        );
+        manager.resume_plan(plan_id, false).await;
+        assert!(
+            manager.paused_plans.contains_key(&plan_id),
+            "resuming before draining paused workers finish must keep the paused plan registered"
+        );
     }
 
     #[tokio::test]
@@ -4649,6 +4758,7 @@ mod tests {
             conflict_ctx,
             PlanTransferFacts::default(),
             false,
+            None,
         )
         .await;
         assert!(matches!(outcome, TransferJobOutcome::Skipped { .. }));

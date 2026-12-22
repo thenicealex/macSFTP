@@ -394,23 +394,23 @@ impl crate::workspace::Workspace {
             cleanup_dir.clone(),
             left_local,
             right_local,
-            pending_destinations,
+            pending_destinations.clone(),
         ) {
             return;
         }
-        for command in commands {
+        for (index, command) in commands.into_iter().enumerate() {
             if !self.send_command(command, cx) {
-                if let Some(dir) = cx
-                    .resources_mut()
-                    .compare_sessions
-                    .cancel_request(request_id)
-                {
-                    crate::event_coordinator::cleanup_comparison_dir_in_background(
-                        request_id, dir, cx,
-                    );
+                let started_destinations = pending_destinations[..index].to_vec();
+                if let Some(advance) = cx.resources_mut().compare_sessions.fail_request(
+                    request_id,
+                    &started_destinations,
+                    "Could not start comparison download. Try again.".to_string(),
+                ) {
+                    crate::event_coordinator::handle_compare_advance(advance, cx);
+                } else {
+                    self.show_status("Could not start comparison download. Try again.".into(), cx);
+                    cx.notify();
                 }
-                self.show_status("Could not start comparison download. Try again.".into(), cx);
-                cx.notify();
                 return;
             }
         }
