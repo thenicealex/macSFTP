@@ -79,7 +79,10 @@ impl Session {
                                     let auth_request = AuthRequest::new(meth);
                                     #[allow(clippy::indexing_slicing)] // length checked
                                     if enc.write_auth_request(&self.common.auth_user, meth)? {
-                                        debug!("enc: {:?}", &enc.write[len..]);
+                                        debug!(
+                                            "enc: auth request packet, {} bytes",
+                                            enc.write.len() - len
+                                        );
                                         enc.state = EncryptedState::WaitingAuthRequest(auth_request)
                                     }
                                 } else {
@@ -101,6 +104,9 @@ impl Session {
                     match buf.split_first() {
                         Some((&msg::USERAUTH_SUCCESS, r)) => {
                             map_err!(ensure_end(&r))?;
+                            // Drop the credential (e.g. Zeroizing password) as soon as
+                            // authentication succeeds rather than at connection close.
+                            self.common.auth_method = None;
                             debug!("userauth_success");
                             self.sender
                                 .send(Reply::AuthSuccess)

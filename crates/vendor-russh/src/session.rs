@@ -23,6 +23,7 @@ use byteorder::{BigEndian, ByteOrder};
 use log::{debug, trace};
 use ssh_encoding::Encode;
 use tokio::sync::oneshot;
+use zeroize::Zeroize;
 
 use crate::cipher::OpeningKey;
 use crate::client::GexParams;
@@ -674,16 +675,17 @@ impl Encrypted {
                 let len = BigEndian::read_u32(&self.write[self.write_cursor..]) as usize;
                 #[allow(clippy::indexing_slicing)]
                 let to_write = &self.write[(self.write_cursor + 4)..(self.write_cursor + 4 + len)];
-                trace!("session_write_encrypted, buf = {to_write:?}");
+                trace!("session_write_encrypted, len = {}", to_write.len());
 
                 writer.packet_raw(to_write)?;
                 self.write_cursor += 4 + len
             }
         }
         if self.write_cursor >= self.write.len() {
-            // If all packets have been written, clear.
+            // Auth packets (password, keyboard-interactive answers) pass through
+            // this plaintext buffer before encryption; wipe contents, not just len.
             self.write_cursor = 0;
-            self.write.clear();
+            self.write.zeroize();
         }
 
         if self.kex.skip_exchange() {

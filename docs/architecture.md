@@ -121,10 +121,10 @@ AND event.session_epoch == tab.session_epoch
 
 认证支持：
 
-- Password：值只驻留于 zeroize 容器或 Keychain；进入 russh 认证后 `Method::Password` 持有 `Zeroizing<String>`（认证完成或连接丢弃时清零堆内存），`Method` 使用自定义 `Debug` 将密码输出为 `<redacted>`，避免 `Msg`/`Encrypted` 的 `Debug` 格式化泄漏明文；
+- Password：值只驻留于 zeroize 容器或 Keychain；进入 russh 认证后 `Method::Password` 持有 `Zeroizing<String>`（认证成功、失败或连接丢弃时立即释放清零），`Method` 使用自定义 `Debug` 将密码输出为 `<redacted>`，避免 `Msg`/`Encrypted` 的 `Debug` 格式化泄漏明文；认证请求在 `Encrypted::write` 加密发送前以明文暂存，flush 清空时对该缓冲执行 `zeroize()`，且 russh 认证相关日志只记录包类型与长度、不打印负载字节；
 - Private key：Ed25519/ECDSA 由 ssh-key/russh 路径处理，RSA-SHA2 私钥签名使用 AWS-LC；
-- Keyboard-interactive：支持多轮 prompt，每轮 request 绑定 tab/session/epoch，回答跨 runtime channel 后仍需清零；
-- SSH agent：支持默认 `SSH_AUTH_SOCK` 或显式 socket，遍历普通 key 和 certificate；agent comment、key blob、签名输入输出禁止记录。
+- Keyboard-interactive：支持多轮 prompt，每轮 request 绑定 tab/session/epoch，回答跨 runtime channel 后仍需清零（channel 消息用 `Zeroizing<Vec<String>>` 包装，认证写缓冲同样在 flush 后 zeroize）；
+- SSH agent：支持默认 `SSH_AUTH_SOCK` 或显式 socket，遍历普通 key 和 certificate，单次认证最多尝试 `MAX_AGENT_AUTH_KEYS`（8）个 key，该常量同时驱动连接池 peer deadline 预算，避免超预算误判 stale；agent comment、key blob、签名输入输出禁止记录。
 
 route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 Direct）和 ProxyCommand。ProxyCommand 通过 `/bin/sh -c` 执行用户显式配置的命令，并安全替换 `%h`、`%p`、`%r`、`%%`；它是明确的代码执行能力，UI 必须显示风险提示，日志不能记录完整命令。
 
@@ -153,7 +153,7 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 - running transfer 使用显式 cancellation token；
 - retry 重新获得可用连接（`DualRemote` 同时解析源/目标两端，`LocalOnly` 离线直接重试），不长期强持有失败连接；
 - `.macsftp-part-*` 不是正常目标冲突；
-- temp cleanup 失败写入 `ResidualTempStore`（`remote_records_for` 覆盖 `Upload` 与 `RemoteTransfer`，按目标主机清理），后续只清理由 macSFTP 记录的路径；同服多 tab 并发连接时通过 `in_flight_residual_cleanups` 按 `(transfer_id, path)` 去重，收到 `ResidualTempCleared` 后移除去重项；
+- temp cleanup 失败写入 `ResidualTempStore`（`remote_records_for` 覆盖 `Upload` 与 `RemoteTransfer`，按目标主机清理），后续只清理由 macSFTP 记录的路径；残留记录与 `RemoveRemoteTempFile` 共享 `is_valid_residual_temp_path` 校验，额外要求以 `/` 开头的绝对路径，避免相对路径解析到进程 CWD 或服务端当前目录造成误删（进行中的 `is_valid_transfer_temp_path` 允许相对临时路径以兼容 home 相对远端目标）；同服多 tab 并发连接时通过 `in_flight_residual_cleanups` 按 `(transfer_id, path)` 去重，收到 `ResidualTempCleared` 后移除去重项；
 - residual cleanup command 无法路由到 live actor 时保留记录并写结构化 WARN，等待下一次连接重试，不能静默当作成功；
 - 权限或 mtime 保留失败通常产生 warning，不推翻已成功的数据传输；
 - symlink 默认复制 link 本身，不解引用；下载时 target 为空、绝对路径、含 `\`、Windows 盘符前缀、控制/Bidi 字符、前导 `..` 层数越出下载根目录，或在任意普通路径段之后再出现 `..`（例如 `hop/..`，若 `hop` 本身是软链会引发链式逃逸）的符号链接一律拒绝（`UnsupportedSymlink`）；仅允许前导 `..` 严格落在真实父目录深度内且后续段不含 `..` 的相对符号链接作为 link 复制；
@@ -198,7 +198,7 @@ host-key mismatch 必须阻断连接，不提供一键覆盖。unknown key 可�
 
 ## 11. Profile、Keychain 与持久化
 
-普通配置只保存非敏感字段和 `SecretRef`。password 和 private-key passphrase 只能进入 Keychain；agent socket、私钥路径和 ProxyCommand 也不能出现在默认诊断日志中。
+普通配置只保存非敏感字段和 `SecretRef`。password 和 private-key passphrase 只能进入 Keychain；从 Keychain 读出的字节必须是合法 UTF-8，非 UTF-8 返回 `KeychainError::Os` 而不是 `from_utf8_lossy` 静默改写凭据；agent socket、私钥路径和 ProxyCommand 也不能出现在默认诊断日志中。
 
 `config.json` 的 `metadata_policy.preserve_mtime` / `.preserve_permissions` 是新建用户上传、下载的默认元数据策略；旧文件缺少该字段时按 `true` 读取，因此新增字段只使用 `serde(default)`，不 bump `CURRENT_VERSION`。偏好只影响新 plan：retry 复用 job 已捕获的策略；remote-edit 回传固定保留 mtime，因为其冲突基线由本地临时文件的 mtime 推导。UI 不暴露没有生产消费者的 `preserve_symlinks`。目标端无法应用元数据时只能记录 warning，已成功传输的数据不能因此变成整体失败。
 

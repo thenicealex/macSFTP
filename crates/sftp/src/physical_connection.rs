@@ -1095,6 +1095,11 @@ async fn authenticate_keyboard_interactive(
     }
 }
 
+/// Upper bound on agent identities tried per authentication round. Shared with
+/// `pool::compute_attempt_peer_budget` so the peer deadline budget covers the
+/// worst-case number of key attempts.
+pub(crate) const MAX_AGENT_AUTH_KEYS: usize = 8;
+
 async fn authenticate_ssh_agent(
     handle: &mut client::Handle<ClientHandler>,
     settings: &ConnectionSettings,
@@ -1167,7 +1172,7 @@ async fn authenticate_ssh_agent(
         }
     })?;
     let mut last_failure = None;
-    for identity in identities {
+    for identity in identities.into_iter().take(MAX_AGENT_AUTH_KEYS) {
         let public_key = identity.public_key();
         let hash = if matches!(public_key.algorithm(), Algorithm::Rsa { .. }) {
             match rsa_hash_support {

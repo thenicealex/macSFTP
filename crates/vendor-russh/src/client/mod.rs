@@ -1885,6 +1885,44 @@ mod tests {
         packet
     }
 
+    #[test]
+    fn encrypted_flush_drains_plaintext_write_buffer() {
+        let mut session = keyboard_interactive_session().0;
+        let limits = session.common.config.limits.clone();
+        let mut writer = PacketWriter::clear();
+        let enc = session
+            .common
+            .encrypted
+            .as_mut()
+            .expect("session has encrypted state");
+        let payload = b"password-packet-payload";
+        enc.write
+            .extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        enc.write.extend_from_slice(payload);
+
+        enc.flush(&limits, &mut writer)
+            .expect("flush with clear cipher writer succeeds");
+        assert!(enc.write.is_empty());
+        assert_eq!(enc.write_cursor, 0);
+    }
+
+    #[tokio::test]
+    async fn userauth_success_drops_stored_password_method() {
+        let (mut session, _sender, mut replies) = keyboard_interactive_session();
+        session.common.auth_method = Some(Method::Password {
+            password: zeroize::Zeroizing::new("s3cr3t-passphrase".to_string()),
+        });
+        let mut handler = TestHandler;
+        let packet = [msg::USERAUTH_SUCCESS];
+        session
+            .process_packet(&mut handler, &packet)
+            .await
+            .expect("valid USERAUTH_SUCCESS packet must be accepted");
+
+        assert!(session.common.auth_method.is_none());
+        assert!(matches!(replies.try_recv(), Ok(Reply::AuthSuccess)));
+    }
+
     #[tokio::test]
     async fn oversized_keyboard_interactive_prompt_count_is_rejected() {
         let (mut session, _sender, mut replies) = keyboard_interactive_session();
