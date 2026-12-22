@@ -1297,21 +1297,39 @@ async fn authenticate(
             // the `AuthResult::Failure` branch below so the UI always sees a
             // single, consistent auth-failure signal regardless of *where*
             // the authentication step failed.
-            let key = match load_secret_key(key_path, passphrase.as_deref()) {
-                Ok(key) => key,
-                Err(_) => {
+            let owned_key_path = key_path.clone();
+            let owned_passphrase = passphrase.clone().map(Zeroizing::new);
+            let key_load = tokio::task::spawn_blocking(move || {
+                load_secret_key(
+                    owned_key_path,
+                    owned_passphrase
+                        .as_ref()
+                        .map(|passphrase| passphrase.as_str()),
+                )
+            })
+            .await;
+            let key = match key_load {
+                Ok(Ok(key)) => Some(key),
+                Ok(Err(_)) => {
                     let key_file = private_key_file_name(key_path);
                     warn!(
                         key_file,
                         "private key could not be read or decrypted; technical detail redacted"
                     );
-                    let reason = UserFacingError::new(
-                        ErrorCode::AuthFailed,
-                        "Key Couldn’t Open",
-                        "The key file couldn’t be read or unlocked.",
-                    );
-                    return Err(ConnectFailure::AuthFailed(AuthFailure { reason }));
+                    None
                 }
+                Err(join_error) => {
+                    warn!(error = %join_error, "private key loading task did not complete");
+                    None
+                }
+            };
+            let Some(key) = key else {
+                let reason = UserFacingError::new(
+                    ErrorCode::AuthFailed,
+                    "Key Couldn’t Open",
+                    "The key file couldn’t be read or unlocked.",
+                );
+                return Err(ConnectFailure::AuthFailed(AuthFailure { reason }));
             };
             if matches!(key.algorithm(), Algorithm::Rsa { .. }) {
                 authenticate_rsa_private_key(handle, settings, &key, handshake_timeout).await?
