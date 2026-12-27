@@ -1743,6 +1743,51 @@ async fn rename_to_unique_copy_destination(
     ))
 }
 
+/// Mode a part file is created with, when the source mode is known and will be
+/// applied to the finished file anyway.
+///
+/// The part file already holds the real content, so creating it with the
+/// default umask would let other accounts read a private file until the final
+/// chmod. The owner keeps read/write so the transfer can be written and resumed.
+fn part_file_mode(job: &TransferJob, source_mode: Option<u32>) -> Option<u32> {
+    if !job.metadata_policy.preserve_permissions {
+        return None;
+    }
+    source_mode.map(|mode| (mode & 0o777) | 0o600)
+}
+
+fn part_file_attributes(part_mode: Option<u32>) -> FileAttributes {
+    let mut attributes = FileAttributes::empty();
+    attributes.permissions = part_mode;
+    attributes
+}
+
+#[cfg(unix)]
+fn local_source_mode(metadata: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.mode())
+}
+
+#[cfg(not(unix))]
+fn local_source_mode(_metadata: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+async fn create_local_part(
+    path: &LocalPath,
+    part_mode: Option<u32>,
+) -> std::io::Result<tokio::fs::File> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = part_mode {
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _unused = part_mode;
+    options.open(path.as_str()).await
+}
+
 async fn upload_transfer(
     transfer_session: &TransferSessionSlot,
     sftp: &SftpSession,
@@ -1784,19 +1829,22 @@ async fn upload_transfer(
 
     ensure_remote_parent_directory(transfer_session, sftp, destination, cancel).await?;
     let temporary_destination = remote_temporary_path(destination, job.id);
+    let part_mode = part_file_mode(job, local_source_mode(&metadata));
     let mut destination_file = match sftp
-        .open_with_flags(
+        .open_with_flags_and_attributes(
             temporary_destination.as_str(),
             OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+            part_file_attributes(part_mode),
         )
         .await
     {
         Ok(file) => Ok(file),
         Err(open_err) => {
             if cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, None).await {
-                sftp.open_with_flags(
+                sftp.open_with_flags_and_attributes(
                     temporary_destination.as_str(),
                     OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+                    part_file_attributes(part_mode),
                 )
                 .await
                 .map_err(remote_destination_create_error)
@@ -2677,6 +2725,7 @@ async fn upload_single_file_pipelined(
 
     ensure_remote_parent_directory_raw(transfer_session, raw, destination, cancel).await?;
     let temporary_destination = remote_temporary_path(destination, job.id);
+    let part_mode = part_file_mode(job, local_source_mode(&metadata));
 
     // Verified byte-offset resume: only reuse the existing remote part file if
     // source (size, mtime) matches the checkpoint and the part file is at least
@@ -2729,7 +2778,7 @@ async fn upload_single_file_pipelined(
             .open(
                 temporary_destination.as_str(),
                 OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-                FileAttributes::empty(),
+                part_file_attributes(part_mode),
             )
             .await
         {
@@ -2743,7 +2792,7 @@ async fn upload_single_file_pipelined(
                     raw.open(
                         temporary_destination.as_str(),
                         OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-                        FileAttributes::empty(),
+                        part_file_attributes(part_mode),
                     )
                     .await
                     .map_err(remote_destination_create_error)
@@ -3051,6 +3100,7 @@ async fn remote_relay_transfer(
 
     ensure_remote_parent_directory_raw(dest_session, dest_raw, destination, cancel).await?;
     let temporary_destination = remote_temporary_path(destination, job.id);
+    let part_mode = part_file_mode(job, source_attrs.permissions);
     let source_size = bytes_total.unwrap_or(0);
     let source_mtime = source_attrs
         .mtime
@@ -3105,7 +3155,7 @@ async fn remote_relay_transfer(
                 .open(
                     temporary_destination.as_str(),
                     OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-                    FileAttributes::empty(),
+                    part_file_attributes(part_mode),
                 )
                 .await
             {
@@ -3124,7 +3174,7 @@ async fn remote_relay_transfer(
                             .open(
                                 temporary_destination.as_str(),
                                 OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-                                FileAttributes::empty(),
+                                part_file_attributes(part_mode),
                             )
                             .await
                             .map_err(remote_destination_create_error)
@@ -3672,6 +3722,7 @@ async fn download_single_file_pipelined(
 
     ensure_local_parent_directory(transfer_session, destination, cancel).await?;
     let temporary_destination = local_temporary_path(destination, job.id);
+    let part_mode = part_file_mode(job, source_metadata.permissions);
 
     // Verified byte-offset resume: only reuse the existing local part file if
     // source (size, mtime) matches the checkpoint and the part file is a regular
@@ -3695,21 +3746,13 @@ async fn download_single_file_pipelined(
         start_offset = checkpoint.committed_offset;
         file
     } else {
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temporary_destination.as_str())
-            .await
-        {
+        match create_local_part(&temporary_destination, part_mode).await {
             Ok(file) => Ok(file),
             Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
                 // A previous attempt of this job may have left a temporary file.
                 // Clean it up and retry opening.
                 if cleanup_local_temp(&temporary_destination, event_tx, job.id, None).await {
-                    tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(temporary_destination.as_str())
+                    create_local_part(&temporary_destination, part_mode)
                         .await
                         .map_err(local_destination_create_error)
                 } else {
@@ -3864,19 +3907,12 @@ async fn download_single_file(
 
     ensure_local_parent_directory(transfer_session, destination, cancel).await?;
     let temporary_destination = local_temporary_path(destination, job.id);
-    let mut destination_file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temporary_destination.as_str())
-        .await
-    {
+    let part_mode = part_file_mode(job, source_metadata.permissions);
+    let mut destination_file = match create_local_part(&temporary_destination, part_mode).await {
         Ok(file) => Ok(file),
         Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
             if cleanup_local_temp(&temporary_destination, event_tx, job.id, None).await {
-                tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(temporary_destination.as_str())
+                create_local_part(&temporary_destination, part_mode)
                     .await
                     .map_err(local_destination_create_error)
             } else {
@@ -4169,6 +4205,7 @@ async fn local_copy_transfer(
     ensure_local_parent_directory_with_facts(facts, destination, cancel).await?;
 
     let temporary_destination = local_temporary_path(destination, job.id);
+    let part_mode = part_file_mode(job, local_source_mode(&source_metadata));
     let source_size = source_metadata.len();
     let source_mtime = source_metadata
         .modified()
@@ -4194,19 +4231,11 @@ async fn local_copy_transfer(
     let mut destination_file = if let Some(file) = resumed_file {
         file
     } else {
-        match tokio::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temporary_destination.as_str())
-            .await
-        {
+        match create_local_part(&temporary_destination, part_mode).await {
             Ok(file) => Ok(file),
             Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
                 if cleanup_local_temp(&temporary_destination, event_tx, job.id, None).await {
-                    tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(temporary_destination.as_str())
+                    create_local_part(&temporary_destination, part_mode)
                         .await
                         .map_err(local_destination_create_error)
                 } else {

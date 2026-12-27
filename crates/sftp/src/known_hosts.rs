@@ -27,8 +27,10 @@ pub enum HostKeyCheckResult {
 /// - Supports plaintext host and `[host]:port` patterns.
 /// - Supports common key types: ed25519, ecdsa, rsa.
 /// - Supports plaintext and OpenSSH `|1|` hashed hostnames.
-/// - Skips wildcards and `@cert-authority`; a matching `@revoked` entry
-///   blocks the connection through the mismatch path.
+/// - Host names compare ASCII-case-insensitively, as DNS and OpenSSH do.
+/// - Skips `@cert-authority` and wildcards in ordinary pins; a matching
+///   `@revoked` entry, including `*`/`?`/`!` patterns, blocks the connection
+///   through the mismatch path.
 pub struct KnownHostsStore {
     app_entries: Vec<Entry>,
     user_entries: Vec<Entry>,
@@ -237,9 +239,13 @@ impl KnownHostsStore {
 ///
 /// Port 22 (the SSH default) is written as a bare hostname.
 /// Non-default ports use the `[host]:port` bracketed form.
+///
+/// The host is lowercased like OpenSSH does before writing or hashing it, so
+/// retyping a pinned host in another case still finds its pin.
 pub fn host_pattern(host: &str, port: u16) -> String {
+    let host = host.to_ascii_lowercase();
     if port == 22 {
-        host.to_string()
+        host
     } else {
         format!("[{host}]:{port}")
     }
@@ -256,11 +262,20 @@ pub fn key_algorithm(key: &PublicKey) -> String {
     key.algorithm().as_str().to_string()
 }
 
-/// Check if a known_hosts entry matches a host pattern.
+/// Check if a known_hosts entry matches a host pattern built by
+/// [`host_pattern`].
 ///
+/// Wildcards only count for `@revoked` entries. Ignoring them there would let a
+/// key the user revoked everywhere (`@revoked * ...`) through, while ignoring
+/// them in an ordinary pin only costs an extra trust prompt.
 fn entry_matches_host(entry: &Entry, pattern: &str) -> bool {
     match entry.host_patterns() {
-        HostPatterns::Patterns(patterns) => patterns.iter().any(|p| p == pattern),
+        HostPatterns::Patterns(patterns) if entry.marker() == Some(&Marker::Revoked) => {
+            pattern_list_matches(patterns, pattern)
+        }
+        HostPatterns::Patterns(patterns) => patterns
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(pattern)),
         HostPatterns::HashedName { salt, hash } => {
             let Ok(mut mac) = <Hmac<Sha1> as KeyInit>::new_from_slice(salt) else {
                 return false;
@@ -269,6 +284,53 @@ fn entry_matches_host(entry: &Entry, pattern: &str) -> bool {
             mac.verify_slice(hash).is_ok()
         }
     }
+}
+
+/// OpenSSH pattern-list semantics: a matching `!pattern` rejects the host no
+/// matter what else in the list matches.
+fn pattern_list_matches(patterns: &[String], host: &str) -> bool {
+    let mut matched = false;
+    for candidate in patterns {
+        if let Some(negated) = candidate.strip_prefix('!') {
+            if wildcard_matches(negated, host) {
+                return false;
+            }
+        } else if wildcard_matches(candidate, host) {
+            matched = true;
+        }
+    }
+    matched
+}
+
+/// Match `*` (any run, including empty) and `?` (one character), ignoring ASCII
+/// case. Backtracks only to the last `*`, so a hostile pattern stays quadratic.
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let text = text.as_bytes();
+    let mut pattern_index = 0;
+    let mut text_index = 0;
+    let mut last_star: Option<(usize, usize)> = None;
+    while let Some(text_byte) = text.get(text_index) {
+        match pattern.get(pattern_index) {
+            Some(b'*') => {
+                last_star = Some((pattern_index, text_index));
+                pattern_index += 1;
+            }
+            Some(byte) if *byte == b'?' || byte.eq_ignore_ascii_case(text_byte) => {
+                pattern_index += 1;
+                text_index += 1;
+            }
+            _ => {
+                let Some((star_index, star_text_index)) = last_star else {
+                    return false;
+                };
+                last_star = Some((star_index, star_text_index + 1));
+                pattern_index = star_index + 1;
+                text_index = star_text_index + 1;
+            }
+        }
+    }
+    pattern.iter().skip(pattern_index).all(|byte| *byte == b'*')
 }
 
 /// Load a known_hosts file, skipping unparseable content with a WARN.
@@ -959,6 +1021,93 @@ mod tests {
                 store.expected_fingerprint("example.com", 22),
                 None,
                 "expected_fingerprint returned a @cert-authority key even though check() skips it"
+            );
+        }
+    }
+
+    #[test]
+    fn wildcard_revoked_entry_blocks_key_on_every_matching_host() {
+        let revoked_key = test_key(92);
+        let other_key = test_key(93);
+        // `@revoked *` is the form ssh(1) documents for a compromised key. A
+        // pin for the same key must not win over the revocation.
+        let content = format!(
+            "example.com {key}\n@revoked * {key}\n",
+            key = revoked_key.to_string()
+        );
+        let path = write_temp_known_hosts("revoked_wildcard", &content);
+        let store = KnownHostsStore::load(&path, None);
+        std::fs::remove_file(path).expect("remove wildcard-revoked known_hosts fixture");
+
+        for (host, port) in [("example.com", 22), ("unpinned.test", 2222)] {
+            assert_eq!(
+                store.check(host, port, &revoked_key),
+                HostKeyCheckResult::Mismatch,
+                "a key revoked for every host must be blocked on {host}:{port}"
+            );
+        }
+        assert_eq!(
+            store.check("unpinned.test", 22, &other_key),
+            HostKeyCheckResult::NotFound,
+            "a wildcard revocation must not block unrelated keys"
+        );
+    }
+
+    #[test]
+    fn revoked_patterns_honor_wildcards_and_negation() {
+        let revoked_key = test_key(94);
+        let content = format!(
+            "@revoked *.corp.test,!safe.corp.test,db?.test {}\n",
+            revoked_key.to_string()
+        );
+        let path = write_temp_known_hosts("revoked_patterns", &content);
+        let store = KnownHostsStore::load(&path, None);
+        std::fs::remove_file(path).expect("remove revoked-pattern known_hosts fixture");
+
+        for (host, expected) in [
+            ("web.corp.test", HostKeyCheckResult::Mismatch),
+            ("WEB.Corp.Test", HostKeyCheckResult::Mismatch),
+            ("db1.test", HostKeyCheckResult::Mismatch),
+            ("safe.corp.test", HostKeyCheckResult::NotFound),
+            ("db12.test", HostKeyCheckResult::NotFound),
+            ("corp.test", HostKeyCheckResult::NotFound),
+        ] {
+            assert_eq!(store.check(host, 22, &revoked_key), expected, "{host}");
+        }
+    }
+
+    #[test]
+    fn host_lookup_ignores_ascii_case_for_plain_and_hashed_pins() {
+        let pinned_key = test_key(95);
+        let attacker_key = test_key(96);
+        let content = format!("Example.com {}\n", pinned_key.to_string());
+        let path = write_temp_known_hosts("host_case", &content);
+        let mut store = KnownHostsStore::load(&path, None);
+        std::fs::remove_file(path).expect("remove host-case known_hosts fixture");
+        // OpenSSH lowercases the host before hashing it.
+        let hashed: Entry = format!(
+            "{} {}",
+            hashed_pattern("[hashed.test]:2222").to_string(),
+            pinned_key.to_string()
+        )
+        .parse()
+        .expect("parse hashed known_hosts entry");
+        store.user_entries.push(hashed);
+
+        for (host, port) in [
+            ("EXAMPLE.com", 22),
+            ("example.com", 22),
+            ("Hashed.Test", 2222),
+        ] {
+            assert_eq!(
+                store.check(host, port, &pinned_key),
+                HostKeyCheckResult::Match,
+                "{host}:{port}"
+            );
+            assert_eq!(
+                store.check(host, port, &attacker_key),
+                HostKeyCheckResult::Mismatch,
+                "retyping {host}:{port} in another case must not downgrade a mismatch to a trust prompt"
             );
         }
     }

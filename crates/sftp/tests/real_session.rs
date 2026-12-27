@@ -1150,6 +1150,113 @@ async fn upload_preserves_requested_permissions_and_mtime() {
     shutdown_transfer_runtime(controller);
 }
 
+/// The part file holds the real content for the whole transfer, so a private
+/// source must not be readable by other accounts until the final chmod.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn private_source_is_never_exposed_through_its_part_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(server) = SshTestServer::spawn() else {
+        return;
+    };
+    let (controller, mut events) = connected_transfer_runtime(&server).await;
+    // Slow enough that the part file is still being written when it is checked.
+    controller
+        .client()
+        .try_send(AppCommand::SetTransferBandwidthLimits(
+            macsftp_core::TransferBandwidthLimits {
+                upload_bytes_per_sec: Some(256 * 1024),
+                download_bytes_per_sec: Some(256 * 1024),
+            },
+        ))
+        .expect("limit transfer bandwidth");
+    let payload = vec![0x42_u8; 384 * 1024];
+
+    for direction in [
+        TransferDirection::Upload,
+        TransferDirection::Download,
+        TransferDirection::RemoteTransfer,
+    ] {
+        let source = server
+            .fixture_dir
+            .join(format!("private-source-{direction:?}.bin"));
+        let destination = server
+            .fixture_dir
+            .join(format!("private-destination-{direction:?}.bin"));
+        std::fs::write(&source, &payload).expect("write private source");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))
+            .expect("make source private");
+        let (source_endpoint, destination_endpoint) = match direction {
+            TransferDirection::Upload => (local_endpoint(&source), remote_endpoint(&destination)),
+            TransferDirection::Download => (remote_endpoint(&source), local_endpoint(&destination)),
+            _ => (remote_endpoint(&source), remote_endpoint(&destination)),
+        };
+        let destination_remote = (direction == TransferDirection::RemoteTransfer).then_some(
+            macsftp_core::RemoteTransferTarget {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(1),
+                connection_key: None,
+            },
+        );
+        controller
+            .client()
+            .try_send(AppCommand::StartTransfer(StartTransferCommand {
+                tab_id: TAB,
+                session_epoch: EPOCH,
+                profile_id: ProfileId(1),
+                remote_connection_key: None,
+                destination_remote,
+                direction,
+                sources: vec![source_endpoint],
+                destination: destination_endpoint,
+                metadata_policy: macsftp_core::MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::default(),
+                exclude_patterns: Vec::new(),
+            }))
+            .expect("start private transfer");
+
+        let mut part_mode = None;
+        loop {
+            match next_runtime_event(&mut events, "private transfer event").await {
+                AppEvent::ResidualTempCreated(record) => {
+                    let metadata = std::fs::metadata(&record.path)
+                        .expect("part file must still exist while the transfer is throttled");
+                    part_mode = Some(metadata.permissions().mode() & 0o777);
+                }
+                AppEvent::TransferCompleted { .. } => break,
+                AppEvent::TransferFailed(failure) => {
+                    panic!("{direction:?} must succeed: {:?}", failure.error)
+                }
+                AppEvent::TransferPlanFailed { error, .. } => {
+                    panic!("{direction:?} planning must succeed: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            part_mode,
+            Some(0o600),
+            "{direction:?} part file must be as private as its source"
+        );
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .expect("read destination metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read(&destination).expect("read destination"),
+            payload
+        );
+    }
+
+    shutdown_transfer_runtime(controller);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn single_file_symlinks_are_copied_without_dereferencing() {

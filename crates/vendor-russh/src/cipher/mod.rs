@@ -314,6 +314,13 @@ pub(crate) async fn read<R: AsyncRead + Unpin>(
                 return Err(Error::PacketSize(len));
             }
 
+            // A packet can never be shorter than the block already read to
+            // learn its length; accepting one would panic on the
+            // `buffer.buffer[l..]` slice below.
+            if len + PACKET_LENGTH_LEN < cipher.packet_length_to_read_for_block_length() {
+                return Err(Error::PacketSize(len));
+            }
+
             buffer.len = len + cipher.tag_len();
             trace!("reading, clear len = {:?}", buffer.len);
         }
@@ -369,3 +376,58 @@ pub(crate) const MAXIMUM_DECOMPRESSED_PACKET_LEN: usize = MAXIMUM_PACKET_LEN;
 
 #[cfg(feature = "_bench")]
 pub mod benchmark;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads a 16-byte block to learn the length, like the AES-CTR ciphers, and
+    /// reports whatever length the peer chose.
+    struct BlockLengthKey {
+        packet_length: u32,
+    }
+
+    impl OpeningKey for BlockLengthKey {
+        fn packet_length_to_read_for_block_length(&self) -> usize {
+            16
+        }
+
+        fn decrypt_packet_length(&self, _: u32, _: &[u8]) -> [u8; 4] {
+            self.packet_length.to_be_bytes()
+        }
+
+        fn tag_len(&self) -> usize {
+            0
+        }
+
+        fn open<'a>(&mut self, _: u32, packet: &'a mut [u8]) -> Result<&'a [u8], Error> {
+            Ok(&packet[PACKET_LENGTH_LEN..])
+        }
+    }
+
+    #[tokio::test]
+    async fn packet_shorter_than_its_first_block_is_an_error() {
+        for packet_length in [0, 11] {
+            let mut stream: &[u8] = &[0; 64];
+            let result = read(
+                &mut stream,
+                &mut SSHBuffer::new(),
+                &mut BlockLengthKey { packet_length },
+            )
+            .await;
+            assert!(
+                matches!(result, Err(Error::PacketSize(length)) if length == packet_length as usize),
+                "{packet_length}: {result:?}"
+            );
+        }
+
+        let mut stream: &[u8] = &[0; 64];
+        read(
+            &mut stream,
+            &mut SSHBuffer::new(),
+            &mut BlockLengthKey { packet_length: 12 },
+        )
+        .await
+        .expect("a packet that fills exactly one block is valid");
+    }
+}

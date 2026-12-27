@@ -502,6 +502,62 @@ pub fn is_executable_file(path: &LocalPath) -> bool {
     }
 }
 
+/// Extensions macOS launches, mounts, installs or unpacks on open even though
+/// the file has no execute bit. Archives and disk images are listed because the
+/// attribute propagates to what they contain.
+const LAUNCHABLE_EXTENSIONS: &[&str] = &[
+    "7z",
+    "applescript",
+    "bz2",
+    "cdr",
+    "command",
+    "configprofile",
+    "dmg",
+    "fileloc",
+    "gz",
+    "inetloc",
+    "iso",
+    "jar",
+    "jnlp",
+    "mobileconfig",
+    "mpkg",
+    "pkg",
+    "rar",
+    "scpt",
+    "scptd",
+    "sparsebundle",
+    "sparseimage",
+    "tar",
+    "tbz",
+    "terminal",
+    "tgz",
+    "tool",
+    "txz",
+    "url",
+    "webloc",
+    "xip",
+    "xz",
+    "zip",
+];
+
+/// Whether `path` is a regular file or bundle whose type alone makes opening it
+/// launch something.
+fn has_launchable_extension(path: &LocalPath) -> bool {
+    let std_path = std::path::Path::new(path.as_str());
+    let is_symlink = std::fs::symlink_metadata(std_path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(true);
+    !is_symlink
+        && std_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                LAUNCHABLE_EXTENSIONS
+                    .iter()
+                    .any(|launchable| extension.eq_ignore_ascii_case(launchable))
+            })
+}
+
 /// Mark a downloaded executable so LaunchServices asks before running it.
 ///
 /// An SFTP download preserves the remote permission bits, so a file the
@@ -511,7 +567,8 @@ pub fn is_executable_file(path: &LocalPath) -> bool {
 /// from somewhere else": it makes the first launch go through a confirmation
 /// instead of executing silently.
 ///
-/// Only executables are marked. A document has nothing to launch, so
+/// Files that launch without an execute bit (see [`LAUNCHABLE_EXTENSIONS`]) are
+/// marked too. Everything else is not: a document has nothing to launch, so
 /// quarantining it would put a "downloaded from the internet" prompt in front
 /// of every PDF for no safety gain. Files that already carry the attribute are
 /// left alone, so a file the user has already confirmed is not asked about
@@ -519,7 +576,7 @@ pub fn is_executable_file(path: &LocalPath) -> bool {
 ///
 /// Returns whether the attribute was written.
 pub fn quarantine_executable_download(path: &LocalPath) -> std::io::Result<bool> {
-    if !is_executable_file(path) {
+    if !is_executable_file(path) && !has_launchable_extension(path) {
         return Ok(false);
     }
     // `xattr` parses its trailing argument as a path, so hand it a canonical
@@ -2053,6 +2110,33 @@ mod tests {
             status.status.success(),
             "the attribute landed on the intended file"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// None of these needs an execute bit to run something once opened, so the
+    /// mode alone is not enough to decide.
+    #[test]
+    fn a_launchable_download_without_an_execute_bit_is_quarantined() {
+        let (dir, base) = quarantine_fixture("launchable");
+        for name in [
+            "setup.terminal",
+            "installer.PKG",
+            "image.dmg",
+            "bundle.zip",
+            "source.tar.gz",
+            "link.fileloc",
+            "script.scpt",
+            "tool.jar",
+        ] {
+            let file = base.join(name);
+            std::fs::write(file.as_str(), b"payload").expect("write launchable file");
+            std::fs::set_permissions(file.as_str(), std::fs::Permissions::from_mode(0o644))
+                .expect("clear execute bits");
+            assert!(
+                quarantine_executable_download(&file).expect("mark the download"),
+                "{name} must be quarantined"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

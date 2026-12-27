@@ -478,6 +478,10 @@ pub(crate) fn encode_mpint<W: Writer>(s: &[u8], w: &mut W) -> Result<(), Error> 
     while i < s.len() && s[i] == 0 {
         i += 1
     }
+    if i == s.len() {
+        0u32.encode(w)?;
+        return Ok(());
+    }
     // If the first non-zero is >= 128, write its length (u32, BE), followed by 0.
     if s[i] & 0x80 != 0 {
         ((s.len() - i + 1) as u32).encode(w)?;
@@ -487,4 +491,17 @@ pub(crate) fn encode_mpint<W: Writer>(s: &[u8], w: &mut W) -> Result<(), Error> 
     }
     w.write(&s[i..])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_mpint;
+
+    /// RFC 4251 section 5: zero is a zero-length string.
+    #[test]
+    fn encode_mpint_accepts_an_all_zero_secret() {
+        let mut encoded = Vec::new();
+        encode_mpint(&[0; 32], &mut encoded).unwrap();
+        assert_eq!(encoded, [0, 0, 0, 0]);
+    }
 }

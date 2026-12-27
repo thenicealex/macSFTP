@@ -288,6 +288,7 @@ impl<S: AgentStream + Unpin> AgentClient<S> {
                 // Certificate algorithms end with "-cert-v01@openssh.com".
                 // This avoids parsing the blob twice for regular keys.
                 let identity = if Self::is_certificate_blob(&key_blob) {
+                    key::check_certificate_nesting(&key_blob)?;
                     match Certificate::decode(&mut key_blob.as_ref()) {
                         Ok(cert) => AgentIdentity::Certificate { certificate: cert, comment },
                         Err(_) => {

@@ -4439,6 +4439,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_copy_part_file_is_as_private_as_its_source() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = unique_local_copy_dir("private-part");
+        let source = root.join("private.bin");
+        let destination = root.join("copy.bin");
+        // Sparse and large, so the copy is still running when the part file is
+        // checked.
+        std::fs::File::create(&source)
+            .and_then(|file| file.set_len(256 * 1024 * 1024))
+            .expect("create sparse source");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600))
+            .expect("make source private");
+
+        let (req_tx, event_rx, handle) = spawn_offline_transfer_manager();
+        req_tx
+            .send_async(TransferManagerRequest::Start(Box::new(local_copy_command(
+                vec![source],
+                destination.clone(),
+                ConflictPolicy::Ask,
+            ))))
+            .await
+            .expect("send start");
+
+        let part_mode = loop {
+            let event =
+                tokio::time::timeout(std::time::Duration::from_secs(10), event_rx.recv_async())
+                    .await
+                    .expect("local copy must report its part file")
+                    .expect("event channel must stay open");
+            if let AppEvent::ResidualTempCreated(record) = event {
+                break std::fs::metadata(&record.path)
+                    .expect("part file must exist while copying")
+                    .permissions()
+                    .mode()
+                    & 0o777;
+            }
+        };
+        let events = collect_until_terminal(&event_rx, 1).await;
+        drop(req_tx);
+        handle.await.expect("transfer manager must stop cleanly");
+
+        assert_eq!(part_mode, 0o600);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, AppEvent::TransferCompleted { .. })),
+            "expected TransferCompleted, got {events:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .expect("read destination metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(&root).expect("remove local copy test dir");
+    }
+
     #[tokio::test]
     async fn local_copy_nested_directory_and_symlink_not_dereferenced() {
         let root = unique_local_copy_dir("nested-dir");

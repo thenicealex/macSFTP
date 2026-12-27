@@ -1939,6 +1939,217 @@ mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct RecordingHandler {
+        callbacks: Vec<&'static str>,
+    }
+
+    impl Handler for RecordingHandler {
+        type Error = crate::Error;
+
+        async fn data(
+            &mut self,
+            _: ChannelId,
+            _: &[u8],
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.callbacks.push("data");
+            Ok(())
+        }
+
+        async fn extended_data(
+            &mut self,
+            _: ChannelId,
+            _: u32,
+            _: &[u8],
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.callbacks.push("extended_data");
+            Ok(())
+        }
+
+        async fn exit_status(
+            &mut self,
+            _: ChannelId,
+            _: u32,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.callbacks.push("exit_status");
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            _: ChannelId,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.callbacks.push("eof");
+            Ok(())
+        }
+
+        async fn channel_success(
+            &mut self,
+            _: ChannelId,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.callbacks.push("success");
+            Ok(())
+        }
+
+        async fn channel_failure(
+            &mut self,
+            _: ChannelId,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.callbacks.push("failure");
+            Ok(())
+        }
+
+        async fn channel_close(
+            &mut self,
+            _: ChannelId,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.callbacks.push("close");
+            Ok(())
+        }
+
+        async fn channel_open_failure(
+            &mut self,
+            _: ChannelId,
+            _: ChannelOpenFailure,
+            _: &str,
+            _: &str,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            self.callbacks.push("open_failure");
+            Ok(())
+        }
+    }
+
+    /// One of each message a server may send on an open channel, `CLOSE` last.
+    fn established_channel_packets(id: ChannelId) -> Vec<Vec<u8>> {
+        let packet = |message: u8, write_body: &dyn Fn(&mut Vec<u8>)| {
+            let mut packet = vec![message];
+            id.encode(&mut packet).unwrap();
+            write_body(&mut packet);
+            packet
+        };
+        vec![
+            packet(msg::CHANNEL_DATA, &|body| "x".encode(body).unwrap()),
+            packet(msg::CHANNEL_EXTENDED_DATA, &|body| {
+                1u32.encode(body).unwrap();
+                "x".encode(body).unwrap();
+            }),
+            packet(msg::CHANNEL_REQUEST, &|body| {
+                "exit-status".encode(body).unwrap();
+                0u8.encode(body).unwrap();
+                0u32.encode(body).unwrap();
+            }),
+            packet(msg::CHANNEL_SUCCESS, &|_| {}),
+            packet(msg::CHANNEL_FAILURE, &|_| {}),
+            packet(msg::CHANNEL_EOF, &|_| {}),
+            packet(msg::CHANNEL_CLOSE, &|_| {}),
+        ]
+    }
+
+    fn open_failure_packet(id: ChannelId) -> Vec<u8> {
+        let mut packet = vec![msg::CHANNEL_OPEN_FAILURE];
+        id.encode(&mut packet).unwrap();
+        1u32.encode(&mut packet).unwrap();
+        "refused".encode(&mut packet).unwrap();
+        "".encode(&mut packet).unwrap();
+        packet
+    }
+
+    #[cfg(feature = "flate2")]
+    fn open_unconfirmed_channel(session: &mut Session) -> ChannelId {
+        let encrypted = session.common.encrypted.as_mut().unwrap();
+        encrypted.new_channel(1024, 1024)
+    }
+
+    // RUSTSEC-2026-0492
+    #[cfg(feature = "flate2")]
+    #[tokio::test]
+    async fn messages_for_channels_that_are_not_open_never_reach_the_handler() {
+        let mut session = authenticated_session();
+        let unconfirmed = open_unconfirmed_channel(&mut session);
+        let unknown = ChannelId(4242);
+        let mut handler = RecordingHandler::default();
+
+        for id in [unconfirmed, unknown] {
+            for packet in established_channel_packets(id) {
+                session.process_packet(&mut handler, &packet).await.unwrap();
+            }
+        }
+        session
+            .process_packet(&mut handler, &open_failure_packet(unknown))
+            .await
+            .unwrap();
+        assert!(handler.callbacks.is_empty(), "{:?}", handler.callbacks);
+
+        let encrypted = session.common.encrypted.as_ref().unwrap();
+        assert!(
+            encrypted.channels.contains_key(&unconfirmed),
+            "a premature CLOSE must not cancel an open in progress"
+        );
+        session
+            .process_packet(&mut handler, &open_failure_packet(unconfirmed))
+            .await
+            .unwrap();
+        assert_eq!(handler.callbacks, ["open_failure"]);
+    }
+
+    #[cfg(feature = "flate2")]
+    #[tokio::test]
+    async fn messages_for_an_open_channel_reach_the_handler() {
+        let mut session = authenticated_session();
+        let id = open_unconfirmed_channel(&mut session);
+        let encrypted = session.common.encrypted.as_mut().unwrap();
+        encrypted.channels.get_mut(&id).unwrap().confirmed = true;
+        let mut handler = RecordingHandler::default();
+
+        for packet in established_channel_packets(id) {
+            session.process_packet(&mut handler, &packet).await.unwrap();
+        }
+        assert_eq!(
+            handler.callbacks,
+            [
+                "data",
+                "extended_data",
+                "exit_status",
+                "success",
+                "failure",
+                "eof",
+                "close"
+            ]
+        );
+    }
+
+    /// Closing locally drops the protocol state first, so the server's answering
+    /// `CLOSE` is for a channel that no longer counts as established.
+    #[cfg(feature = "flate2")]
+    #[tokio::test]
+    async fn close_reply_still_releases_a_locally_closed_channel() {
+        let mut session = authenticated_session();
+        let id = open_unconfirmed_channel(&mut session);
+        let encrypted = session.common.encrypted.as_mut().unwrap();
+        encrypted.channels.get_mut(&id).unwrap().confirmed = true;
+        let (sender, mut receiver) = channel(4);
+        session.channels.insert(id, ChannelRef::new(sender));
+
+        session.close(id).unwrap();
+        let mut packet = vec![msg::CHANNEL_CLOSE];
+        id.encode(&mut packet).unwrap();
+        session
+            .process_packet(&mut RecordingHandler::default(), &packet)
+            .await
+            .unwrap();
+
+        assert!(matches!(receiver.try_recv(), Ok(ChannelMsg::Close)));
+        assert!(!session.channels.contains_key(&id));
+    }
+
     #[cfg(feature = "flate2")]
     fn compressed_debug_payload(payload_len: usize) -> Vec<u8> {
         let mut payload = vec![b'A'; payload_len];

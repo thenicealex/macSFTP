@@ -632,7 +632,7 @@ pub(crate) fn dispatch_event(event: AppEvent, cx: &mut App) {
 /// through a browser. Setting the attribute makes the first launch go through a
 /// confirmation instead of executing silently.
 ///
-/// Only executables are marked (see `quarantine_executable_download`), and the
+/// Only launchable files are marked (see `quarantine_executable_download`), and the
 /// work runs on the background executor: it is a `stat` plus at most two small
 /// process spawns, none of which belongs on the UI thread.
 fn quarantine_completed_download(event: &TransferEvent, cx: &mut App) {
