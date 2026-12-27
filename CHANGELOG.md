@@ -7,6 +7,8 @@ change, patch = bug fixes; see `docs/release-process.md`).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-27
+
 ### Security
 
 - **SSH Protocol Hardening**: a malicious server, or an attacker on the network path, could crash the app before authentication with a deeply nested host-key certificate, or break the connection task with malformed Curve25519 points or packet lengths. These are now rejected as protocol errors. Messages for channels that are not open are ignored (RUSTSEC-2026-0492), and `curve25519-dalek` is upgraded to 5.1.0 (RUSTSEC-2026-0620).

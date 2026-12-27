@@ -72,7 +72,7 @@ macSFTP는 아직 프리릴리스 단계입니다. 로컬 사용을 위한 서�
 
 ## 서버에 연결
 
-새 창은 기본적으로 왼쪽 창에 로컬 폴더, 오른쪽 창에 빈 런처를 엽니다. 어느 창에서나 서버에 연결할 수 있습니다. `⌘T`(또는 탭 막대의 `+`)로 포커스된 창에 새 탭을 추가한 뒤 **Connect…**(또는 **Recent Connections** / **Saved Connections**)를 선택해 서버, 포트, 사용자 이름, 로그인 방법을 입력하거나 **Import from SSH Config**로 `~/.ssh/config`에서 미리 채웁니다. **Enter Details**를 선택하면 연결은 일회성으로 유지됩니다. 저장된 프로필이 되지 않고 자격 증명도 저장되지 않지만, 해당 엔드포인트는 Recent Connections에 표시됩니다. 프로필로 저장하려면 저장된 프로필을 선택하거나 **Manage Connections…**를 여세요. 프로필은 **Settings → Saved Connections**에서 만들고 편집합니다.
+새 창은 기본적으로 왼쪽 창에 로컬 폴더, 오른쪽 창에 빈 런처를 엽니다. 어느 창에서나 서버에 연결할 수 있습니다. `⌘T`(또는 탭 막대의 `+`)로 포커스된 창에 새 탭을 추가한 뒤 **Connect…**(또는 **Recent Connections** / **Servers**)를 선택해 서버, 포트, 사용자 이름, 로그인 방법을 입력하거나 **Import from SSH Config**로 `~/.ssh/config`에서 미리 채웁니다. **Enter Details**를 선택하면 연결은 일회성으로 유지됩니다. 저장된 프로필이 되지 않고 자격 증명도 저장되지 않지만, 해당 엔드포인트는 Recent Connections에 표시됩니다. 프로필로 저장하려면 저장된 프로필을 선택하거나 **Manage Servers…**를 여세요. 프로필은 **Settings → Servers**에서 만들고 편집합니다.
 
 연결에 성공하면 빈 런처와 미연결 창의 **Recent Connections** 목록에 최대 6개까지 기록됩니다. 표시 이름, `user@host:port`, 마지막 원격 폴더가 함께 표시됩니다. 저장된 프로필에 사용할 수 있는 자격 증명이 남아 있으면 선택 즉시 재연결하고, 그렇지 않으면 입력이 채워진 연결 폼이 열립니다.
 

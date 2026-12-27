@@ -72,7 +72,7 @@ macSFTP 仍处于预发布阶段。它可以构建未签名的应用包供本地
 
 ## 连接服务器
 
-新窗口默认左栏打开本地目录，右栏打开空标签页启动器，任意一栏都可以连接服务器。按 `⌘T`（或点击标签栏的 `+`）在当前聚焦栏新建空标签页，点击 **Connect…**（或直接选择 **Recent Connections** / **Saved Connections**），填写服务器、端口、用户名与登录方式，或点击 **Import from SSH Config** 从 `~/.ssh/config` 预填。选择 **Enter Details** 时，连接保持临时状态：不会保存为配置，也不会保存凭据，但该端点会出现在 Recent Connections 中。若要将其保存为配置，请选择已有配置或打开 **Manage Connections…**；连接配置在 **Settings → Saved Connections** 中创建和编辑。
+新窗口默认左栏打开本地目录，右栏打开空标签页启动器，任意一栏都可以连接服务器。按 `⌘T`（或点击标签栏的 `+`）在当前聚焦栏新建空标签页，点击 **Connect…**（或直接选择 **Recent Connections** / **Servers**），填写服务器、端口、用户名与登录方式，或点击 **Import from SSH Config** 从 `~/.ssh/config` 预填。选择 **Enter Details** 时，连接保持临时状态：不会保存为配置，也不会保存凭据，但该端点会出现在 Recent Connections 中。若要将其保存为配置，请选择已有配置或打开 **Manage Servers…**；连接配置在 **Settings → Servers** 中创建和编辑。
 
 成功连接后会记录在空启动器与未连接面板的 **Recent Connections** 列表中（最多 6 条），包含显示名称、`user@host:port` 与上次的远端目录。若对应的已保存配置仍有可用凭据，选择后会直接重连；否则会打开已预填的 Connect 表单。
 

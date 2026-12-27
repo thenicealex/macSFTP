@@ -55,7 +55,7 @@ commands and events and must never retain GPUI contexts or entities.
 
 Keep these current ownership rules intact:
 
-- **Settings → Saved Connections** is the only product UI that creates, updates,
+- **Settings → Servers** is the only product UI that creates, updates,
   or deletes profiles. The Connect dialog only selects a profile or creates a
   temporary connection.
 - `ProfileStore::save_request` is the only public profile-save API. Do not add
