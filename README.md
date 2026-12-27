@@ -84,7 +84,7 @@ Requires Rust (see `rust-toolchain.toml`) and Xcode Command Line Tools.
 A fresh window opens with a local folder on the left and an empty launcher on the right. Either pane can connect to a server:
 
 1. Press `⌘T` (or click `+`) to open a new tab in the focused pane.
-2. Click **Connect…** in the launcher — or choose from **Recent Connections** or **Saved Connections**.
+2. Click **Connect…** in the launcher — or choose from **Recent Connections** or **Servers**.
 3. Enter server details — or click **Import from SSH Config** to prefill from `~/.ssh/config`.
 4. Choose a sign-in method and connect.
 

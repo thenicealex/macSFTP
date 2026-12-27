@@ -57,9 +57,11 @@ patched version or commit is available.
 - A download preserves the source permission bits, so a file the server marks
   executable lands on disk executable. Opening such a file hands it to
   LaunchServices, which runs `.command`-shaped content outright. Every
-  completed download is therefore checked, and executables get the
-  `com.apple.quarantine` attribute so the first launch goes through the macOS
-  confirmation instead of executing silently. Documents are left unmarked: they
+  completed download is therefore checked. Executables, app-style bundles, and
+  types that launch, mount, install, or unpack without an execute bit (such as
+  `.terminal`, `.fileloc`, `.pkg`, `.dmg`, and `.zip`) get the
+  `com.apple.quarantine` attribute so the first open goes through the macOS
+  confirmation instead of running silently. Documents are left unmarked: they
   have nothing to launch, and remote-edit temp copies are excluded because the
   editor flow opens them and they are not reachable from a pane. The attribute
   call receives a canonical absolute path, so no part of a path can be read as
