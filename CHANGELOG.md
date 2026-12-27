@@ -7,6 +7,10 @@ change, patch = bug fixes; see `docs/release-process.md`).
 
 ## [Unreleased]
 
+### Changed
+
+- **russh 0.67.1**: upgraded the vendored SSH library from 0.62.2. RSA-SHA2 host-key verification still uses the local AWS-LC path, so the RustCrypto RSA private-key feature stays disabled. Rekeys now reject a changed server host key by default.
+
 ## [0.10.1] - 2026-12-27
 
 ### Security

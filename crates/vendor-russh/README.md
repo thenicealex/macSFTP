@@ -1,132 +1,211 @@
 # Russh
 
-[![Rust](https://github.com/warp-tech/russh/actions/workflows/rust.yml/badge.svg)](https://github.com/warp-tech/russh/actions/workflows/rust.yml)  <!-- ALL-CONTRIBUTORS-BADGE:START - Do not remove or modify this section -->
-[![All Contributors](https://img.shields.io/badge/all_contributors-85-orange.svg?style=flat-square)](#contributors-)
-<!-- ALL-CONTRIBUTORS-BADGE:END -->
+[![Crate](https://img.shields.io/crates/v/russh.svg)](https://crates.io/crates/russh) 
+[![Docs](https://docs.rs/russh/badge.svg)](https://docs.rs/russh)
 
-Low-level Tokio SSH2 client and server implementation.
+A low-level, `async` SSH 2.0 client and server library for Rust / Tokio.
 
-> **Crypto backends:** enable at least one of the `aws-lc-rs` or `ring` features. `russh` fails to compile when both are disabled because a crypto backend is required.
+Russh gives you direct access to the SSH protocol: channels, authentication, key exchange, port and socket forwarding.  It is written in safe Rust, uses async traits, and supports a broad range of algorithms for wide scale interoperability with real-world servers and clients.
 
-Examples: [simple client](russh/examples/client_exec_simple.rs), [interactive PTY client](russh/examples/client_exec_interactive.rs), [server](russh/examples/echoserver.rs), [SFTP client](russh/examples/sftp_client.rs), [SFTP server](russh/examples/sftp_server.rs).
+- **Async-native** - integrates directly with Tokio,  `AsyncRead`/`AsyncWrite` channels
+- **Broad interoperability** - safe algorithms by default, with opt-in support for legacy ones
+- **Safety-focused** - panics, `unwrap`/`expect` and unchecked indexing are denied by default
 
-This is a fork of [Thrussh](https://nest.pijul.com/pijul/thrussh) by Pierre-Étienne Meunier.
+## Getting started
 
-> ✨ = added in Russh
+Add russh to your `Cargo.toml`, choosing a crypto backend feature (see below):
 
-* [More panic safety](https://github.com/warp-tech/russh#safety) ✨
-* async traits ✨
-* `direct-tcpip` (local port forwarding)
-* `forward-tcpip` (remote port forwarding) ✨
-* `direct-streamlocal` (local UNIX socket forwarding, client only) ✨
-* `forward-streamlocal` (remote UNIX socket forwarding) ✨
-* Ciphers:
-  * `chacha20-poly1305@openssh.com`
-  * `aes128-gcm@openssh.com` ✨
-  * `aes256-gcm@openssh.com` ✨
-  * `aes256-ctr` ✨
-  * `aes192-ctr` ✨
-  * `aes128-ctr` ✨
-  * `aes256-cbc` ✨
-  * `aes192-cbc` ✨
-  * `aes128-cbc` ✨
-  * `3des-cbc` ✨
-* Key exchanges:
-  * `curve25519-sha256@libssh.org`
-  * `diffie-hellman-group-sha1` (GEX) ✨
-  * `diffie-hellman-group1-sha1` ✨
-  * `diffie-hellman-group14-sha1` ✨
-  * `diffie-hellman-group-sha256` (GEX) ✨
-  * `diffie-hellman-group14-sha256` ✨
-  * `diffie-hellman-group16-sha512` ✨
-  * `ecdh-sha2-nistp256` ✨
-  * `ecdh-sha2-nistp384` ✨
-  * `ecdh-sha2-nistp521` ✨
-* MACs:
-  * `hmac-sha1` ✨
-  * `hmac-sha2-256` ✨
-  * `hmac-sha2-512` ✨
-  * `hmac-sha1-etm@openssh.com` ✨
-  * `hmac-sha2-256-etm@openssh.com` ✨
-  * `hmac-sha2-512-etm@openssh.com` ✨
-* Host keys and public key auth:
-  * `ssh-ed25519`
-  * `rsa-sha2-256`
-  * `rsa-sha2-512`
-  * `ssh-rsa` ✨
-  * `ecdsa-sha2-nistp256` ✨
-  * `ecdsa-sha2-nistp384` ✨
-  * `ecdsa-sha2-nistp521` ✨
-* Authentication methods:
-  * `password`
-  * `publickey`
-  * `keyboard-interactive`
-  * `none`
-  * OpenSSH certificates ✨
-* Dependency updates
-* OpenSSH keepalive request handling ✨
-* OpenSSH agent forwarding channels ✨
-* OpenSSH `server-sig-algs` extension ✨
-* PPK key format ✨
-* Pageant support ✨
-* `AsyncRead`/`AsyncWrite`-able channels ✨
+```toml
+[dependencies]
+russh = { version = "0.63", features = ["aws-lc-rs"] }
+tokio = { version = "1", features = ["full"] }
+```
+
+Then have a look at the examples:
+
+- [simple client](russh/examples/client_exec_simple.rs)
+- [interactive PTY client](russh/examples/client_exec_interactive.rs)
+- [server](russh/examples/echoserver.rs)
+- [SFTP client](russh/examples/sftp_client.rs)
+- [SFTP server](russh/examples/sftp_server.rs)
+
+API documentation is on [docs.rs](https://docs.rs/russh)
+
+## Crypto backends
+
+Russh requires exactly one crypto backend. Enable the `aws-lc-rs` or `ring` crate feature.
+
+```toml
+# aws-lc-rs (default in most setups)
+russh = { version = "0.63", features = ["aws-lc-rs"] }
+
+# or ring (minimal Ed25519 + Curve25519 + ChaCha20-Poly1305 profile)
+russh = { version = "0.63", default-features = false, features = ["ring"] }
+```
+
+## Supported algorithms
+
+Russh aims for broad interoperability, so it supports both algorithms currently considered safe and a set of older ones that allow connections to older switches etc. Legacy algorithms are opt in.
+
+### Key exchange
+
+* Tagged with the corresponding crate feature 
+
+**Recommended**
+
+- `mlkem768x25519-sha256` (post-quantum hybrid) - `kex-mlkem`
+- `mlkem768nistp256-sha256`, `mlkem1024nistp384-sha384` (post-quantum hybrid, RFC 10042, opt in) - `kex-mlkem-nistp`
+- `sntrup761x25519-sha512`, `sntrup761x25519-sha512@openssh.com` (post-quantum hybrid) - `kex-sntrup`, off by default
+- `curve25519-sha256`, `curve25519-sha256@libssh.org`
+- `diffie-hellman-group-exchange-sha256` (GEX) - `kex-dh`
+- `diffie-hellman-group18-sha512`, `diffie-hellman-group17-sha512`, `diffie-hellman-group16-sha512`, `diffie-hellman-group15-sha512` - `kex-dh`
+- `diffie-hellman-group14-sha256` - `kex-dh`
+- OpenSSH strict key exchange (Terrapin mitigation)
+- Extension negotiation (`ext-info-c`, `ext-info-s`, RFC 8308)
+- Programmatic group choice support for DH-GEX
+
+**Legacy**
+
+- `ecdh-sha2-nistp256`, `ecdh-sha2-nistp384`, `ecdh-sha2-nistp521` - `kex-ecdh`
+- `diffie-hellman-group14-sha1` - `kex-dh` + `hash-sha1`
+- `diffie-hellman-group1-sha1` - `kex-dh` + `hash-sha1`
+- `diffie-hellman-group-exchange-sha1` (GEX) - `kex-dh` + `hash-sha1`
+
+### Ciphers
+
+**Recommended**
+
+- `chacha20-poly1305@openssh.com`
+- `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com` - `cipher-aes-gcm`
+- `aes256-ctr`, `aes192-ctr`, `aes128-ctr` - `cipher-aes-ctr`
+
+**Legacy**
+
+- `aes256-cbc`, `aes192-cbc`, `aes128-cbc` - `cipher-aes-cbc`
+- `3des-cbc` - `cipher-3des` (also enables `cipher-aes-cbc`), off by default
+
+### MACs
+
+* Only compiled with `cipher-aes-ctr` or `cipher-aes-cbc` (other ciphers do not need a MAC)
+
+**Recommended**
+
+- `hmac-sha2-256-etm@openssh.com`, `hmac-sha2-512-etm@openssh.com`
+- `hmac-sha2-256`, `hmac-sha2-512`
+
+**Legacy**
+
+- `hmac-sha1-etm@openssh.com` - `hash-sha1`
+- `hmac-sha1` - `hash-sha1`
+
+### Compression
+
+- `none`
+- `zlib`, `zlib@openssh.com` - `flate2`
+
+### Host keys & public-key authentication
+
+**Recommended**
+
+- `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384` (post-quantum hybrid) - `key-mldsa`
+- `ssh-ed25519`
+- `ecdsa-sha2-nistp256`, `ecdsa-sha2-nistp384`, `ecdsa-sha2-nistp521` - `key-ecdsa`
+- `rsa-sha2-256`, `rsa-sha2-512` - `key-rsa`
+- `ssh-rsa` (SHA-1) - `key-rsa`
+- OpenSSH certificates
+
+**Legacy**
+
+- `ssh-dss` - `key-dsa`, off by default
+
+### Authentication methods
+
+- `publickey`
+- `password`
+- `keyboard-interactive`
+- `none`
+- OpenSSH certificate authentication
+
+## Features
+
+- Local port forwarding (`direct-tcpip`)
+- Remote port forwarding (`forward-tcpip`)
+- Local UNIX socket forwarding (`direct-streamlocal`, client only)
+- Remote UNIX socket forwarding (`forward-streamlocal`)
+- `AsyncRead` / `AsyncWrite`-able channels
+- OpenSSH agent forwarding channels
+- OpenSSH keepalive request handling
+- OpenSSH `server-sig-algs` extension
+- Passphrase-protected OpenSSH and PKCS#8 keys (`key-encryption`)
+- PuTTY PPK key format (`key-encryption`)
+- Hashed `known_hosts` entries (`hash-sha1`)
+- Pageant support (Windows)
 
 ## Safety
 
-* `deny(clippy::unwrap_used)`
-* `deny(clippy::expect_used)`
-* `deny(clippy::indexing_slicing)`
-* `deny(clippy::panic)`
-* Exceptions are checked manually
+Russh is built to withstand malicious/misbehaving peers. 
 
-### Panics
+- `deny(clippy::unwrap_used)`
+- `deny(clippy::expect_used)`
+- `deny(clippy::indexing_slicing)`
+- `deny(clippy::panic)`
 
-* When the Rust allocator fails to allocate memory during a CryptoVec being resized.
-* When `mlock`/`munlock` fails to protect sensitive data in memory.
+Exceptions are reviewed and justified manually.
 
 ### Unsafe code
 
-* `cryptovec` uses `unsafe` for faster copying, initialization and binding to native API.
+- `cryptovec` uses `unsafe` for faster copying, initialization, and binding to native APIs.
 
 ## Ecosystem
 
-* [russh-sftp](https://crates.io/crates/russh-sftp) - server-side and client-side SFTP subsystem support for `russh` - see `russh/examples/sftp_server.rs` or `russh/examples/sftp_client.rs`.
-* [async-ssh2-tokio](https://crates.io/crates/async-ssh2-tokio) - simple high-level API for running commands over SSH.
+- [russh-sftp](https://crates.io/crates/russh-sftp) - server-side and client-side SFTP subsystem support for `russh`; see `russh/examples/sftp_server.rs` or `russh/examples/sftp_client.rs`.
+- [async-ssh2-tokio](https://crates.io/crates/async-ssh2-tokio) - simple high-level API for running commands over SSH.
 
 ## Adopters
 
-* [HexPatch](https://github.com/Etto48/HexPatch) - A binary patcher and editor written in Rust with terminal user interface (TUI).
-  * Uses `russh::client` and `russh_sftp::client` to allow remote editing of files.
-* [kartoffels](https://github.com/Patryk27/kartoffels) - A game where you're given a potato and your job is to implement a firmware for it
-  * Uses `russh:server` to deliver the game, using `ratatui` as the rendering engine.
-* [kty](https://github.com/grampelberg/kty) - The terminal for Kubernetes.
-  * Uses `russh::server` to deliver the `ratatui` based TUI and `russh_sftp::server` to provide `scp` based file management.
-* [lapdev](https://github.com/lapce/lapdev) - Self-Hosted Remote Dev Environment
-  * Uses `russh::server` to construct a proxy into your development environment.
-* [medusa](https://github.com/evilsocket/medusa) - A fast and secure multi protocol honeypot.
-  * Uses `russh::server` to be the basis of the honeypot.
-* [rebels-in-the-sky](https://github.com/ricott1/rebels-in-the-sky) - P2P terminal game about spacepirates playing basketball across the galaxy
-  * Uses `russh::server` to deliver the game, using `ratatui` as the rendering engine.
-* [warpgate](https://github.com/warp-tech/warpgate) - Smart SSH, HTTPS and MySQL bastion that requires no additional client-side software
-  * Uses `russh::server` in addition to `russh::client` as part of the smart SSH functionality.
-* [Devolutions Gateway](https://github.com/Devolutions/devolutions-gateway/) - Establish a secure entry point for internal or external segmented networks that require authorized just-in-time (JIT) access.
-  * Uses `russh::client` for the web-based SSH client of the standalone web application.
-* [Sandhole](https://github.com/EpicEric/sandhole) - Expose HTTP/SSH/TCP services through SSH port forwarding. A reverse proxy that just works with an OpenSSH client.
-  * Uses `russh::server` for reverse forwarding connections, local forwarding tunnels, and the `ratatui` based admin interface.
-* [Motor OS](https://github.com/moturus/motor-os) -  A new Rust-based operating system for VMs.
-  * Uses `russh::server` as the base for its own [SSH Server](https://github.com/moturus/motor-os/tree/main/src/bin/russhd). 
-* [Cubic VM](https://github.com/cubic-vm/cubic) - A lightweight command-line manager for virtual machines.
-  * Uses `russh::client` and `russh_sftp::client` to access the virtual machine instances.
-* [ferrissh](https://crates.io/crates/ferrissh) - An async SSH CLI scraper library for network device automation in Rust.
-  * Uses russh::client for SSH transport, authentication, and interactive PTY sessions.
-* [Yazi](https://github.com/sxyazi/yazi) - Blazing fast terminal file manager written in Rust, based on async I/O.
-  * Uses `russh::client` to implement an async SFTP provider for remote file management.
-* [GitArena](https://github.com/mellowagain/gitarena) - Software development platform with built-in vcs, issue tracking and code review.
-  * Uses `russh::server` to allow Git operations over SSH. 
-* [Calagopus](https://github.com/calagopus/wings) - Fast, Efficient and Scalable Game hosting - built for everyone.
-  * Uses `russh::server` for efficiently implementing SSH shells and SFTP file management.
-* [Oryxis](https://github.com/wilsonglasser/oryxis) - Rust-native SSH client with an encrypted vault, P2P sync and an embedded terminal.
-  * Uses `russh::client` for connections, jump hosts, SOCKS/HTTP/command proxies and SFTP.
+- [HexPatch](https://github.com/Etto48/HexPatch) - A binary patcher and editor written in Rust with a terminal user interface (TUI).
+  - Uses `russh::client` and `russh_sftp::client` to allow remote editing of files.
+- [kartoffels](https://github.com/Patryk27/kartoffels) - A game where you're given a potato and your job is to implement a firmware for it.
+  - Uses `russh::server` to deliver the game, using `ratatui` as the rendering engine.
+- [kty](https://github.com/grampelberg/kty) - The terminal for Kubernetes.
+  - Uses `russh::server` to deliver the `ratatui` based TUI and `russh_sftp::server` to provide `scp` based file management.
+- [lapdev](https://github.com/lapce/lapdev) - Self-hosted remote dev environment.
+  - Uses `russh::server` to construct a proxy into your development environment.
+- [medusa](https://github.com/evilsocket/medusa) - A fast and secure multi-protocol honeypot.
+  - Uses `russh::server` to be the basis of the honeypot.
+- [rebels-in-the-sky](https://github.com/ricott1/rebels-in-the-sky) - P2P terminal game about space pirates playing basketball across the galaxy.
+  - Uses `russh::server` to deliver the game, using `ratatui` as the rendering engine.
+- [warpgate](https://github.com/warp-tech/warpgate) - Smart SSH, HTTPS and MySQL bastion that requires no additional client-side software.
+  - Uses `russh::server` in addition to `russh::client` as part of the smart SSH functionality.
+- [Devolutions Gateway](https://github.com/Devolutions/devolutions-gateway/) - Establish a secure entry point for internal or external segmented networks that require authorized just-in-time (JIT) access.
+  - Uses `russh::client` for the web-based SSH client of the standalone web application.
+- [Sandhole](https://github.com/EpicEric/sandhole) - Expose HTTP/SSH/TCP services through SSH port forwarding. A reverse proxy that just works with an OpenSSH client.
+  - Uses `russh::server` for reverse forwarding connections, local forwarding tunnels, and the `ratatui` based admin interface.
+- [Motor OS](https://github.com/moturus/motor-os) - A new Rust-based operating system for VMs.
+  - Uses `russh::server` as the base for its own [SSH Server](https://github.com/moturus/motor-os/tree/main/src/bin/russhd).
+- [Cubic VM](https://github.com/cubic-vm/cubic) - A lightweight command-line manager for virtual machines.
+  - Uses `russh::client` and `russh_sftp::client` to access the virtual machine instances.
+- [ferrissh](https://crates.io/crates/ferrissh) - An async SSH CLI scraper library for network device automation in Rust.
+  - Uses `russh::client` for SSH transport, authentication, and interactive PTY sessions.
+- [Yazi](https://github.com/sxyazi/yazi) - Blazing fast terminal file manager written in Rust, based on async I/O.
+  - Uses `russh::client` to implement an async SFTP provider for remote file management.
+- [GitArena](https://github.com/mellowagain/gitarena) - Software development platform with built-in VCS, issue tracking and code review.
+  - Uses `russh::server` to allow Git operations over SSH.
+- [Calagopus](https://github.com/calagopus/wings) - Fast, efficient and scalable game hosting - built for everyone.
+  - Uses `russh::server` for efficiently implementing SSH shells and SFTP file management.
+- [Oryxis](https://github.com/wilsonglasser/oryxis) - Rust-native SSH client with an encrypted vault, P2P sync and an embedded terminal.
+  - Uses `russh::client` for connections, jump hosts, SOCKS/HTTP/command proxies and SFTP.
+- [react-native-ssh](https://github.com/osuki-dev/react-native-ssh) - Native SSH client for React Native and Expo.
+  - Uses `russh::client` as the SSH transport implementation behind Nitro Modules bindings.
+- [Termalin](https://termal.in) - Cross-platform SSH client with SFTP, a database client and a built-in MCP server for AI agents (closed source).
+  - Uses `russh::client` and `russh_sftp::client` for terminals, port forwarding and file transfers in its desktop and mobile apps.
+
+## History
+
+Russh began as a fork of [Thrussh](https://nest.pijul.com/pijul/thrussh) by Pierre-Étienne Meunier, originally extended to provide the SSH backend for [Warpgate](https://github.com/warp-tech/warpgate). 
+
+It has since been substantially reworked, and is maintained independently. Russh prioritises safety-by-default and broad algorithm interoperability.
+Thanks to Pierre-Étienne and the Thrussh contributors for the original foundation.
 
 ## Contributors ✨
 
@@ -247,6 +326,19 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/d
     </tr>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://jkshin.nubimaru.com"><img src="https://avatars.githubusercontent.com/u/949915?v=4?s=100" width="100px;" alt="Jeongkyu Shin"/><br /><sub><b>Jeongkyu Shin</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=inureyes" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/PokAhonTAS911"><img src="https://avatars.githubusercontent.com/u/208599324?v=4?s=100" width="100px;" alt="PokAhonTAS911"/><br /><sub><b>PokAhonTAS911</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=PokAhonTAS911" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="http://ayamir.github.io"><img src="https://avatars.githubusercontent.com/u/61657399?v=4?s=100" width="100px;" alt="ayamir"/><br /><sub><b>ayamir</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=ayamir" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="http://l9o.dev"><img src="https://avatars.githubusercontent.com/u/112069?v=4?s=100" width="100px;" alt="Luiz Ribeiro"/><br /><sub><b>Luiz Ribeiro</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=luizribeiro" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="http://ctx.st"><img src="https://avatars.githubusercontent.com/u/259330610?v=4?s=100" width="100px;" alt="biao29"/><br /><sub><b>biao29</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=biao29" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/gvz"><img src="https://avatars.githubusercontent.com/u/3962183?v=4?s=100" width="100px;" alt="Georg von Zengen"/><br /><sub><b>Georg von Zengen</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=gvz" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/tluyben"><img src="https://avatars.githubusercontent.com/u/623448?v=4?s=100" width="100px;" alt="tluyben"/><br /><sub><b>tluyben</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=tluyben" title="Code">💻</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://harmont.dev"><img src="https://avatars.githubusercontent.com/u/15203893?v=4?s=100" width="100px;" alt="Marko Vejnovic"/><br /><sub><b>Marko Vejnovic</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=markovejnovic" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/t8y2"><img src="https://avatars.githubusercontent.com/u/77960507?v=4?s=100" width="100px;" alt="t8y2"/><br /><sub><b>t8y2</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=t8y2" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/mdevolde"><img src="https://avatars.githubusercontent.com/u/73021358?v=4?s=100" width="100px;" alt="mdevolde"/><br /><sub><b>mdevolde</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=mdevolde" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/Eric-D"><img src="https://avatars.githubusercontent.com/u/3263894?v=4?s=100" width="100px;" alt="Eric-D"/><br /><sub><b>Eric-D</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=Eric-D" title="Code">💻</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/gugahartmann"><img src="https://avatars.githubusercontent.com/u/157382509?v=4?s=100" width="100px;" alt="gugahartmann"/><br /><sub><b>gugahartmann</b></sub></a><br /><a href="https://github.com/Eugeny/russh/commits?author=gugahartmann" title="Code">💻</a></td>
     </tr>
   </tbody>
 </table>

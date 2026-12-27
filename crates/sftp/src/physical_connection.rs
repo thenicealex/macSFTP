@@ -298,8 +298,12 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_key: &russh::keys::PublicKey,
+        server_identity: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // 0.62 passed the certified host key itself. Keep checking that key
+        // material; russh still does not validate a host certificate's CA.
+        let owned_server_key = server_identity.public_key();
+        let server_key = &owned_server_key;
         if let Some(rsa_bits) = weak_rsa_host_key_bits(server_key) {
             warn!(
                 target: "macsftp_sftp::connection",
@@ -697,14 +701,13 @@ pub fn connection_error(host: &str, port: u16, error: &russh::Error) -> UserFaci
 }
 
 fn client_config() -> client::Config {
-    let mut config = client::Config {
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
-        window_size: 8 * 1024 * 1024,
-        nodelay: true,
-        channel_buffer_size: 512,
-        ..client::Config::default()
-    };
+    // russh 0.67 marks Config as non-exhaustive, so fields are set after Default.
+    let mut config = client::Config::default();
+    config.keepalive_interval = Some(Duration::from_secs(15));
+    config.keepalive_max = 3;
+    config.window_size = 8 * 1024 * 1024;
+    config.nodelay = true;
+    config.channel_buffer_size = 512;
     // The local russh patch verifies RSA-SHA2 host signatures with AWS-LC.
     // Legacy SHA-1 `ssh-rsa` remains excluded. Direct RSA client signatures
     // also use AWS-LC and never enable russh's RustCrypto `rsa` feature.
@@ -793,32 +796,20 @@ impl AwsLcRsaSigner {
         }
         let public = rsa.public();
         let private = rsa.private();
-        let private_exponent = private
-            .d()
-            .as_positive_bytes()
-            .ok_or(AwsLcRsaSignerError::InvalidKey)?;
-        let prime1 = private
-            .p()
-            .as_positive_bytes()
-            .ok_or(AwsLcRsaSignerError::InvalidKey)?;
-        let prime2 = private
-            .q()
-            .as_positive_bytes()
-            .ok_or(AwsLcRsaSignerError::InvalidKey)?;
+        let private_exponent = private.d().as_bytes();
+        let prime1 = private.p().as_bytes();
+        let prime2 = private.q().as_bytes();
+        if private_exponent.is_empty() || prime1.is_empty() || prime2.is_empty() {
+            return Err(AwsLcRsaSignerError::InvalidKey);
+        }
         let exponent1 = rsa_crt_exponent(private_exponent, prime1, rsa.key_size())?;
         let exponent2 = rsa_crt_exponent(private_exponent, prime2, rsa.key_size())?;
-        let modulus = public
-            .n()
-            .as_positive_bytes()
-            .ok_or(AwsLcRsaSignerError::InvalidKey)?;
-        let public_exponent = public
-            .e()
-            .as_positive_bytes()
-            .ok_or(AwsLcRsaSignerError::InvalidKey)?;
-        let coefficient = private
-            .iqmp()
-            .as_positive_bytes()
-            .ok_or(AwsLcRsaSignerError::InvalidKey)?;
+        let modulus = public.n().as_bytes();
+        let public_exponent = public.e().as_bytes();
+        let coefficient = private.iqmp().as_bytes();
+        if modulus.is_empty() || public_exponent.is_empty() || coefficient.is_empty() {
+            return Err(AwsLcRsaSignerError::InvalidKey);
+        }
         let document = der::SecretDocument::try_from(&Pkcs1RsaPrivateKey {
             modulus: UintRef::new(modulus).map_err(|_| AwsLcRsaSignerError::InvalidKey)?,
             public_exponent: UintRef::new(public_exponent)
@@ -2398,9 +2389,10 @@ mod tests {
 
         let keypair = Ed25519Keypair::from_seed(&[42u8; 32]);
         let server_key = russh::keys::PublicKey::from(keypair.public);
+        let server_identity = russh::keys::PublicKeyOrCertificate::from(server_key);
 
         let accepted = handler
-            .check_server_key(&server_key)
+            .check_server_key(&server_identity)
             .await
             .expect("check_server_key should return Ok(false)");
         assert!(
@@ -2452,8 +2444,9 @@ mod tests {
             let (event_tx, event_rx) = flume::bounded(8);
             handler.event_tx = event_tx;
 
+            let server_identity = russh::keys::PublicKeyOrCertificate::from(public_key.clone());
             let accepted = handler
-                .check_server_key(&public_key)
+                .check_server_key(&server_identity)
                 .await
                 .expect("weak RSA check returns Ok(false)");
             assert!(

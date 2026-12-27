@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use log::{debug, error, warn};
-use ssh_encoding::{Decode, Encode};
-use ssh_key::{Mpint, PublicKey, Signature};
+use ssh_encoding::{Decode, Decoder, Encode};
+use ssh_key::{Algorithm, Certificate, Mpint, PublicKey, Signature};
 
 #[cfg(feature = "rsa-sha2-host-key")]
 use {
@@ -14,13 +14,14 @@ use {
         RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
         RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY, RsaPublicKeyComponents,
     },
-    ssh_key::{Algorithm, HashAlg},
+    ssh_key::HashAlg,
 };
 
 use super::IncomingSshPacket;
 use crate::client::{Config, NewKeys};
 use crate::kex::dh::groups::DhGroup;
 use crate::kex::{KEXES, KexAlgorithm, KexAlgorithmImplementor, KexCause, KexProgress};
+use crate::keys::agent::AgentSessionBinding;
 use crate::keys::key::parse_public_key;
 use crate::negotiation::{Names, Select};
 use crate::parsing::ensure_end;
@@ -30,6 +31,22 @@ use crate::{CryptoVec, Error, SshId, msg, negotiation, strict_kex_violation};
 
 thread_local! {
     static HASH_BUFFER: RefCell<CryptoVec> = RefCell::new(CryptoVec::new());
+}
+
+// RFC 4253 §7.1, §8. The verifier takes the algorithm from the signature
+// blob, so it accepts an RSA key when ed25519 was negotiated, and an ssh-rsa
+// (SHA-1) signature when rsa-sha2-512 was
+fn matches_negotiated_host_key_algorithm(
+    negotiated: &Algorithm,
+    host_key: &PublicKey,
+    signature: &Signature,
+) -> bool {
+    let key_type_matches = match (negotiated, host_key.algorithm()) {
+        // An RSA key's algorithm has no hash. Only the signature's does
+        (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
+        (negotiated, presented) => *negotiated == presented,
+    };
+    key_type_matches && signature.algorithm() == *negotiated
 }
 
 fn verify_server_signature(
@@ -42,12 +59,11 @@ fn verify_server_signature(
         let Some(public_key) = server_host_key.key_data().rsa() else {
             return false;
         };
-        let (Some(modulus), Some(exponent)) = (
-            public_key.n().as_positive_bytes(),
-            public_key.e().as_positive_bytes(),
-        ) else {
+        let modulus = public_key.n().as_bytes();
+        let exponent = public_key.e().as_bytes();
+        if modulus.is_empty() || exponent.is_empty() {
             return false;
-        };
+        }
         let parameters = match hash {
             Some(HashAlg::Sha256) => &RSA_PKCS1_1024_8192_SHA256_FOR_LEGACY_USE_ONLY,
             Some(HashAlg::Sha512) => &RSA_PKCS1_1024_8192_SHA512_FOR_LEGACY_USE_ONLY,
@@ -79,6 +95,8 @@ enum ClientKexState {
     },
     WaitingForNewKeys {
         server_host_key: PublicKey,
+        server_host_certificate: Option<Certificate>,
+        agent_session_binding: Option<AgentSessionBinding>,
         newkeys: NewKeys,
     },
 }
@@ -128,6 +146,22 @@ impl ClientKex {
         }
     }
 
+    /// `Created` is "our KEXINIT is out, the peer's has not arrived".
+    pub fn peer_kexinit_received(&self) -> bool {
+        !matches!(self.state, ClientKexState::Created)
+    }
+
+    /// Whether strict kex was negotiated, as soon as the peer's KEXINIT has
+    /// been read (i.e. before the exchange completes).
+    pub fn strict_kex(&self) -> bool {
+        match self.state {
+            ClientKexState::Created => false,
+            ClientKexState::WaitingForGexReply { ref names, .. }
+            | ClientKexState::WaitingForDhReply { ref names, .. } => names.strict_kex(),
+            ClientKexState::WaitingForNewKeys { ref newkeys, .. } => newkeys.names.strict_kex(),
+        }
+    }
+
     pub fn kexinit(&mut self, output: &mut PacketWriter) -> Result<(), Error> {
         self.exchange.client_kex_init =
             negotiation::write_kex(&self.config.preferred, output, None)?;
@@ -162,6 +196,7 @@ impl ClientKex {
                         &input.buffer,
                         &self.config.preferred,
                         None,
+                        None,
                         &self.cause,
                     )?
                 };
@@ -193,6 +228,8 @@ impl ClientKex {
                     })?;
 
                     return Ok(KexProgress::Done {
+                        server_host_certificate: None,
+                        agent_session_binding: None,
                         newkeys,
                         server_host_key: None,
                     });
@@ -233,7 +270,7 @@ impl ClientKex {
                 }
 
                 #[allow(clippy::indexing_slicing)] // length checked
-                let mut r = &input.buffer[1..];
+                let mut r = Decoder::new(&input.buffer[1..])?;
 
                 let prime = Mpint::decode(&mut r)?;
                 let generator = Mpint::decode(&mut r)?;
@@ -302,13 +339,39 @@ impl ClientKex {
                 }
 
                 #[allow(clippy::indexing_slicing)] // length checked
-                let r = &mut &input.buffer[1..];
+                let r = &mut Decoder::new(&input.buffer[1..])?;
 
-                let server_host_key = Bytes::decode(r)?; // server public key.
-                let server_host_key = parse_public_key(&server_host_key)?;
+                // The raw blob is kept as well as the parsed key. It is what
+                // goes into the exchange hash below: for a certificate the
+                // parsed form is only the key *inside* it, and re-encoding that
+                // would hash something the server never sent — a failure that
+                // looks like a bad signature and is computed entirely locally,
+                // so there is nothing on the wire to compare against.
+                let server_host_key_blob = Bytes::decode(r)?;
+                let server_host_certificate = if names.host_key_is_certificate {
+                    crate::keys::key::check_cert_nesting(&server_host_key_blob)?;
+                    let certificate = Certificate::from_bytes(&server_host_key_blob)?;
+                    if !certificate.cert_type().is_host() {
+                        debug!("server presented a non-host certificate as its host key");
+                        return Err(Error::UnknownKey);
+                    }
+                    Some(certificate)
+                } else {
+                    None
+                };
+                let server_host_key = match &server_host_certificate {
+                    // The certificate's own signature is checked by the client
+                    // against its trusted authorities, not here; what the key
+                    // exchange is signed with is the key the certificate
+                    // contains. The two are separate proofs and collapsing them
+                    // would accept a certificate nobody vouched for.
+                    Some(certificate) => PublicKey::new(certificate.public_key().clone(), ""),
+                    None => parse_public_key(&server_host_key_blob)?,
+                };
                 debug!(
-                    "received server host key: {:?}",
-                    server_host_key.to_openssh()
+                    "received server host key: {:?} (certificate: {})",
+                    server_host_key.to_openssh(),
+                    server_host_certificate.is_some()
                 );
 
                 let server_ephemeral = Bytes::decode(r)?;
@@ -318,7 +381,7 @@ impl ClientKex {
                 kex.compute_shared_secret(&self.exchange.server_ephemeral)?;
 
                 let mut pubkey_vec = Vec::new();
-                server_host_key.to_bytes()?.encode(&mut pubkey_vec)?;
+                server_host_key_blob.encode(&mut pubkey_vec)?;
 
                 let exchange = &self.exchange;
                 let hash = HASH_BUFFER.with({
@@ -329,17 +392,35 @@ impl ClientKex {
                     }
                 })?;
 
-                let signature = Bytes::decode(r)?;
-                let mut signature_reader = &signature[..];
+                let signature_blob = Bytes::decode(r)?;
+                let mut signature_reader = Decoder::new(&signature_blob[..])?;
                 let signature = Signature::decode(&mut signature_reader)?;
                 ensure_end(&signature_reader)?;
                 ensure_end(r)?;
+
+                if !matches_negotiated_host_key_algorithm(&names.key, &server_host_key, &signature)
+                {
+                    debug!(
+                        "server host key ({}) or signature ({}) is not of the negotiated algorithm ({})",
+                        server_host_key.algorithm(),
+                        signature.algorithm(),
+                        names.key
+                    );
+                    return Err(Error::WrongServerSig);
+                }
 
                 if !verify_server_signature(&server_host_key, hash.as_ref(), &signature) {
                     debug!("wrong server sig");
                     return Err(Error::WrongServerSig);
                 }
 
+                let agent_session_binding = (!self.cause.is_rekey()).then(|| {
+                    AgentSessionBinding::new(
+                        server_host_key_blob.to_vec(),
+                        CryptoVec::from(&hash[..]),
+                        signature_blob.to_vec(),
+                    )
+                });
                 let newkeys = compute_keys(
                     hash,
                     kex,
@@ -357,6 +438,8 @@ impl ClientKex {
 
                 self.state = ClientKexState::WaitingForNewKeys {
                     server_host_key,
+                    server_host_certificate,
+                    agent_session_binding,
                     newkeys,
                 };
 
@@ -367,6 +450,8 @@ impl ClientKex {
             }
             ClientKexState::WaitingForNewKeys {
                 server_host_key,
+                server_host_certificate,
+                agent_session_binding,
                 newkeys,
             } => {
                 // At this point the exchange is complete
@@ -384,10 +469,12 @@ impl ClientKex {
                 }
 
                 #[allow(clippy::indexing_slicing, reason = "length checked")]
-                let r = &input.buffer[1..];
+                let r = Decoder::new(&input.buffer[1..])?;
                 ensure_end(&r)?;
 
                 Ok(KexProgress::Done {
+                    server_host_certificate,
+                    agent_session_binding,
                     newkeys,
                     server_host_key: Some(server_host_key),
                 })
@@ -411,7 +498,8 @@ fn compute_keys(
     let c = kex.compute_keys(
         session_id_ref,
         &hash,
-        names.cipher,
+        names.server_cipher,
+        names.client_cipher,
         names.server_mac,
         names.client_mac,
         false,
@@ -438,8 +526,109 @@ fn compute_keys(
     })
 }
 
+#[cfg(test)]
+mod ecdsa_signature_padding_tests {
+    use ssh_encoding::{Decode, Decoder, Encode};
+    use ssh_key::Signature;
+
+    // Some servers (Huawei VRP among them) pad ECDSA signature scalars with
+    // leading zeros. OpenSSH accepts that, and so must we.
+    #[test]
+    fn accepts_zero_padded_scalars() {
+        let mut scalars = Vec::new();
+        [[0, 0, 0].as_slice(), &[0x42; 65]]
+            .concat()
+            .encode(&mut scalars)
+            .unwrap();
+        [[0, 0].as_slice(), &[0x80; 66]]
+            .concat()
+            .encode(&mut scalars)
+            .unwrap();
+        let mut blob = Vec::new();
+        "ecdsa-sha2-nistp521".encode(&mut blob).unwrap();
+        scalars.encode(&mut blob).unwrap();
+
+        let mut r = Decoder::new(blob.as_slice()).unwrap();
+        Signature::decode(&mut r).unwrap();
+        r.ensure_finished().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod negotiated_host_key_algorithm_tests {
+    use ssh_key::{Algorithm, HashAlg, PrivateKey, Signature};
+
+    use super::matches_negotiated_host_key_algorithm;
+
+    fn ed25519() -> (PrivateKey, Signature) {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let signature = signature::Signer::try_sign(&key, b"hash").unwrap();
+        (key, signature)
+    }
+
+    #[test]
+    fn accepts_the_negotiated_algorithm() {
+        let (key, signature) = ed25519();
+        assert!(matches_negotiated_host_key_algorithm(
+            &Algorithm::Ed25519,
+            key.public_key(),
+            &signature
+        ));
+    }
+
+    #[test]
+    fn rejects_a_key_of_another_type() {
+        let (key, signature) = ed25519();
+        for negotiated in [
+            Algorithm::Rsa {
+                hash: Some(HashAlg::Sha512),
+            },
+            Algorithm::SkEd25519,
+        ] {
+            assert!(!matches_negotiated_host_key_algorithm(
+                &negotiated,
+                key.public_key(),
+                &signature
+            ));
+        }
+    }
+
+    #[cfg(feature = "key-rsa")]
+    #[test]
+    fn rejects_an_rsa_signature_with_another_hash() {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Rsa { hash: None }).unwrap();
+        let ssh_key::private::KeypairData::Rsa(keypair) = key.key_data() else {
+            unreachable!()
+        };
+        let sign = |hash| -> Signature {
+            signature::Signer::try_sign(&(keypair, hash), b"hash".as_slice()).unwrap()
+        };
+        let sha512 = Algorithm::Rsa {
+            hash: Some(HashAlg::Sha512),
+        };
+
+        assert!(matches_negotiated_host_key_algorithm(
+            &sha512,
+            key.public_key(),
+            &sign(Some(HashAlg::Sha512))
+        ));
+        for hash in [None, Some(HashAlg::Sha256)] {
+            assert!(!matches_negotiated_host_key_algorithm(
+                &sha512,
+                key.public_key(),
+                &sign(hash)
+            ));
+        }
+        assert!(!matches_negotiated_host_key_algorithm(
+            &Algorithm::Rsa { hash: None },
+            key.public_key(),
+            &sign(Some(HashAlg::Sha512))
+        ));
+    }
+}
+
 #[cfg(all(test, feature = "rsa-sha2-host-key"))]
-mod tests {
+mod rsa_sha2_host_key_tests {
     use data_encoding::BASE64;
     use ssh_key::{Algorithm, HashAlg, PublicKey, Signature};
 

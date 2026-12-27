@@ -189,7 +189,7 @@ Editing
 
 ## 10. Known Hosts
 
-host-key mismatch 必须阻断连接，不提供一键覆盖。unknown key 可以通过绑定 request/session 的 modal 选择信任并写入应用 known_hosts。RSA host key 模长小于 2048 bit 一律在 `check_server_key` 最前置拒绝：即使已被 known_hosts 固定也不弹 trust/mismatch 框、不可覆盖，返回不可重试错误。
+host-key mismatch 必须阻断连接，不提供一键覆盖。unknown key 可以通过绑定 request/session 的 modal 选择信任并写入应用 known_hosts。RSA host key 模长小于 2048 bit 一律在 `check_server_key` 最前置拒绝：即使已被 known_hosts 固定也不弹 trust/mismatch 框、不可覆盖，返回不可重试错误。初始握手把 `PublicKeyOrCertificate` 还原成认证公钥后再查 known_hosts；russh 仍不校验 host certificate 的 CA。每次 rekey 由 `check_server_key_rekey` 再次比较本次出示的身份，默认只接受与已接受 key 或 certificate 相同的值。
 
 解析目标是 OpenSSH-compatible 子集，包含项目测试覆盖的普通、hashed 和 revoked entry。host 按 ASCII 大小写不敏感比较，写入与 hash 前统一转小写。`*`/`?`/`!` pattern 只对 `@revoked` 生效：忽略它们会放行用户已全局吊销的 key；普通 pin 中的通配符仍不支持，代价只是多一次 trust 确认。无法解析的行按行忽略并记录 WARN，不能使整个文件不可用。
 

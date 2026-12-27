@@ -8,7 +8,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
-use russh::keys::PrivateKeyWithHashAlg;
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::*;
 use ssh_key::PrivateKey;
 
@@ -103,6 +103,7 @@ async fn test_kex_done_callback_receives_shared_secret() {
 }
 
 /// Test kex_done with different KEX algorithms
+#[cfg(feature = "kex-ecdh")]
 #[tokio::test]
 async fn test_kex_done_with_ecdh_nistp256() {
     let _ = env_logger::try_init();
@@ -186,6 +187,7 @@ async fn test_kex_done_with_ecdh_nistp256() {
         .unwrap();
 }
 
+#[cfg(feature = "kex-dh")]
 #[tokio::test]
 async fn test_kex_done_with_dh_gex_sha256_and_rfc4419_minimum() {
     let _ = env_logger::try_init();
@@ -364,7 +366,7 @@ impl server::Handler for TestServer {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        _public_key: &ssh_key::PublicKey,
+        _public_key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
         Ok(server::Auth::Accept)
     }
@@ -401,7 +403,7 @@ impl client::Handler for TestClientWithKexCapture {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &ssh_key::PublicKey,
+        _server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true)
     }
@@ -435,7 +437,7 @@ impl client::Handler for TestClientWithRekeyCapture {
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &ssh_key::PublicKey,
+        _server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         Ok(true)
     }

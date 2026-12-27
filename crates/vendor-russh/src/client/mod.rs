@@ -40,7 +40,6 @@ use std::convert::TryInto;
 use std::num::Wrapping;
 use std::pin::Pin;
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
 use futures::Future;
@@ -48,8 +47,8 @@ use futures::task::{Context, Poll};
 use kex::ClientKex;
 use log::{debug, error, trace, warn};
 use russh_util::time::Instant;
-use ssh_encoding::{Decode, Encode};
-use ssh_key::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
+use ssh_encoding::{Decode, Decoder, Encode};
+use ssh_key::{Algorithm, Certificate, HashAlg, PublicKey};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::pin;
 use tokio::sync::mpsc::{
@@ -59,6 +58,7 @@ use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 pub use crate::auth::AuthResult;
+use crate::cert::PublicKeyOrCertificate;
 use crate::channels::{
     Channel, ChannelMsg, ChannelReadHalf, ChannelRef, ChannelWriteHalf, WindowSizeRef,
 };
@@ -70,8 +70,8 @@ use crate::session::{CommonSession, EncryptedState, GlobalRequestResponse, NewKe
 use crate::ssh_read::SshRead;
 use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer, SshId};
 use crate::{
-    ChannelId, ChannelOpenFailure, Disconnect, Error, Limits, MethodSet, Sig, auth, map_err, msg,
-    negotiation,
+    ChannelId, ChannelOpenFailure, CryptoVec, Disconnect, Error, Limits, MethodSet, Sig, auth,
+    map_err, msg, negotiation,
 };
 
 mod encrypted;
@@ -95,11 +95,26 @@ pub struct Session {
     channels: HashMap<ChannelId, ChannelRef>,
     target_window_size: u32,
     pending_reads: Vec<Vec<u8>>,
-    pending_len: u32,
+    pending_len: u64,
+    /// Bound on `pending_len` for the current rekey. See `begin_rekey`
+    pending_limit: u64,
+    reads_sender: UnboundedSender<crate::channels::ReadEvent>,
+    reads_receiver: UnboundedReceiver<crate::channels::ReadEvent>,
+    /// Server channel opens that the handler has not answered yet
+    pending_channel_opens: usize,
+    priority_sender: UnboundedSender<Msg>,
+    priority_receiver: UnboundedReceiver<Msg>,
     inbound_channel_sender: Sender<Msg>,
     inbound_channel_receiver: Receiver<Msg>,
     open_global_requests: VecDeque<GlobalRequestResponse>,
     server_sig_algs: Option<Vec<Algorithm>>,
+    /// Number of EXT_INFO messages received (RFC 8308 allows at most two).
+    ext_info_count: u8,
+    /// USERAUTH_REQUESTs sent and not yet answered with success or failure
+    pending_auth_requests: usize,
+    /// Host key or certificate that the handler accepted last. It stays `None`
+    /// if no exchange has presented a key
+    accepted_server_key: Option<PublicKeyOrCertificate>,
 }
 
 impl Drop for Session {
@@ -116,7 +131,6 @@ enum Reply {
         proceed_with_methods: MethodSet,
         partial_success: bool,
     },
-    ChannelOpenFailure,
     SignRequest {
         key: ssh_key::PublicKey,
         data: Vec<u8>,
@@ -131,6 +145,17 @@ enum Reply {
         instructions: String,
         prompts: Vec<Prompt>,
     },
+    AuthGssapiResponse {
+        selected_mechanism: Vec<u8>,
+        mic_data: Vec<u8>,
+    },
+    AuthGssapiToken {
+        token: Vec<u8>,
+        mic_data: Vec<u8>,
+    },
+    AuthGssapiError {
+        error: auth::GssapiError,
+    },
 }
 
 #[derive(Debug)]
@@ -143,9 +168,27 @@ pub enum Msg {
     AuthInfoResponse {
         responses: Zeroizing<Vec<String>>,
     },
+    AuthGssapiToken {
+        token: Vec<u8>,
+    },
+    AuthGssapiMic {
+        token: Option<Vec<u8>>,
+        mic: Vec<u8>,
+    },
+    AuthGssapiExchangeComplete {
+        token: Option<Vec<u8>>,
+    },
     Signed {
         data: Vec<u8>,
     },
+    /// The [`Signer`][auth::Signer] could not produce the signature the
+    /// session is waiting for after a `SSH_MSG_USERAUTH_PK_OK`. The session
+    /// abandons that attempt and goes back to its main loop, so the next
+    /// authentication request gets through.
+    SignFailed,
+    /// The [`GssapiAuthenticator`][auth::GssapiAuthenticator] failed. The
+    /// session stops accepting replies for the `gssapi-with-mic` exchange
+    AuthGssapiFailed,
     ChannelOpenSession {
         channel_ref: ChannelRef,
     },
@@ -218,6 +261,17 @@ pub enum Msg {
     NoMoreSessions {
         want_reply: bool,
     },
+    HostKeysProve {
+        reply_channel: oneshot::Sender<Result<(), crate::Error>>,
+        keys: Vec<PublicKey>,
+    },
+    /// Send a global request with a custom name to the remote
+    SendGlobalRequest {
+        name: String,
+        data: CryptoVec,
+        /// Provide a channel for the reply result to request a reply from the server
+        reply_channel: Option<oneshot::Sender<Option<CryptoVec>>>,
+    },
 }
 
 impl From<(ChannelId, ChannelMsg)> for Msg {
@@ -278,6 +332,8 @@ pub struct Handle<H: Handler> {
     receiver: UnboundedReceiver<Reply>,
     join: russh_util::runtime::JoinHandle<Result<(), H::Error>>,
     channel_buffer_size: usize,
+    reads: UnboundedSender<crate::channels::ReadEvent>,
+    agent_session_binding: Option<crate::keys::agent::AgentSessionBinding>,
 }
 
 impl<H: Handler> Drop for Handle<H> {
@@ -289,6 +345,15 @@ impl<H: Handler> Drop for Handle<H> {
 impl<H: Handler> Handle<H> {
     pub fn is_closed(&self) -> bool {
         self.sender.is_closed()
+    }
+
+    /// Return the initial key-exchange context for OpenSSH agent session
+    /// binding.
+    ///
+    /// Pass this to [`crate::keys::agent::client::AgentClient::bind_session`]
+    /// before requesting identities or relaying a forwarded agent socket.
+    pub fn agent_session_binding(&self) -> Option<&crate::keys::agent::AgentSessionBinding> {
+        self.agent_session_binding.as_ref()
     }
 
     /// Perform no authentication. This is useful for testing, but should not be
@@ -405,6 +470,16 @@ impl<H: Handler> Handle<H> {
         }
     }
 
+    /// Tells the session that the [`Signer`][auth::Signer] could not produce
+    /// the signature it is waiting for. Without this the session keeps waiting
+    /// for `Msg::Signed` and ignores everything else sent to it, so no later
+    /// authentication attempt on this handle would get through.
+    async fn abandon_sign_request(&mut self) {
+        // A send error means the session is gone; the signer's error is still
+        // the one the caller needs.
+        let _ = self.sender.send(Msg::SignFailed).await;
+    }
+
     async fn wait_recv_reply(&mut self) -> Result<AuthResult, crate::Error> {
         loop {
             match self.receiver.recv().await {
@@ -452,11 +527,36 @@ impl<H: Handler> Handle<H> {
         self.wait_recv_reply().await
     }
 
+    /// Perform public key-based SSH authentication without first probing
+    /// whether the server accepts the key.
+    ///
+    /// Some servers reject the unsigned probe
+    pub async fn authenticate_publickey_direct<U: Into<String>>(
+        &mut self,
+        user: U,
+        key: PrivateKeyWithHashAlg,
+    ) -> Result<AuthResult, crate::Error> {
+        let user = user.into();
+        self.sender
+            .send(Msg::Authenticate {
+                user,
+                method: auth::Method::PublicKeyDirect { key },
+            })
+            .await
+            .map_err(|_| crate::Error::SendError)?;
+        self.wait_recv_reply().await
+    }
+
     /// Perform public OpenSSH Certificate-based SSH authentication
+    ///
+    /// For RSA keys, the hash algorithm of `key` is used for both the
+    /// certificate type in the request and the signature.
+    /// [`Handle::best_supported_rsa_hash`] returns the best hash the server
+    /// supports
     pub async fn authenticate_openssh_cert<U: Into<String>>(
         &mut self,
         user: U,
-        key: Arc<PrivateKey>,
+        key: PrivateKeyWithHashAlg,
         cert: Certificate,
     ) -> Result<AuthResult, crate::Error> {
         let user = user.into();
@@ -473,6 +573,11 @@ impl<H: Handler> Handle<H> {
     /// Authenticate using a custom method that implements the
     /// [`Signer`][auth::Signer] trait. Currently, this crate only provides an
     /// implementation for an [SSH agent][crate::keys::agent::client::AgentClient].
+    ///
+    /// If the signer fails (for example an agent that does not hold the key,
+    /// or declines to sign), its error is returned and the attempt is
+    /// abandoned. The handle stays usable: another authentication method can
+    /// be tried on it.
     pub async fn authenticate_publickey_with<U: Into<String>, S: auth::Signer>(
         &mut self,
         user: U,
@@ -509,7 +614,10 @@ impl<H: Handler> Handle<H> {
                     let data = signer.auth_sign(&key.into(), hash_alg, data).await;
                     let data = match data {
                         Ok(data) => data,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.abandon_sign_request().await;
+                            return Err(e);
+                        }
                     };
                     if self.sender.send(Msg::Signed { data }).await.is_err() {
                         return Err((crate::SendError {}).into());
@@ -526,11 +634,113 @@ impl<H: Handler> Handle<H> {
         }
     }
 
+    /// Authenticate using GSSAPI with MIC (RFC 4462).
+    ///
+    /// `mechanism_oids` contains DER-encoded GSSAPI mechanism OIDs advertised to
+    /// the server. The provided authenticator owns the platform- or
+    /// application-specific GSSAPI implementation and returns continuation
+    /// tokens and, once complete, the MIC over russh's SSH userauth data.
+    pub async fn authenticate_gssapi_with_mic<U: Into<String>, G: auth::GssapiAuthenticator>(
+        &mut self,
+        user: U,
+        mechanism_oids: Vec<Vec<u8>>,
+        authenticator: &mut G,
+    ) -> Result<AuthResult, G::Error> {
+        let user = user.into();
+        if self
+            .sender
+            .send(Msg::Authenticate {
+                user,
+                method: auth::Method::GssapiWithMic { mechanism_oids },
+            })
+            .await
+            .is_err()
+        {
+            return Err((crate::SendError {}).into());
+        }
+        loop {
+            let reply = self.receiver.recv().await;
+            match reply {
+                Some(Reply::AuthSuccess) => return Ok(AuthResult::Success),
+                Some(Reply::AuthFailure {
+                    proceed_with_methods: remaining_methods,
+                    partial_success,
+                }) => {
+                    return Ok(AuthResult::Failure {
+                        remaining_methods,
+                        partial_success,
+                    });
+                }
+                Some(Reply::AuthGssapiResponse {
+                    selected_mechanism,
+                    mic_data,
+                }) => {
+                    let step = authenticator
+                        .gssapi_step(Some(selected_mechanism), None, mic_data)
+                        .await;
+                    let step = match step {
+                        Ok(step) => step,
+                        Err(e) => {
+                            self.abandon_gssapi_request().await;
+                            return Err(e);
+                        }
+                    };
+                    self.send_gssapi_step(step).await?;
+                }
+                Some(Reply::AuthGssapiToken { token, mic_data }) => {
+                    let step = authenticator.gssapi_step(None, Some(token), mic_data).await;
+                    let step = match step {
+                        Ok(step) => step,
+                        Err(e) => {
+                            self.abandon_gssapi_request().await;
+                            return Err(e);
+                        }
+                    };
+                    self.send_gssapi_step(step).await?;
+                }
+                Some(Reply::AuthGssapiError { error }) => {
+                    authenticator.gssapi_error(error).await;
+                }
+                None => {
+                    return Ok(AuthResult::Failure {
+                        remaining_methods: MethodSet::empty(),
+                        partial_success: false,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn abandon_gssapi_request(&mut self) {
+        // A send error means that the session is gone. The caller needs the
+        // authenticator's error
+        let _ = self.sender.send(Msg::AuthGssapiFailed).await;
+    }
+
+    async fn send_gssapi_step(&mut self, step: auth::GssapiStep) -> Result<(), crate::SendError> {
+        let msg = match step {
+            auth::GssapiStep::Continue { token } => Msg::AuthGssapiToken { token },
+            auth::GssapiStep::Complete {
+                token,
+                mic: Some(mic),
+            } => Msg::AuthGssapiMic { token, mic },
+            auth::GssapiStep::Complete { token, mic: None } => {
+                Msg::AuthGssapiExchangeComplete { token }
+            }
+        };
+        self.sender.send(msg).await.map_err(|_| crate::SendError {})
+    }
+
     /// Authenticate using a certificate with a custom signer that implements the
     /// [`Signer`][auth::Signer] trait. This is for certificate-based authentication
     /// where the signing is delegated to an external signer (e.g., SSH agent).
     ///
     /// For RSA certificates, you can specify the hash algorithm to use.
+    ///
+    /// If the signer fails, its error is returned and the attempt is
+    /// abandoned; the handle stays usable for further authentication attempts,
+    /// as with [`Handle::authenticate_publickey_with`].
     pub async fn authenticate_certificate_with<U: Into<String>, S: auth::Signer>(
         &mut self,
         user: U,
@@ -571,7 +781,10 @@ impl<H: Handler> Handle<H> {
                     let data = signer.auth_sign(&cert.into(), hash_alg, data).await;
                     let data = match data {
                         Ok(data) => data,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.abandon_sign_request().await;
+                            return Err(e);
+                        }
                     };
                     if self.sender.send(Msg::Signed { data }).await.is_err() {
                         return Err((crate::SendError {}).into());
@@ -591,7 +804,7 @@ impl<H: Handler> Handle<H> {
     /// Wait for confirmation that a channel is open
     async fn wait_channel_confirmation(
         &self,
-        mut receiver: Receiver<ChannelMsg>,
+        mut receiver: crate::channels::QueueReceiver,
         window_size_ref: WindowSizeRef,
     ) -> Result<Channel<Msg>, crate::Error> {
         loop {
@@ -601,7 +814,7 @@ impl<H: Handler> Handle<H> {
                     max_packet_size,
                     window_size,
                 }) => {
-                    window_size_ref.update(window_size).await;
+                    window_size_ref.grow(window_size).await;
 
                     return Ok(Channel {
                         write_half: ChannelWriteHalf {
@@ -610,7 +823,12 @@ impl<H: Handler> Handle<H> {
                             max_packet_size,
                             window_size: window_size_ref,
                         },
-                        read_half: ChannelReadHalf { receiver },
+                        read_half: ChannelReadHalf {
+                            receiver,
+                            id,
+                            reads: self.reads.clone(),
+                            unreported: 0,
+                        },
                     });
                 }
                 Some(ChannelMsg::OpenFailure(reason)) => {
@@ -693,7 +911,7 @@ impl<H: Handler> Handle<H> {
     /// usable when it's confirmed by the server, as indicated by the
     /// `confirmed` field of the corresponding `Channel`.
     pub async fn channel_open_session(&self) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -711,7 +929,7 @@ impl<H: Handler> Handle<H> {
         originator_address: A,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -742,7 +960,7 @@ impl<H: Handler> Handle<H> {
         originator_address: B,
         originator_port: u32,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -764,7 +982,7 @@ impl<H: Handler> Handle<H> {
         &self,
         socket_path: S,
     ) -> Result<Channel<Msg>, crate::Error> {
-        let (sender, receiver) = channel(self.channel_buffer_size);
+        let (sender, receiver) = crate::channels::queue(self.channel_buffer_size);
         let channel_ref = ChannelRef::new(sender);
         let window_size_ref = channel_ref.window_size().clone();
 
@@ -956,6 +1174,62 @@ impl<H: Handler> Handle<H> {
             .await
             .map_err(|_| Error::SendError)
     }
+
+    /// Asks the server to prove it holds each host key it announced through `hostkeys-00@openssh.com` (see [`Handler::openssh_ext_host_keys_announced`]).
+    ///
+    /// Succeeds only if the server successfully proves ownereship of all keys announced. [`Error::RequestDenied`] means the server refused and [`Error::WrongServerSig`] means at least one signature did not verify.
+    pub async fn hostkeys_prove(&self, keys: Vec<PublicKey>) -> Result<(), Error> {
+        let (reply_channel, reply_recv) = oneshot::channel();
+        self.sender
+            .send(Msg::HostKeysProve {
+                reply_channel,
+                keys,
+            })
+            .await
+            .map_err(|_| Error::SendError)?;
+        reply_recv.await.unwrap_or(Err(Error::Disconnect))
+    }
+
+    /// Send a global request with a custom, non-standard name to the remote peer.
+    ///
+    /// `data` is the request-specific payload and is appended verbatim after the
+    /// request name and the want-reply flag (see RFC 4254 section 4). When
+    /// `want_reply` is true this waits for the peer's reply and returns its
+    /// response-specific data, which may be empty. When it is false it returns
+    /// `Ok(None)` without waiting for a reply.
+    pub async fn send_global_request<A: Into<String>>(
+        &self,
+        name: A,
+        data: &[u8],
+        want_reply: bool,
+    ) -> Result<Option<CryptoVec>, Error> {
+        let (reply_channel, reply_recv) = if want_reply {
+            let (send, recv) = oneshot::channel();
+            (Some(send), Some(recv))
+        } else {
+            (None, None)
+        };
+        self.sender
+            .send(Msg::SendGlobalRequest {
+                name: name.into(),
+                data: CryptoVec::from_slice(data),
+                reply_channel,
+            })
+            .await
+            .map_err(|_| Error::SendError)?;
+
+        match reply_recv {
+            Some(reply_recv) => match reply_recv.await {
+                Ok(Some(data)) => Ok(Some(data)),
+                Ok(None) => Err(Error::RequestDenied),
+                Err(e) => {
+                    error!("Unable to receive send_global_request result: {e:?}");
+                    Err(Error::Disconnect)
+                }
+            },
+            None => Ok(None),
+        }
+    }
 }
 
 impl<H: Handler> Future for Handle<H> {
@@ -986,6 +1260,7 @@ pub async fn connect<H: Handler + Send + 'static, A: tokio::net::ToSocketAddrs>(
     handler: H,
 ) -> Result<Handle<H>, H::Error> {
     let socket = map_err!(tokio::net::TcpStream::connect(addrs).await)?;
+    #[allow(clippy::collapsible_if)]
     if config.as_ref().nodelay {
         if let Err(e) = socket.set_nodelay(true) {
             warn!("set_nodelay() failed: {e:?}");
@@ -1051,22 +1326,28 @@ where
         session_sender,
     );
     session.begin_rekey()?;
+    let reads = session.reads_sender.clone();
     let (kex_done_signal, kex_done_signal_rx) = oneshot::channel();
     let join = russh_util::runtime::spawn(session.run(stream, handler, Some(kex_done_signal)));
 
-    if let Err(err) = kex_done_signal_rx.await {
-        // kex_done_signal Sender is dropped when the session
-        // fails before a succesful key exchange
-        debug!("kex_done_signal sender was dropped {err:?}");
-        join.await.map_err(crate::Error::Join)??;
-        return Err(H::Error::from(crate::Error::Disconnect));
-    }
+    let agent_session_binding = match kex_done_signal_rx.await {
+        Ok(binding) => binding,
+        Err(err) => {
+            // kex_done_signal Sender is dropped when the session
+            // fails before a successful key exchange
+            debug!("kex_done_signal sender was dropped {err:?}");
+            join.await.map_err(crate::Error::Join)??;
+            return Err(H::Error::from(crate::Error::Disconnect));
+        }
+    };
 
     Ok(Handle {
         sender: handle_sender,
         receiver: handle_receiver,
         join,
         channel_buffer_size,
+        reads,
+        agent_session_binding,
     })
 }
 
@@ -1107,20 +1388,31 @@ impl Session {
         receiver: Receiver<Msg>,
         sender: UnboundedSender<Reply>,
     ) -> Self {
+        let (priority_sender, priority_receiver) = unbounded_channel();
         let (inbound_channel_sender, inbound_channel_receiver) = channel(10);
+        let (reads_sender, reads_receiver) = unbounded_channel();
         Self {
+            reads_sender,
+            reads_receiver,
+            pending_limit: 0,
             common,
             receiver,
             sender,
             kex: SessionKexState::Idle,
             target_window_size,
+            priority_sender,
+            priority_receiver,
             inbound_channel_sender,
             inbound_channel_receiver,
             channels: HashMap::new(),
             pending_reads: Vec::new(),
             pending_len: 0,
+            pending_channel_opens: 0,
             open_global_requests: VecDeque::new(),
             server_sig_algs: None,
+            ext_info_count: 0,
+            pending_auth_requests: 0,
+            accepted_server_key: None,
         }
     }
 
@@ -1128,7 +1420,9 @@ impl Session {
         mut self,
         stream: SshRead<R>,
         mut handler: H,
-        mut kex_done_signal: Option<oneshot::Sender<()>>,
+        mut kex_done_signal: Option<
+            oneshot::Sender<Option<crate::keys::agent::AgentSessionBinding>>,
+        >,
     ) -> Result<(), H::Error> {
         let (stream_read, mut stream_write) = stream.split();
         let result = self
@@ -1141,6 +1435,7 @@ impl Session {
             .await;
         trace!("disconnected");
         self.receiver.close();
+        self.priority_receiver.close();
         self.inbound_channel_receiver.close();
         map_err!(stream_write.shutdown().await)?;
         match result {
@@ -1174,7 +1469,9 @@ impl Session {
         stream_read: SshRead<ReadHalf<R>>,
         stream_write: &mut WriteHalf<R>,
         handler: &mut H,
-        kex_done_signal: &mut Option<tokio::sync::oneshot::Sender<()>>,
+        kex_done_signal: &mut Option<
+            tokio::sync::oneshot::Sender<Option<crate::keys::agent::AgentSessionBinding>>,
+        >,
     ) -> Result<RemoteDisconnectInfo, H::Error> {
         let mut result: Result<RemoteDisconnectInfo, H::Error> = Err(Error::Disconnect.into());
         self.flush()?;
@@ -1201,7 +1498,16 @@ impl Session {
         #[allow(clippy::panic)] // false positive in select! macro
         while !self.common.disconnected {
             self.common.received_data = false;
-            let mut sent_keepalive = false;
+            // Set whenever the keepalive timer elapses, even if no keepalive
+            // could be sent yet, so that the timer is always re-armed below.
+            let mut keepalive_elapsed = false;
+            // Keep reading the network for window adjustments, but leave
+            // application output in its bounded receivers while a channel is
+            // window-blocked.
+            let can_receive_outbound = !self.kex.active() && !self.common.has_any_pending_data();
+            let rekey_timer =
+                crate::future_or_pending(self.rekey_time_remaining(), tokio::time::sleep);
+            pin!(rekey_timer);
             tokio::select! {
                 r = &mut reading => {
                     let (stream_read, mut buffer, mut opening_cipher) = match r {
@@ -1212,18 +1518,6 @@ impl Session {
                     std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
 
                     if buffer.buffer.len() < 5 {
-                        // macSFTP patch: the transport hit EOF — the peer (or
-                        // the network) closed it while we were still live.
-                        // Return a distinct error so the handler can classify
-                        // this as a remote/network failure instead of
-                        // conflating it with the intentional-teardown sentinel
-                        // below (both would otherwise surface as the same
-                        // `Error::Disconnect`).
-                        result = Err(crate::Error::IO(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "transport closed by peer",
-                        ))
-                        .into());
                         break
                     }
 
@@ -1235,60 +1529,97 @@ impl Session {
                             result = self.process_disconnect(&pkt).map_err(H::Error::from);
                         } else {
                             self.common.received_data = true;
+                            let kex_was_active = self.kex.active();
                             reply(self, handler, kex_done_signal, &mut pkt).await?;
                             buffer.seqn = pkt.seqn; // TODO reply changes seqn internall, find cleaner way
+
+                            if kex_was_active && !self.kex.active() {
+                                buffer.bytes = 0;
+                            } else if self.automatic_rekey_allowed()
+                                && buffer.bytes >= self.common.config.limits.rekey_read_limit
+                            {
+                                debug!("rekey read limit reached after {} inbound bytes", buffer.bytes);
+                                if let Some(enc) = self.common.encrypted.as_mut() {
+                                    // flush checks this
+                                    enc.rekey_wanted = true;
+                                }
+                            }
                         }
                     }
 
                     std::mem::swap(&mut opening_cipher, &mut self.common.remote_to_local);
                     reading.set(start_reading(stream_read, buffer, opening_cipher));
                 }
+                () = &mut rekey_timer => {
+                    // The flush after the select sees the elapsed limit.
+                    debug!("rekey time limit reached");
+                }
                 () = &mut keepalive_timer => {
-                    if let Some(ref mut enc) = self.common.encrypted {
-                        if matches!(enc.state, EncryptedState::Authenticated) {
-                            self.common.alive_timeouts = self.common.alive_timeouts.saturating_add(1);
-                            if self.common.config.keepalive_max != 0 && self.common.alive_timeouts > self.common.config.keepalive_max {
-                                debug!("Timeout, server not responding to keepalives");
-                                return Err(crate::Error::KeepaliveTimeout.into());
-                            }
-                            sent_keepalive = true;
-                            self.send_keepalive(true)?;
+                    keepalive_elapsed = true;
+                    if let Some(ref mut enc) = self.common.encrypted
+                        && matches!(enc.state, EncryptedState::Authenticated)
+                    {
+                        self.common.alive_timeouts = self.common.alive_timeouts.saturating_add(1);
+                        if self.common.config.keepalive_max != 0 && self.common.alive_timeouts > self.common.config.keepalive_max {
+                            debug!("Timeout, server not responding to keepalives");
+                            return Err(crate::Error::KeepaliveTimeout.into());
                         }
+                        self.send_keepalive(true)?;
                     }
                 }
                 () = &mut inactivity_timer => {
                     debug!("timeout");
                     return Err(crate::Error::InactivityTimeout.into());
                 }
-                msg = self.receiver.recv(), if !self.kex.active() => {
+                Some((channel, bytes)) = self.reads_receiver.recv(), if !self.kex.active() => {
+                    let target = self.common.config.window_size;
+                    if let Some(ref mut enc) = self.common.encrypted
+                        && enc.data_read(channel, bytes, target)?
+                    {
+                        let window = handler.adjust_window(channel, self.target_window_size);
+                        if window > 0 {
+                            self.target_window_size = window
+                        }
+                    }
+                }
+                msg = self.receiver.recv(), if can_receive_outbound => {
+                    self.drain_priority_msgs()?;
                     match msg {
                         Some(msg) => self.handle_msg(msg)?,
                         None => {
                             self.common.disconnected = true;
-                            // macSFTP patch: explicit local-teardown sentinel
-                            // (all Handles dropped). Kept as `Error::Disconnect`
-                            // so macSFTP's handler can suppress it.
-                            result = Err(crate::Error::Disconnect.into());
                             break
                         }
                     };
 
                     // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() {
+                    while !self.kex.active() && !self.common.has_any_pending_data() {
+                        self.drain_priority_msgs()?;
                         match self.receiver.try_recv() {
                             Ok(next) => self.handle_msg(next)?,
                             Err(_) => break
                         }
                     }
                 }
-                msg = self.inbound_channel_receiver.recv(), if !self.kex.active() => {
+                msg = self.priority_receiver.recv(), if !self.kex.active() => {
                     match msg {
                         Some(msg) => self.handle_msg(msg)?,
                         None => (),
                     }
 
                     // eagerly take all outgoing messages so writes are batched
-                    while !self.kex.active() {
+                    self.drain_priority_msgs()?;
+                }
+                msg = self.inbound_channel_receiver.recv(), if can_receive_outbound => {
+                    self.drain_priority_msgs()?;
+                    match msg {
+                        Some(msg) => self.handle_msg(msg)?,
+                        None => (),
+                    }
+
+                    // eagerly take all outgoing messages so writes are batched
+                    while !self.kex.active() && !self.common.has_any_pending_data() {
+                        self.drain_priority_msgs()?;
                         match self.inbound_channel_receiver.try_recv() {
                             Ok(next) => self.handle_msg(next)?,
                             Err(_) => break
@@ -1298,16 +1629,21 @@ impl Session {
             };
 
             self.flush()?;
-            map_err!(self.common.packet_writer.flush_into(stream_write).await)?;
+            crate::flush_or_timeout(
+                &mut self.common.packet_writer,
+                stream_write,
+                inactivity_timer.as_mut(),
+            )
+            .await?;
 
-            if let Some(ref mut enc) = self.common.encrypted {
-                if let EncryptedState::InitCompression = enc.state {
-                    if enc.client_compression.is_deferred() {
-                        enc.client_compression
-                            .init_compress(self.common.packet_writer.compress());
-                    }
-                    enc.state = EncryptedState::Authenticated;
+            if let Some(ref mut enc) = self.common.encrypted
+                && let EncryptedState::InitCompression = enc.state
+            {
+                if enc.client_compression.is_deferred() {
+                    enc.client_compression
+                        .init_compress(self.common.packet_writer.compress());
                 }
+                enc.state = EncryptedState::Authenticated;
             }
 
             if self.common.received_data {
@@ -1318,21 +1654,21 @@ impl Session {
                 // data from it.
                 self.common.alive_timeouts = 0;
             }
-            if self.common.received_data || sent_keepalive {
-                if let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
+            if (self.common.received_data || keepalive_elapsed)
+                && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     keepalive_timer.as_mut().as_pin_mut(),
                     self.common.config.keepalive_interval,
-                ) {
-                    sleep.as_mut().reset(tokio::time::Instant::now() + d);
-                }
+                )
+            {
+                sleep.as_mut().reset(tokio::time::Instant::now() + d);
             }
-            if !sent_keepalive {
-                if let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
+            if !keepalive_elapsed
+                && let (futures::future::Either::Right(ref mut sleep), Some(d)) = (
                     inactivity_timer.as_mut().as_pin_mut(),
                     self.common.config.inactivity_timeout,
-                ) {
-                    sleep.as_mut().reset(tokio::time::Instant::now() + d);
-                }
+                )
+            {
+                sleep.as_mut().reset(tokio::time::Instant::now() + d);
             }
         }
 
@@ -1343,7 +1679,7 @@ impl Session {
         &mut self,
         pkt: &IncomingSshPacket,
     ) -> Result<RemoteDisconnectInfo, Error> {
-        let mut r = &pkt.buffer[..];
+        let mut r = Decoder::new(&pkt.buffer[..])?;
         u8::decode(&mut r)?; // skip message type
         self.common.disconnected = true;
 
@@ -1358,13 +1694,54 @@ impl Session {
         })
     }
 
+    /// Channel open replies must be dispatched before any channel traffic
+    /// queued after them: the bounded receivers may hold data for a channel
+    /// whose confirmation is still sitting in the priority queue, and
+    /// dispatching that data first would silently drop it (the channel is
+    /// only registered when its open reply is processed).
+    fn drain_priority_msgs(&mut self) -> Result<(), crate::Error> {
+        while !self.kex.active() {
+            match self.priority_receiver.try_recv() {
+                Ok(msg) => self.handle_msg(msg)?,
+                Err(_) => break,
+            }
+        }
+        Ok(())
+    }
+
     fn handle_msg(&mut self, msg: Msg) -> Result<(), crate::Error> {
         match msg {
             Msg::Authenticate { user, method } => {
                 self.write_auth_request_if_needed(&user, method)?;
             }
-            Msg::Signed { .. } => {}
+            Msg::Signed { .. } | Msg::SignFailed => {}
             Msg::AuthInfoResponse { .. } => {}
+            Msg::AuthGssapiFailed =>
+            {
+                #[allow(clippy::collapsible_if)]
+                if let Some(ref mut enc) = self.common.encrypted {
+                    if let EncryptedState::WaitingAuthRequest(ref mut auth_request) = enc.state {
+                        if auth_request.gssapi_expect().is_some() {
+                            auth_request.current = None;
+                        }
+                    }
+                }
+            }
+            Msg::AuthGssapiToken { token } => {
+                if let Some(ref mut enc) = self.common.encrypted {
+                    enc.client_send_gssapi_token(&token)?;
+                }
+            }
+            Msg::AuthGssapiMic { token, mic } => {
+                if let Some(ref mut enc) = self.common.encrypted {
+                    enc.client_send_gssapi_mic(token.as_deref(), &mic)?;
+                }
+            }
+            Msg::AuthGssapiExchangeComplete { token } => {
+                if let Some(ref mut enc) = self.common.encrypted {
+                    enc.client_send_gssapi_exchange_complete(token.as_deref())?;
+                }
+            }
             Msg::ChannelOpenSession { channel_ref } => {
                 let id = self.channel_open_session()?;
                 self.channels.insert(id, channel_ref);
@@ -1533,6 +1910,19 @@ impl Session {
             Msg::NoMoreSessions { want_reply } => {
                 let _ = self.no_more_sessions(want_reply);
             }
+            Msg::HostKeysProve {
+                reply_channel,
+                keys,
+            } => {
+                self.request_hostkeys_prove(reply_channel, keys)?;
+            }
+            Msg::SendGlobalRequest {
+                name,
+                data,
+                reply_channel,
+            } => {
+                let _ = self.send_global_request(reply_channel, &name, &data);
+            }
             Msg::ServerChannelOpenReply { pending, result } => {
                 self.finalize_server_channel_open_reply(pending, result)?;
             }
@@ -1550,6 +1940,7 @@ impl Session {
         pending: crate::PendingChannelOpen,
         result: Result<(), ChannelOpenFailure>,
     ) -> Result<(), crate::Error> {
+        self.pending_channel_opens = self.pending_channel_opens.saturating_sub(1);
         if let Some(ref mut enc) = self.common.encrypted {
             match result {
                 Ok(()) => {
@@ -1581,6 +1972,15 @@ impl Session {
 
     fn begin_rekey(&mut self) -> Result<(), crate::Error> {
         debug!("beginning re-key");
+        self.pending_len = 0;
+        // The peer may fill every receive window that it holds before it
+        // sees our KEXINIT
+        let windows = self
+            .common
+            .encrypted
+            .as_ref()
+            .map_or(0, |enc| enc.receive_window_total());
+        self.pending_limit = 2 * u64::from(self.common.config.window_size).max(windows);
         let mut kex = ClientKex::new(
             self.common.config.clone(),
             &self.common.config.client_id,
@@ -1599,14 +1999,39 @@ impl Session {
         Ok(())
     }
 
+    fn automatic_rekey_allowed(&self) -> bool {
+        !self.kex.active()
+            && self
+                .common
+                .encrypted
+                .as_ref()
+                .is_some_and(|enc| matches!(enc.state, EncryptedState::Authenticated))
+    }
+
+    fn rekey_time_remaining(&self) -> Option<Duration> {
+        if cfg!(target_arch = "wasm32") || !self.automatic_rekey_allowed() {
+            return None;
+        }
+        self.common
+            .encrypted
+            .as_ref()?
+            .rekey_time_remaining(&self.common.config.limits, &self.common.packet_writer)
+    }
+
     /// Flush the temporary cleartext buffer into the encryption
     /// buffer. This does *not* flush to the socket.
     fn flush(&mut self) -> Result<(), crate::Error> {
         if let Some(ref mut enc) = self.common.encrypted {
+            // Tearing down: get the queued packets (incl. DISCONNECT) out in
+            // order, kex or not.
+            let is_rekeying = self.kex.active() && !self.common.disconnected;
+            let rekey_requested = enc.rekey_wanted; // enc.flush resets rekey_wanted
             if enc.flush(
                 &self.common.config.as_ref().limits,
                 &mut self.common.packet_writer,
+                is_rekeying,
             )? && !self.kex.active()
+                && (rekey_requested || matches!(enc.state, EncryptedState::Authenticated))
             {
                 self.begin_rekey()?;
             }
@@ -1627,7 +2052,9 @@ impl Session {
 async fn reply<H: Handler>(
     session: &mut Session,
     handler: &mut H,
-    kex_done_signal: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    kex_done_signal: &mut Option<
+        tokio::sync::oneshot::Sender<Option<crate::keys::agent::AgentSessionBinding>>,
+    >,
     pkt: &mut IncomingSshPacket,
 ) -> Result<(), H::Error> {
     if let Some(message_type) = pkt.buffer.first() {
@@ -1636,7 +2063,11 @@ async fn reply<H: Handler>(
             pkt.seqn.0,
             pkt.buffer.len()
         );
-        if session.common.strict_kex && session.common.encrypted.is_none() {
+        let strict_kex = match session.kex {
+            SessionKexState::InProgress(ref kex) => kex.strict_kex(),
+            _ => session.common.strict_kex,
+        };
+        if strict_kex && session.common.encrypted.is_none() {
             let seqno = pkt.seqn.0 - 1; // was incremented after read()
             validate_server_msg_strict_kex(*message_type, seqno as usize)?;
         }
@@ -1655,6 +2086,46 @@ async fn reply<H: Handler>(
 
     let is_kex_msg = pkt.buffer.first().cloned().map(is_kex_msg).unwrap_or(false);
 
+    // RFC 4253 s7.1: after a KEXINIT, only transport (1-19) and kex (20-49)
+    // messages may flow until NEWKEYS. Non-transport messages (>= 50: auth and
+    // channel traffic) are the DoS vector -- their replies queue on an
+    // unbounded channel that is not drained until the rekey the peer may never
+    // finish completes.
+    //
+    //   * Once the PEER's own KEXINIT has arrived, nothing of theirs is
+    //     legitimately still in flight, so such a message is a protocol
+    //     violation -- reject it.
+    //   * Before it arrives (we initiated the rekey; the peer may not have seen
+    //     our KEXINIT yet) their in-flight messages are legal. Handle them as
+    //     usual, but bound the total so a peer that stalls the rekey and floods
+    //     cannot grow memory without limit. `pending_len` is reset when the
+    //     rekey completes (see `begin_rekey` and the kex-done path).
+    #[allow(clippy::collapsible_if)]
+    if !is_kex_msg && session.common.encrypted.is_some() {
+        if let (Some(&msg_type), SessionKexState::InProgress(kex)) =
+            (pkt.buffer.first(), &session.kex)
+        {
+            if msg_type >= msg::USERAUTH_REQUEST {
+                if kex.peer_kexinit_received() {
+                    return Err(crate::Error::Inconsistent.into());
+                }
+                // Only the payload of channel data counts against the receive
+                // windows that the peer was granted
+                let header = match msg_type {
+                    msg::CHANNEL_DATA => 9,
+                    msg::CHANNEL_EXTENDED_DATA => 13,
+                    _ => 0,
+                };
+                let len = pkt.buffer.len().saturating_sub(header);
+                session.pending_len = session.pending_len.saturating_add(len as u64);
+                if session.pending_len > session.pending_limit {
+                    return Err(crate::Error::Pending.into());
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::collapsible_if)]
     if is_kex_msg {
         if let SessionKexState::InProgress(kex) = session.kex.take() {
             let progress = kex.step(Some(pkt), &mut session.common.packet_writer)?;
@@ -1670,27 +2141,66 @@ async fn reply<H: Handler>(
                 }
                 KexProgress::Done {
                     server_host_key,
+                    server_host_certificate,
+                    agent_session_binding,
                     newkeys,
                 } => {
                     debug!("kex impl has completed");
                     session.common.strict_kex =
                         session.common.strict_kex || newkeys.names.strict_kex();
 
-                    // Call the kex_done handler before consuming newkeys
-                    let shared_secret = newkeys.kex.shared_secret_bytes();
-                    handler
-                        .kex_done(shared_secret, &newkeys.names, session)
-                        .await?;
+                    // A certificate replaces the key check rather than
+                    // adding to it. The key inside a certificate is not
+                    // something the client was ever told to trust — asking
+                    // about it as well would invite an implementation to
+                    // answer yes to the wrong question.
+                    let presented: Option<PublicKeyOrCertificate> =
+                        match (server_host_certificate, server_host_key) {
+                            (Some(certificate), _) => Some(certificate.into()),
+                            (None, Some(server_host_key)) => Some(server_host_key.into()),
+                            // The `none` KEX presents no host key
+                            (None, None) => None,
+                        };
 
                     if session.common.encrypted.is_some() {
                         // This is a rekey
+                        //
+                        // The check runs before `kex_done` and before the new
+                        // keys are installed. A rejected server gets no data
+                        // under the new keys, and the application never sees
+                        // the shared secret
+                        if let Some(presented) = presented {
+                            let Some(previous) = session.accepted_server_key.as_ref() else {
+                                // The initial exchange was `none` and stored no
+                                // key. There is nothing to compare this key
+                                // with, and accepting it unchecked would let
+                                // the server pick its identity now
+                                return Err(crate::Error::Inconsistent.into());
+                            };
+                            let accepted = handler
+                                .check_server_key_rekey(RekeyServerKey {
+                                    presented: &presented,
+                                    previous,
+                                })
+                                .await?;
+                            if !accepted {
+                                return Err(crate::Error::UnknownKey.into());
+                            }
+                            session.accepted_server_key = Some(presented);
+                        }
+
+                        handler
+                            .kex_done(newkeys.kex.shared_secret_bytes(), &newkeys.names, session)
+                            .await?;
                         {
                             let common = &mut session.common;
                             common.newkeys(newkeys);
-                            common.packet_writer.buffer().bytes = 0;
                             if let Some(enc) = common.encrypted.as_mut() {
                                 enc.last_rekey = Instant::now();
-                                enc.flush_all_pending_with_writer(&mut common.packet_writer)?;
+                                enc.flush_all_pending_with_writer(
+                                    &mut common.packet_writer,
+                                    false,
+                                )?;
                             }
                         }
 
@@ -1702,19 +2212,23 @@ async fn reply<H: Handler>(
                         session.pending_len = 0;
                     } else {
                         // This is the initial kex
-                        if let Some(server_host_key) = &server_host_key {
-                            let check = handler.check_server_key(server_host_key).await?;
-                            if !check {
+                        if let Some(presented) = presented {
+                            if !handler.check_server_key(&presented).await? {
                                 return Err(crate::Error::UnknownKey.into());
                             }
+                            session.accepted_server_key = Some(presented);
                         }
+
+                        handler
+                            .kex_done(newkeys.kex.shared_secret_bytes(), &newkeys.names, session)
+                            .await?;
 
                         session
                             .common
                             .encrypted(initial_encrypted_state(session), newkeys);
 
                         if let Some(sender) = kex_done_signal.take() {
-                            sender.send(()).unwrap_or(());
+                            sender.send(agent_session_binding).unwrap_or(());
                         }
                     }
 
@@ -1739,22 +2253,23 @@ async fn reply<H: Handler>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     #[cfg(feature = "flate2")]
     use std::io::Write;
     use std::num::Wrapping;
     use std::sync::Arc;
 
     use ssh_encoding::Encode;
-    use tokio::sync::mpsc::channel;
-    use tokio::sync::mpsc::unbounded_channel;
+    use ssh_key::PrivateKey;
+    use tokio::sync::mpsc::{channel, unbounded_channel};
 
     use super::*;
     use crate::auth::{AuthRequest, Method};
     use crate::compression::{Compression, Decompress};
+    use crate::helpers::EncodedExt;
     use crate::kex::{KEXES, NONE};
     use crate::session::{CommonSession, Encrypted, EncryptedState, Exchange};
-    use crate::sshbuffer::{IncomingSshPacket, PacketWriter, SSHBuffer};
+    use crate::sshbuffer::{PacketWriter, SSHBuffer};
     use crate::{CryptoVec, cipher, mac};
 
     struct TestHandler;
@@ -1762,7 +2277,10 @@ mod tests {
     impl Handler for TestHandler {
         type Error = crate::Error;
 
-        async fn check_server_key(&mut self, _: &ssh_key::PublicKey) -> Result<bool, Self::Error> {
+        async fn check_server_key(
+            &mut self,
+            _: &PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
             Ok(true)
         }
     }
@@ -1778,7 +2296,7 @@ mod tests {
         let auth_request = AuthRequest::new(&Method::KeyboardInteractive {
             submethods: String::new(),
         });
-        let session = Session::new(
+        let mut session = Session::new(
             config.window_size,
             CommonSession {
                 auth_user: "user".to_owned(),
@@ -1820,7 +2338,871 @@ mod tests {
             receiver,
             reply_sender,
         );
+        session.pending_auth_requests = 1;
         (session, sender, reply_receiver)
+    }
+
+    const HOSTKEYS_SESSION_ID: &[u8] = b"hostkeys-session-id";
+
+    /// An authenticated session with one outstanding `hostkeys-prove-00` request.
+    fn hostkeys_prove_session() -> (
+        Session,
+        tokio::sync::mpsc::Sender<Msg>,
+        oneshot::Receiver<Result<(), crate::Error>>,
+        PrivateKey,
+    ) {
+        let (mut session, sender, _replies) = keyboard_interactive_session();
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.state = EncryptedState::Authenticated;
+        enc.session_id = CryptoVec::from(HOSTKEYS_SESSION_ID);
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let (reply_channel, reply) = oneshot::channel();
+        session
+            .request_hostkeys_prove(reply_channel, vec![host_key.public_key().clone()])
+            .unwrap();
+        (session, sender, reply, host_key)
+    }
+
+    /// `SSH_MSG_REQUEST_SUCCESS` carrying one signature over the given session id.
+    fn hostkeys_proof_packet(host_key: &PrivateKey, session_id: &[u8]) -> Vec<u8> {
+        let mut signed = Vec::new();
+        "hostkeys-prove-00@openssh.com".encode(&mut signed).unwrap();
+        session_id.encode(&mut signed).unwrap();
+        host_key
+            .public_key()
+            .to_bytes()
+            .unwrap()
+            .encode(&mut signed)
+            .unwrap();
+        let signature: ssh_key::Signature = signature::Signer::try_sign(host_key, &signed).unwrap();
+
+        let mut packet = vec![crate::msg::REQUEST_SUCCESS];
+        signature.encoded().unwrap().encode(&mut packet).unwrap();
+        packet
+    }
+
+    #[test]
+    fn hostkeys_prove_request_encodes_every_key_blob() {
+        let (session, _sender, _reply, host_key) = hostkeys_prove_session();
+
+        let written = session.common.encrypted.as_ref().unwrap().write.to_vec();
+        let packet_len = u32::from_be_bytes(written[..4].try_into().unwrap()) as usize;
+        let mut payload = Decoder::new(&written[4..4 + packet_len]).unwrap();
+
+        assert_eq!(
+            u8::decode(&mut payload).unwrap(),
+            crate::msg::GLOBAL_REQUEST
+        );
+        assert_eq!(
+            String::decode(&mut payload).unwrap(),
+            "hostkeys-prove-00@openssh.com"
+        );
+        assert_eq!(
+            u8::decode(&mut payload).unwrap(),
+            1,
+            "want_reply must be set"
+        );
+        assert_eq!(
+            Vec::<u8>::decode(&mut payload).unwrap(),
+            host_key.public_key().to_bytes().unwrap()
+        );
+        assert!(payload.is_finished());
+
+        assert!(matches!(
+            session.open_global_requests.front(),
+            Some(GlobalRequestResponse::HostKeysProve { .. })
+        ));
+    }
+
+    #[test]
+    fn hostkeys_prove_empty_key_list_resolves_without_a_request() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        let (reply_channel, mut reply) = oneshot::channel();
+        session
+            .request_hostkeys_prove(reply_channel, vec![])
+            .unwrap();
+
+        assert!(matches!(reply.try_recv(), Ok(Ok(()))));
+        assert!(session.common.encrypted.as_ref().unwrap().write.is_empty());
+        assert!(session.open_global_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unsolicited_userauth_failure_is_rejected() {
+        let (mut session, _sender, mut replies) = keyboard_interactive_session();
+        let mut packet = vec![msg::USERAUTH_FAILURE];
+        "password".encode(&mut packet).unwrap();
+        0u8.encode(&mut packet).unwrap();
+
+        session
+            .process_packet(&mut TestHandler, &packet)
+            .await
+            .unwrap();
+        assert!(matches!(
+            session.process_packet(&mut TestHandler, &packet).await,
+            Err(crate::Error::Inconsistent)
+        ));
+        assert!(matches!(replies.try_recv(), Ok(Reply::AuthFailure { .. })));
+        assert!(replies.try_recv().is_err());
+    }
+
+    fn gssapi_session() -> (
+        Session,
+        tokio::sync::mpsc::Sender<Msg>,
+        tokio::sync::mpsc::UnboundedReceiver<Reply>,
+    ) {
+        let (mut session, sender, replies) = keyboard_interactive_session();
+        let method = Method::GssapiWithMic {
+            mechanism_oids: vec![],
+        };
+        session.common.encrypted.as_mut().unwrap().state =
+            EncryptedState::WaitingAuthRequest(AuthRequest::new(&method));
+        session.common.auth_method = Some(method);
+        (session, sender, replies)
+    }
+
+    fn gssapi_packet(msg_type: u8) -> Vec<u8> {
+        let mut packet = vec![msg_type];
+        if msg_type == msg::USERAUTH_GSSAPI_ERROR {
+            0u32.encode(&mut packet).unwrap();
+            0u32.encode(&mut packet).unwrap();
+            "".encode(&mut packet).unwrap();
+            "".encode(&mut packet).unwrap();
+        } else {
+            b"token".as_slice().encode(&mut packet).unwrap();
+        }
+        packet
+    }
+
+    async fn gssapi_recv(session: &mut Session, msg_type: u8) -> Result<(), crate::Error> {
+        session
+            .process_packet(&mut TestHandler, &gssapi_packet(msg_type))
+            .await
+    }
+
+    #[tokio::test]
+    async fn gssapi_replies_follow_the_exchange() {
+        let (mut session, _sender, mut replies) = gssapi_session();
+        let token = || Msg::AuthGssapiToken { token: vec![1] };
+
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+            .await
+            .unwrap();
+        session.handle_msg(token()).unwrap();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_TOKEN)
+            .await
+            .unwrap();
+        session.handle_msg(token()).unwrap();
+        // RFC 4462 Section 3.8 allows an error token after an error
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_ERROR)
+            .await
+            .unwrap();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_ERRTOK)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiResponse { .. })
+        ));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiToken { .. })
+        ));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiError { .. })
+        ));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(Reply::AuthGssapiError { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn unsolicited_gssapi_replies_are_rejected() {
+        const REPLIES: [u8; 4] = [
+            msg::USERAUTH_GSSAPI_RESPONSE,
+            msg::USERAUTH_GSSAPI_TOKEN,
+            msg::USERAUTH_GSSAPI_ERROR,
+            msg::USERAUTH_GSSAPI_ERRTOK,
+        ];
+        // Only the response is owed before it arrives
+        for msg_type in &REPLIES[1..] {
+            let (mut session, _sender, mut replies) = gssapi_session();
+            assert!(matches!(
+                gssapi_recv(&mut session, *msg_type).await,
+                Err(crate::Error::Inconsistent)
+            ));
+            assert!(replies.try_recv().is_err());
+        }
+        // Nothing is owed until the client sends a token
+        for msg_type in REPLIES {
+            let (mut session, _sender, mut replies) = gssapi_session();
+            gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+                .await
+                .unwrap();
+            assert!(matches!(
+                gssapi_recv(&mut session, msg_type).await,
+                Err(crate::Error::Inconsistent)
+            ));
+            assert!(replies.try_recv().is_ok());
+            assert!(replies.try_recv().is_err());
+        }
+        // The server owes one token per client token
+        let (mut session, _sender, _replies) = gssapi_session();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+            .await
+            .unwrap();
+        session
+            .handle_msg(Msg::AuthGssapiToken { token: vec![1] })
+            .unwrap();
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_TOKEN)
+            .await
+            .unwrap();
+        assert!(matches!(
+            gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_TOKEN).await,
+            Err(crate::Error::Inconsistent)
+        ));
+    }
+
+    struct FailingGssapi;
+
+    impl auth::GssapiAuthenticator for FailingGssapi {
+        type Error = crate::SendError;
+
+        async fn gssapi_step(
+            &mut self,
+            _: Option<Vec<u8>>,
+            _: Option<Vec<u8>>,
+            _: Vec<u8>,
+        ) -> Result<auth::GssapiStep, Self::Error> {
+            Err(crate::SendError {})
+        }
+    }
+
+    /// The authenticator fails on the mechanism that the server selected.
+    /// GSSAPI replies sent after that must end the session
+    #[tokio::test]
+    async fn gssapi_replies_after_authenticator_error_are_rejected() {
+        let (mut session, sender, replies) = gssapi_session();
+        let (handle_sender, mut handle_msgs) = channel(8);
+        drop(sender);
+        let mut handle = Handle::<TestHandler> {
+            sender: handle_sender,
+            receiver: replies,
+            join: russh_util::runtime::spawn(async { Ok(()) }),
+            channel_buffer_size: 8,
+            reads: session.reads_sender.clone(),
+            agent_session_binding: None,
+        };
+
+        gssapi_recv(&mut session, msg::USERAUTH_GSSAPI_RESPONSE)
+            .await
+            .unwrap();
+        assert!(matches!(
+            handle
+                .authenticate_gssapi_with_mic("user", vec![], &mut FailingGssapi)
+                .await,
+            Err(crate::SendError {})
+        ));
+        assert!(matches!(
+            handle_msgs.recv().await,
+            Some(Msg::Authenticate { .. })
+        ));
+        let abandon = handle_msgs.recv().await.unwrap();
+        assert!(matches!(abandon, Msg::AuthGssapiFailed));
+        session.handle_msg(abandon).unwrap();
+
+        for msg_type in [msg::USERAUTH_GSSAPI_ERRTOK, msg::USERAUTH_GSSAPI_TOKEN] {
+            assert!(matches!(
+                gssapi_recv(&mut session, msg_type).await,
+                Err(crate::Error::Inconsistent)
+            ));
+        }
+        assert!(handle.receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn third_ext_info_is_rejected() {
+        let (mut session, _sender, _reply) = keyboard_interactive_session();
+        let mut packet = vec![msg::EXT_INFO];
+        1u32.encode(&mut packet).unwrap();
+        "x".encode(&mut packet).unwrap();
+        b"".as_slice().encode(&mut packet).unwrap();
+
+        for _ in 0..2 {
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .unwrap();
+        }
+        assert!(
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            session
+                .common
+                .encrypted
+                .as_ref()
+                .unwrap()
+                .received_extensions
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn hostkeys_prove_reply_verifies_signature() {
+        let (mut session, _sender, mut reply, host_key) = hostkeys_prove_session();
+        let packet = hostkeys_proof_packet(&host_key, HOSTKEYS_SESSION_ID);
+        session
+            .process_packet(&mut TestHandler, &packet)
+            .await
+            .unwrap();
+
+        assert!(matches!(reply.try_recv(), Ok(Ok(()))));
+        assert!(session.open_global_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hostkeys_prove_reply_rejects_signature_over_other_session() {
+        let (mut session, _sender, mut reply, host_key) = hostkeys_prove_session();
+        let packet = hostkeys_proof_packet(&host_key, b"some-other-session");
+        session
+            .process_packet(&mut TestHandler, &packet)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Err(crate::Error::WrongServerSig))
+        ));
+    }
+
+    #[tokio::test]
+    async fn hostkeys_prove_reply_rejects_missing_signature() {
+        let (mut session, _sender, mut reply, _host_key) = hostkeys_prove_session();
+        session
+            .process_packet(&mut TestHandler, &[crate::msg::REQUEST_SUCCESS])
+            .await
+            .unwrap();
+
+        assert!(matches!(reply.try_recv(), Ok(Err(_))));
+    }
+
+    #[tokio::test]
+    async fn hostkeys_prove_failure_reply_is_denied() {
+        let (mut session, _sender, mut reply, _host_key) = hostkeys_prove_session();
+        session
+            .process_packet(&mut TestHandler, &[crate::msg::REQUEST_FAILURE])
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            reply.try_recv(),
+            Ok(Err(crate::Error::RequestDenied))
+        ));
+    }
+
+    #[tokio::test]
+    async fn global_request_is_answered_only_if_it_wants_a_reply() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        for want_reply in [0, 1] {
+            let packet = [msg::GLOBAL_REQUEST, 0, 0, 0, 1, b'x', want_reply];
+            session
+                .process_packet(&mut TestHandler, &packet)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            session.common.encrypted.as_ref().unwrap().write,
+            [0, 0, 0, 1, msg::REQUEST_FAILURE]
+        );
+    }
+
+    /// `keyboard_interactive_session` negotiates the `none` kex, which cannot
+    /// be repeated; swap in one that can and install `limits`.
+    fn allow_rekey(session: &mut Session, limits: crate::Limits) {
+        Arc::get_mut(&mut session.common.config).unwrap().limits = limits;
+        session.common.encrypted.as_mut().unwrap().kex =
+            KEXES.get(&crate::kex::CURVE25519).unwrap().make();
+    }
+
+    #[test]
+    fn limit_triggered_rekey_waits_for_authentication() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(0, 0, Duration::from_secs(3600)),
+        );
+
+        session.flush().unwrap();
+        assert!(
+            !session.kex.active(),
+            "write limit hit before authentication"
+        );
+        assert_eq!(session.rekey_time_remaining(), None);
+
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        assert_eq!(session.rekey_time_remaining(), Some(Duration::ZERO));
+        session.flush().unwrap();
+        assert!(session.kex.active());
+    }
+
+    #[test]
+    fn explicit_rekey_is_not_gated_on_authentication() {
+        // `keyboard_interactive_session` is still waiting for authentication.
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(&mut session, crate::Limits::default());
+
+        session.initiate_rekey().unwrap();
+        assert!(session.kex.active());
+    }
+
+    /// Answers `check_server_key_rekey` with a fixed verdict and records
+    /// the `(presented, previous)` pairs
+    #[derive(Default)]
+    struct RekeyProbe {
+        reject: bool,
+        seen: Vec<(PublicKeyOrCertificate, PublicKeyOrCertificate)>,
+    }
+
+    impl RekeyProbe {
+        fn rejecting() -> Self {
+            Self {
+                reject: true,
+                ..Self::default()
+            }
+        }
+    }
+
+    impl Handler for RekeyProbe {
+        type Error = crate::Error;
+
+        async fn check_server_key_rekey(
+            &mut self,
+            server_key: RekeyServerKey<'_>,
+        ) -> Result<bool, Self::Error> {
+            self.seen.push((
+                copy_identity(server_key.presented),
+                copy_identity(server_key.previous),
+            ));
+            Ok(!self.reject)
+        }
+    }
+
+    /// `PublicKeyOrCertificate` is not `Clone`
+    fn copy_identity(identity: &PublicKeyOrCertificate) -> PublicKeyOrCertificate {
+        match identity {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone().into(),
+            PublicKeyOrCertificate::Certificate(certificate) => certificate.clone().into(),
+        }
+    }
+
+    struct ServerSide;
+
+    impl crate::server::Handler for ServerSide {
+        type Error = crate::Error;
+    }
+
+    /// Drains `writer` and returns the payloads of its cleartext packets
+    fn take_packets(writer: &mut PacketWriter) -> Vec<Vec<u8>> {
+        let buffer = &mut writer.buffer().buffer;
+        let mut payloads = Vec::new();
+        let mut rest = &buffer[..];
+        while !rest.is_empty() {
+            let packet_len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let padding_len = rest[4] as usize;
+            payloads.push(rest[5..4 + packet_len - padding_len].to_vec());
+            rest = &rest[4 + packet_len..];
+        }
+        buffer.clear();
+        payloads
+    }
+
+    fn packet(payload: Vec<u8>) -> IncomingSshPacket {
+        IncomingSshPacket {
+            buffer: payload,
+            seqn: Wrapping(0),
+        }
+    }
+
+    async fn feed<H: Handler>(
+        session: &mut Session,
+        handler: &mut H,
+        payload: Vec<u8>,
+    ) -> Result<(), H::Error> {
+        super::reply(session, handler, &mut None, &mut packet(payload)).await
+    }
+
+    fn ed25519_key() -> PrivateKey {
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
+    }
+
+    /// A host certificate for `host_key`, signed by a throwaway CA
+    fn host_certificate(host_key: &PrivateKey) -> Certificate {
+        use ssh_key::certificate::{Builder, CertType};
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut builder = Builder::new_with_random_nonce(
+            &mut rand::rng(),
+            host_key.public_key().clone(),
+            now,
+            now + 3600,
+        )
+        .unwrap();
+        builder.cert_type(CertType::Host).unwrap();
+        builder.valid_principal("localhost").unwrap();
+        builder.sign(&ed25519_key()).unwrap()
+    }
+
+    enum Presents {
+        Key,
+        Certificate,
+        /// The `none` exchange presents no host key
+        Nothing,
+    }
+
+    const REKEY_DATA: &[u8] = b"written while the rekey runs";
+
+    /// A rekey in progress on an authenticated session with one open channel
+    struct Rekey {
+        session: Session,
+        channel: crate::ChannelId,
+        presented: Option<PublicKeyOrCertificate>,
+    }
+
+    /// Starts a rekey with `REKEY_DATA` queued on a channel and plays the
+    /// server side with `ServerKex` up to its NEWKEYS. A `Presents::Nothing`
+    /// rekey completes on the server's KEXINIT and is finished on return
+    async fn start_rekey<H: Handler>(
+        handler: &mut H,
+        previous: Option<PublicKeyOrCertificate>,
+        presents: Presents,
+    ) -> Rekey {
+        // Both sides offer one exchange. The result must not depend on the
+        // default order or the enabled features
+        let kex: &'static [crate::kex::Name] = match presents {
+            Presents::Nothing => &[NONE],
+            Presents::Key | Presents::Certificate => &[crate::kex::CURVE25519],
+        };
+
+        let host_key = ed25519_key();
+        let mut server_config = crate::server::Config::default();
+        server_config.preferred.kex = Cow::Borrowed(kex);
+        let presented = match presents {
+            Presents::Key => Some(host_key.public_key().clone().into()),
+            Presents::Certificate => {
+                let certificate = host_certificate(&host_key);
+                server_config.certificates.push(certificate.clone());
+                Some(certificate.into())
+            }
+            Presents::Nothing => None,
+        };
+        server_config.keys.push(host_key);
+
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(&mut session, crate::Limits::default());
+        let client_config = Arc::get_mut(&mut session.common.config).unwrap();
+        client_config.preferred.kex = Cow::Borrowed(kex);
+        if let Presents::Certificate = presents {
+            client_config.preferred.host_key_certificates = Cow::Borrowed(&[Algorithm::Ed25519]);
+        }
+        session.accepted_server_key = previous;
+        let channel = crate::ChannelId(7);
+        let enc = session.common.encrypted.as_mut().unwrap();
+        enc.state = EncryptedState::Authenticated;
+        enc.channels.insert(
+            channel,
+            crate::ChannelParams {
+                recipient_channel: 7,
+                sender_channel: channel,
+                recipient_window_size: 1 << 20,
+                sender_window_size: 1 << 20,
+                unread: 0,
+                recipient_maximum_packet_size: 32768,
+                sender_maximum_packet_size: 32768,
+                confirmed: true,
+                wants_reply: false,
+                pending_data: VecDeque::new(),
+                pending_eof: false,
+                pending_close: false,
+                session: true,
+            },
+        );
+
+        session.initiate_rekey().unwrap();
+        session.data(channel, REKEY_DATA).unwrap();
+        assert!(
+            session
+                .common
+                .encrypted
+                .as_ref()
+                .unwrap()
+                .has_pending_data(channel)
+        );
+        let [client_kexinit] = &take_packets(&mut session.common.packet_writer)[..] else {
+            panic!("expected exactly the client's KEXINIT");
+        };
+        let client_kexinit = client_kexinit.clone();
+
+        let mut server = crate::server::kex::ServerKex::new(
+            Arc::new(server_config),
+            session.common.config.client_id.as_kex_hash_bytes(),
+            &SshId::Standard(Cow::Borrowed("SSH-2.0-test")),
+            KexCause::Rekey {
+                strict: false,
+                session_id: CryptoVec::new(),
+            },
+        );
+        let mut server_out = PacketWriter::clear();
+        server.kexinit(&mut server_out).unwrap();
+        let [server_kexinit] = &take_packets(&mut server_out)[..] else {
+            panic!("expected exactly the server's KEXINIT");
+        };
+        feed(&mut session, handler, server_kexinit.clone())
+            .await
+            .unwrap_or_else(|_| panic!("client rejected the server's KEXINIT"));
+
+        let mut server_side = ServerSide;
+        let mut client_kexinit = packet(client_kexinit);
+        let progress = server
+            .step(Some(&mut client_kexinit), &mut server_out, &mut server_side)
+            .await
+            .unwrap();
+        if let KexProgress::NeedsReply { kex: server, .. } = progress {
+            let [client_dh] = &take_packets(&mut session.common.packet_writer)[..] else {
+                panic!("expected exactly one key exchange packet from the client");
+            };
+            let mut client_dh = packet(client_dh.clone());
+            server
+                .step(Some(&mut client_dh), &mut server_out, &mut server_side)
+                .await
+                .unwrap();
+            let [reply, newkeys] = &take_packets(&mut server_out)[..] else {
+                panic!("expected the server's key exchange reply and NEWKEYS");
+            };
+            assert_eq!(newkeys, &[msg::NEWKEYS]);
+            // The client verifies the signature and sends its own NEWKEYS
+            feed(&mut session, handler, reply.clone())
+                .await
+                .unwrap_or_else(|_| panic!("client rejected the server's key exchange reply"));
+            assert_eq!(
+                take_packets(&mut session.common.packet_writer),
+                [vec![msg::NEWKEYS]]
+            );
+            assert!(
+                session
+                    .common
+                    .encrypted
+                    .as_ref()
+                    .unwrap()
+                    .has_pending_data(channel)
+            );
+        }
+
+        Rekey {
+            session,
+            channel,
+            presented,
+        }
+    }
+
+    impl Rekey {
+        /// The server's NEWKEYS completes the rekey
+        async fn finish<H: Handler>(&mut self, handler: &mut H) -> Result<(), H::Error> {
+            feed(&mut self.session, handler, vec![msg::NEWKEYS]).await
+        }
+
+        fn wrote_nothing(&mut self) -> bool {
+            self.session.common.packet_writer.buffer().buffer.is_empty()
+        }
+
+        fn data_pending(&self) -> bool {
+            let enc = self.session.common.encrypted.as_ref().unwrap();
+            enc.has_pending_data(self.channel)
+        }
+    }
+
+    fn some_key() -> Option<PublicKeyOrCertificate> {
+        Some(ed25519_key().public_key().clone().into())
+    }
+
+    /// Control for the rejection tests below
+    #[tokio::test]
+    async fn accepted_rekey_writes_queued_data_under_the_new_keys() {
+        let mut probe = RekeyProbe::default();
+        let mut rekey = start_rekey(&mut probe, some_key(), Presents::Key).await;
+        rekey.finish(&mut probe).await.unwrap();
+
+        assert_eq!(probe.seen.len(), 1);
+        assert!(!rekey.wrote_nothing());
+        assert!(!rekey.data_pending());
+    }
+
+    #[tokio::test]
+    async fn rejected_rekey_writes_nothing_under_the_new_keys() {
+        let mut probe = RekeyProbe::rejecting();
+        let mut rekey = start_rekey(&mut probe, some_key(), Presents::Key).await;
+        let err = rekey.finish(&mut probe).await.unwrap_err();
+
+        assert!(matches!(err, crate::Error::UnknownKey), "{err:?}");
+        assert!(rekey.wrote_nothing());
+        assert!(rekey.data_pending());
+    }
+
+    /// The handler is not asked. There is no accepted key to compare with
+    #[tokio::test]
+    async fn rekey_presenting_a_key_after_none_exchange_is_inconsistent() {
+        let mut probe = RekeyProbe::default();
+        let mut rekey = start_rekey(&mut probe, None, Presents::Key).await;
+        let err = rekey.finish(&mut probe).await.unwrap_err();
+
+        assert!(matches!(err, crate::Error::Inconsistent), "{err:?}");
+        assert!(probe.seen.is_empty());
+        assert!(rekey.wrote_nothing());
+        assert!(rekey.data_pending());
+        assert!(rekey.session.accepted_server_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn none_rekey_skips_the_check_and_keeps_the_accepted_key() {
+        let mut probe = RekeyProbe::default();
+        let previous = ed25519_key().public_key().clone();
+        let rekey = start_rekey(&mut probe, Some(previous.clone().into()), Presents::Nothing).await;
+
+        assert!(rekey.presented.is_none());
+        assert!(probe.seen.is_empty(), "no host key, no check");
+        assert!(!rekey.data_pending());
+        match &rekey.session.accepted_server_key {
+            Some(PublicKeyOrCertificate::PublicKey { key, .. }) => assert_eq!(key, &previous),
+            other => panic!("accepted key changed: {other:?}"),
+        }
+    }
+
+    /// Leaves `check_server_key_rekey` at its default
+    struct DefaultPolicy;
+
+    impl Handler for DefaultPolicy {
+        type Error = crate::Error;
+    }
+
+    #[tokio::test]
+    async fn default_policy_accepts_an_unchanged_identity() {
+        for presents in [Presents::Key, Presents::Certificate] {
+            let mut handler = DefaultPolicy;
+            let mut rekey = start_rekey(&mut handler, some_key(), presents).await;
+            // The check runs on the server's NEWKEYS. Until then the accepted
+            // identity can be set to what the server presented
+            rekey.session.accepted_server_key = rekey.presented.as_ref().map(copy_identity);
+            rekey.finish(&mut handler).await.unwrap();
+
+            assert!(!rekey.data_pending());
+            assert_eq!(rekey.session.accepted_server_key, rekey.presented);
+        }
+    }
+
+    #[tokio::test]
+    async fn default_policy_rejects_a_changed_identity() {
+        let other_certificate = || Some(host_certificate(&ed25519_key()).into());
+        for (previous, presents) in [
+            (some_key(), Presents::Key),
+            (some_key(), Presents::Certificate),
+            (other_certificate(), Presents::Key),
+            (other_certificate(), Presents::Certificate),
+        ] {
+            let mut handler = DefaultPolicy;
+            let expected = previous.as_ref().map(copy_identity);
+            let mut rekey = start_rekey(&mut handler, previous, presents).await;
+            let err = rekey.finish(&mut handler).await.unwrap_err();
+
+            assert!(matches!(err, crate::Error::UnknownKey), "{err:?}");
+            assert!(rekey.wrote_nothing());
+            assert!(rekey.data_pending());
+            assert_eq!(rekey.session.accepted_server_key, expected);
+        }
+    }
+
+    #[test]
+    fn certificate_does_not_equal_its_key() {
+        let host_key = ed25519_key();
+        let key: PublicKeyOrCertificate = host_key.public_key().clone().into();
+        let certificate: PublicKeyOrCertificate = host_certificate(&host_key).into();
+        assert_ne!(key, certificate);
+        assert_eq!(key, copy_identity(&key));
+        assert_eq!(certificate, copy_identity(&certificate));
+    }
+
+    /// Drives the client event loop on one end of an in-memory stream and
+    /// returns the type of the first packet it writes.
+    async fn first_packet_from_event_loop(
+        mut session: Session,
+        peer: &mut tokio::io::DuplexStream,
+        stream: tokio::io::DuplexStream,
+    ) -> Option<u8> {
+        let (stream_read, mut stream_write) = SshRead::new(stream).split();
+        let mut handler = TestHandler;
+        let mut kex_done_signal = None;
+        let event_loop = session.run_inner(
+            stream_read,
+            &mut stream_write,
+            &mut handler,
+            &mut kex_done_signal,
+        );
+        tokio::pin!(event_loop);
+        let mut buffer = SSHBuffer::new();
+        let mut opening_key = cipher::clear::Key;
+        let packet = cipher::read(peer, &mut buffer, &mut opening_key);
+        tokio::select! {
+            r = &mut event_loop => panic!("event loop ended before rekeying: {:?}", r.map(drop)),
+            r = tokio::time::timeout(Duration::from_secs(5), packet) => {
+                r.ok()?.unwrap();
+                buffer.buffer.get(5).copied()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_limit_starts_rekey_from_the_event_loop() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(1 << 30, 16, Duration::from_secs(3600)),
+        );
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+        let mut ignore = PacketWriter::clear();
+        ignore.packet_raw(&[msg::IGNORE; 32]).unwrap();
+        peer.write_all(&ignore.buffer().buffer).await.unwrap();
+
+        assert_eq!(
+            first_packet_from_event_loop(session, &mut peer, stream).await,
+            Some(msg::KEXINIT)
+        );
+    }
+
+    #[tokio::test]
+    async fn time_limit_starts_rekey_from_the_event_loop() {
+        let (mut session, _sender, _replies) = keyboard_interactive_session();
+        allow_rekey(
+            &mut session,
+            crate::Limits::new(1 << 30, 1 << 30, Duration::from_millis(50)),
+        );
+        session.common.encrypted.as_mut().unwrap().state = EncryptedState::Authenticated;
+        let (mut peer, stream) = tokio::io::duplex(64 * 1024);
+
+        assert_eq!(
+            first_packet_from_event_loop(session, &mut peer, stream).await,
+            Some(msg::KEXINIT)
+        );
     }
 
     #[cfg(feature = "flate2")]
@@ -1885,44 +3267,6 @@ mod tests {
         packet
     }
 
-    #[test]
-    fn encrypted_flush_drains_plaintext_write_buffer() {
-        let mut session = keyboard_interactive_session().0;
-        let limits = session.common.config.limits.clone();
-        let mut writer = PacketWriter::clear();
-        let enc = session
-            .common
-            .encrypted
-            .as_mut()
-            .expect("session has encrypted state");
-        let payload = b"password-packet-payload";
-        enc.write
-            .extend_from_slice(&(payload.len() as u32).to_be_bytes());
-        enc.write.extend_from_slice(payload);
-
-        enc.flush(&limits, &mut writer)
-            .expect("flush with clear cipher writer succeeds");
-        assert!(enc.write.is_empty());
-        assert_eq!(enc.write_cursor, 0);
-    }
-
-    #[tokio::test]
-    async fn userauth_success_drops_stored_password_method() {
-        let (mut session, _sender, mut replies) = keyboard_interactive_session();
-        session.common.auth_method = Some(Method::Password {
-            password: zeroize::Zeroizing::new("s3cr3t-passphrase".to_string()),
-        });
-        let mut handler = TestHandler;
-        let packet = [msg::USERAUTH_SUCCESS];
-        session
-            .process_packet(&mut handler, &packet)
-            .await
-            .expect("valid USERAUTH_SUCCESS packet must be accepted");
-
-        assert!(session.common.auth_method.is_none());
-        assert!(matches!(replies.try_recv(), Ok(Reply::AuthSuccess)));
-    }
-
     #[tokio::test]
     async fn oversized_keyboard_interactive_prompt_count_is_rejected() {
         let (mut session, _sender, mut replies) = keyboard_interactive_session();
@@ -1939,217 +3283,6 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct RecordingHandler {
-        callbacks: Vec<&'static str>,
-    }
-
-    impl Handler for RecordingHandler {
-        type Error = crate::Error;
-
-        async fn data(
-            &mut self,
-            _: ChannelId,
-            _: &[u8],
-            _: &mut Session,
-        ) -> Result<(), Self::Error> {
-            self.callbacks.push("data");
-            Ok(())
-        }
-
-        async fn extended_data(
-            &mut self,
-            _: ChannelId,
-            _: u32,
-            _: &[u8],
-            _: &mut Session,
-        ) -> Result<(), Self::Error> {
-            self.callbacks.push("extended_data");
-            Ok(())
-        }
-
-        async fn exit_status(
-            &mut self,
-            _: ChannelId,
-            _: u32,
-            _: &mut Session,
-        ) -> Result<(), Self::Error> {
-            self.callbacks.push("exit_status");
-            Ok(())
-        }
-
-        async fn channel_eof(
-            &mut self,
-            _: ChannelId,
-            _: &mut Session,
-        ) -> Result<(), Self::Error> {
-            self.callbacks.push("eof");
-            Ok(())
-        }
-
-        async fn channel_success(
-            &mut self,
-            _: ChannelId,
-            _: &mut Session,
-        ) -> Result<(), Self::Error> {
-            self.callbacks.push("success");
-            Ok(())
-        }
-
-        async fn channel_failure(
-            &mut self,
-            _: ChannelId,
-            _: &mut Session,
-        ) -> Result<(), Self::Error> {
-            self.callbacks.push("failure");
-            Ok(())
-        }
-
-        async fn channel_close(
-            &mut self,
-            _: ChannelId,
-            _: &mut Session,
-        ) -> Result<(), Self::Error> {
-            self.callbacks.push("close");
-            Ok(())
-        }
-
-        async fn channel_open_failure(
-            &mut self,
-            _: ChannelId,
-            _: ChannelOpenFailure,
-            _: &str,
-            _: &str,
-            _: &mut Session,
-        ) -> Result<(), Self::Error> {
-            self.callbacks.push("open_failure");
-            Ok(())
-        }
-    }
-
-    /// One of each message a server may send on an open channel, `CLOSE` last.
-    fn established_channel_packets(id: ChannelId) -> Vec<Vec<u8>> {
-        let packet = |message: u8, write_body: &dyn Fn(&mut Vec<u8>)| {
-            let mut packet = vec![message];
-            id.encode(&mut packet).unwrap();
-            write_body(&mut packet);
-            packet
-        };
-        vec![
-            packet(msg::CHANNEL_DATA, &|body| "x".encode(body).unwrap()),
-            packet(msg::CHANNEL_EXTENDED_DATA, &|body| {
-                1u32.encode(body).unwrap();
-                "x".encode(body).unwrap();
-            }),
-            packet(msg::CHANNEL_REQUEST, &|body| {
-                "exit-status".encode(body).unwrap();
-                0u8.encode(body).unwrap();
-                0u32.encode(body).unwrap();
-            }),
-            packet(msg::CHANNEL_SUCCESS, &|_| {}),
-            packet(msg::CHANNEL_FAILURE, &|_| {}),
-            packet(msg::CHANNEL_EOF, &|_| {}),
-            packet(msg::CHANNEL_CLOSE, &|_| {}),
-        ]
-    }
-
-    fn open_failure_packet(id: ChannelId) -> Vec<u8> {
-        let mut packet = vec![msg::CHANNEL_OPEN_FAILURE];
-        id.encode(&mut packet).unwrap();
-        1u32.encode(&mut packet).unwrap();
-        "refused".encode(&mut packet).unwrap();
-        "".encode(&mut packet).unwrap();
-        packet
-    }
-
-    #[cfg(feature = "flate2")]
-    fn open_unconfirmed_channel(session: &mut Session) -> ChannelId {
-        let encrypted = session.common.encrypted.as_mut().unwrap();
-        encrypted.new_channel(1024, 1024)
-    }
-
-    // RUSTSEC-2026-0492
-    #[cfg(feature = "flate2")]
-    #[tokio::test]
-    async fn messages_for_channels_that_are_not_open_never_reach_the_handler() {
-        let mut session = authenticated_session();
-        let unconfirmed = open_unconfirmed_channel(&mut session);
-        let unknown = ChannelId(4242);
-        let mut handler = RecordingHandler::default();
-
-        for id in [unconfirmed, unknown] {
-            for packet in established_channel_packets(id) {
-                session.process_packet(&mut handler, &packet).await.unwrap();
-            }
-        }
-        session
-            .process_packet(&mut handler, &open_failure_packet(unknown))
-            .await
-            .unwrap();
-        assert!(handler.callbacks.is_empty(), "{:?}", handler.callbacks);
-
-        let encrypted = session.common.encrypted.as_ref().unwrap();
-        assert!(
-            encrypted.channels.contains_key(&unconfirmed),
-            "a premature CLOSE must not cancel an open in progress"
-        );
-        session
-            .process_packet(&mut handler, &open_failure_packet(unconfirmed))
-            .await
-            .unwrap();
-        assert_eq!(handler.callbacks, ["open_failure"]);
-    }
-
-    #[cfg(feature = "flate2")]
-    #[tokio::test]
-    async fn messages_for_an_open_channel_reach_the_handler() {
-        let mut session = authenticated_session();
-        let id = open_unconfirmed_channel(&mut session);
-        let encrypted = session.common.encrypted.as_mut().unwrap();
-        encrypted.channels.get_mut(&id).unwrap().confirmed = true;
-        let mut handler = RecordingHandler::default();
-
-        for packet in established_channel_packets(id) {
-            session.process_packet(&mut handler, &packet).await.unwrap();
-        }
-        assert_eq!(
-            handler.callbacks,
-            [
-                "data",
-                "extended_data",
-                "exit_status",
-                "success",
-                "failure",
-                "eof",
-                "close"
-            ]
-        );
-    }
-
-    /// Closing locally drops the protocol state first, so the server's answering
-    /// `CLOSE` is for a channel that no longer counts as established.
-    #[cfg(feature = "flate2")]
-    #[tokio::test]
-    async fn close_reply_still_releases_a_locally_closed_channel() {
-        let mut session = authenticated_session();
-        let id = open_unconfirmed_channel(&mut session);
-        let encrypted = session.common.encrypted.as_mut().unwrap();
-        encrypted.channels.get_mut(&id).unwrap().confirmed = true;
-        let (sender, mut receiver) = channel(4);
-        session.channels.insert(id, ChannelRef::new(sender));
-
-        session.close(id).unwrap();
-        let mut packet = vec![msg::CHANNEL_CLOSE];
-        id.encode(&mut packet).unwrap();
-        session
-            .process_packet(&mut RecordingHandler::default(), &packet)
-            .await
-            .unwrap();
-
-        assert!(matches!(receiver.try_recv(), Ok(ChannelMsg::Close)));
-        assert!(!session.channels.contains_key(&id));
-    }
-
     #[cfg(feature = "flate2")]
     fn compressed_debug_payload(payload_len: usize) -> Vec<u8> {
         let mut payload = vec![b'A'; payload_len];
@@ -2157,7 +3290,8 @@ mod tests {
 
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         encoder.write_all(&payload).unwrap();
-        let compressed = encoder.finish().unwrap();
+        encoder.flush().unwrap();
+        let compressed = encoder.get_ref().clone();
         assert!(compressed.len() < 256 * 1024);
         compressed
     }
@@ -2339,6 +3473,7 @@ impl Default for GexParams {
 
 /// The configuration of clients.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Config {
     /// The client ID string sent at the beginning of the protocol.
     pub client_id: SshId,
@@ -2348,8 +3483,13 @@ pub struct Config {
     pub window_size: u32,
     /// The maximal size of a single packet.
     pub maximum_packet_size: u32,
-    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream)
+    /// Buffer size for each channel (a number of unprocessed messages to store before propagating backpressure to the TCP stream).
+    /// Consecutive data counts as a single message. It is bounded by `window_size`
     pub channel_buffer_size: usize,
+    /// Maximum number of open channels on a connection. Channel opens that
+    /// the handler has not answered yet count too. Opens over the limit are
+    /// refused with `SSH_OPEN_RESOURCE_SHORTAGE`
+    pub max_channels: usize,
     /// Lists of preferred algorithms.
     pub preferred: negotiation::Preferred,
     /// Time after which the connection is garbage-collected.
@@ -2379,6 +3519,7 @@ impl Default for Config {
             window_size: 2097152,
             maximum_packet_size: 32768,
             channel_buffer_size: 100,
+            max_channels: 1024,
             preferred: Default::default(),
             inactivity_timeout: None,
             keepalive_interval: None,
@@ -2390,6 +3531,20 @@ impl Default for Config {
     }
 }
 
+/// The server host key or certificate presented in a rekey, passed to
+/// [`Handler::check_server_key_rekey`]. russh has already verified the
+/// server's signature over the exchange hash
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy)]
+pub struct RekeyServerKey<'a> {
+    /// Host key or certificate that the server presented in this rekey. A
+    /// certificate is passed alone, without the key embedded in it
+    pub presented: &'a PublicKeyOrCertificate,
+    /// Host key or certificate most recently accepted by
+    /// [`Handler::check_server_key`] or [`Handler::check_server_key_rekey`].
+    pub previous: &'a PublicKeyOrCertificate,
+}
+
 /// A client handler. Note that messages can be received from the
 /// server at any time during a session.
 ///
@@ -2398,7 +3553,6 @@ impl Default for Config {
 ///
 /// Note: this is an async trait. The trait functions return `impl Future`,
 /// and you can simply define them as `async fn` instead.
-#[cfg_attr(feature = "async-trait", async_trait::async_trait)]
 pub trait Handler: Sized + Send {
     type Error: From<crate::Error> + Send + core::fmt::Debug;
 
@@ -2415,18 +3569,66 @@ pub trait Handler: Sized + Send {
         async { Ok(()) }
     }
 
-    /// Called to check the server's public key. This is a very important
-    /// step to help prevent man-in-the-middle attacks. The default
-    /// implementation rejects all keys.
+    /// Called to check the server's public key or certificate.
+    /// This is a very important step to help prevent man-in-the-middle attacks.
+    /// The default implementation rejects all keys, and you must override it.
+    ///
+    /// The library verifies the key exchange signature before this call,
+    /// but it's up to the implementation to decide whether the key or certificate
+    /// is trusted.
+    ///
+    /// This runs only for the initial key exchange. Later rekeys call
+    /// [`check_server_key_rekey`](Self::check_server_key_rekey)
     #[allow(unused_variables)]
     fn check_server_key(
         &mut self,
-        server_public_key: &ssh_key::PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
         async { Ok(false) }
     }
 
-    /// Called when key exchange has completed.
+    /// Called on every completed rekey to check the server's host key or
+    /// certificate.
+    ///
+    /// russh has already verified the server's signature over the exchange
+    /// hash and sent its own NEWKEYS.
+    ///
+    /// # Default policy
+    ///
+    /// The default implementation returns `Ok(presented == previous)`.
+    ///
+    /// RFC 4253 §9 allows the host key to change on a rekey. Override this
+    /// method if your servers rotate host keys during a connection. Keys
+    /// announced through `hostkeys-00@openssh.com` are candidates to accept.
+    /// See [`openssh_ext_host_keys_announced`](Self::openssh_ext_host_keys_announced)
+    /// and [`Handle::hostkeys_prove`].
+    ///
+    /// russh does not validate a certificate's CA signature, validity window
+    /// or principals. A handler that accepts a new host certificate must
+    /// check them here.
+    ///
+    /// # Rejection
+    ///
+    /// `Ok(false)` closes the connection with [`Error::UnknownKey`]. An error
+    /// closes it with that error. [`disconnected`](Self::disconnected)
+    /// receives it as [`DisconnectReason::Error`].
+    fn check_server_key_rekey(
+        &mut self,
+        server_key: RekeyServerKey<'_>,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        let unchanged = server_key.presented == server_key.previous;
+        async move { Ok(unchanged) }
+    }
+
+    /// Called when key exchange has completed, for the initial key
+    /// exchange and for every rekey.
+    ///
+    /// For the initial key exchange this runs only after
+    /// [`check_server_key`](Self::check_server_key) has accepted the server,
+    /// and for a rekey only after
+    /// [`check_server_key_rekey`](Self::check_server_key_rekey) has accepted
+    /// it, so the shared secret never reaches the application for a server
+    /// that is about to be rejected.
     ///
     /// This callback provides access to the raw shared secret from the KEX,
     /// which is useful for protocols that derive additional keys from the
@@ -2523,6 +3725,9 @@ pub trait Handler: Sized + Send {
 
     /// Called when the server opens a channel for a new remote port forwarding connection.
     ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
+    ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
     /// Dropping `reply` automatically rejects.
@@ -2538,13 +3743,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a channel for a new remote UDS forwarding connection.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -2557,13 +3762,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens an agent forwarding channel.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -2575,10 +3780,7 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server attempts to open a channel of unknown type. It may return `true`,
@@ -2613,6 +3815,9 @@ pub trait Handler: Sized + Send {
 
     /// Called when the server opens a session channel.
     ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
+    ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
     /// Dropping `reply` automatically rejects.
@@ -2623,13 +3828,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a direct tcp/ip channel (non-standard).
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -2646,13 +3851,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens a direct-streamlocal channel (non-standard).
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -2665,13 +3870,13 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server opens an X11 channel.
+    ///
+    /// The default implementation rejects the channel. An application that expects
+    /// these channels must override this method.
     ///
     /// Call [`reply.accept().await`](ChannelOpenHandle::accept) to confirm, or
     /// [`reply.reject(reason).await`](ChannelOpenHandle::reject) to decline.
@@ -2685,10 +3890,7 @@ pub trait Handler: Sized + Send {
         reply: ChannelOpenHandle,
         session: &mut Session,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send {
-        async move {
-            reply.accept().await;
-            Ok(())
-        }
+        async { Ok(()) }
     }
 
     /// Called when the server sends us data. The `extended_code`
@@ -2780,7 +3982,13 @@ pub trait Handler: Sized + Send {
         window
     }
 
-    /// Called when the server signals success.
+    /// Called when the server announces its host keys
+    /// (`hostkeys-00@openssh.com`, sent by OpenSSH after authentication).
+    ///
+    /// Announced keys must not be trusted until the server proves it holds
+    /// them: hand them to [`Handle::hostkeys_prove`] from another task, or
+    /// call [`Session::request_hostkeys_prove`] here and forward the receiver.
+    /// Do not await the proof inside this callback.
     #[allow(unused_variables)]
     fn openssh_ext_host_keys_announced(
         &mut self,

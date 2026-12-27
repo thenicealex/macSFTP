@@ -25,9 +25,27 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # RSA private operations in the current RustCrypto stack are covered by
 # RUSTSEC-2023-0071. The russh feature that compiles them remains off; macSFTP
 # converts parsed RSA key components to PKCS#1 and delegates signatures to AWS-LC.
-russh = { version = "0.62", default-features = false, features = ["flate2", "aws-lc-rs", "rsa-sha2-host-key"] }
+# 0.67 gates ciphers, kex, and host-key algorithms behind features. Keep
+# default-features off so the RustCrypto `rsa`/`key-rsa` private-key path stays
+# disabled; RSA-SHA2 host signatures are verified by the local AWS-LC patch.
+russh = { version = "0.67", default-features = false, features = [
+    "flate2",
+    "aws-lc-rs",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-mldsa",
+    "key-encryption",
+    "hash-sha1",
+    "rsa-sha2-host-key",
+] }
 russh-sftp = "2.3"
-ssh-key = "0.7.0-rc.11"
+ssh-key = "0.7.1"
 tracing = "0.1.44"
 zeroize = "1"
 

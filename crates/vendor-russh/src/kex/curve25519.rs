@@ -162,7 +162,8 @@ impl KexAlgorithmImplementor for Curve25519Kex {
         &self,
         session_id: &[u8],
         exchange_hash: &[u8],
-        cipher: cipher::Name,
+        remote_to_local_cipher: cipher::Name,
+        local_to_remote_cipher: cipher::Name,
         remote_to_local_mac: mac::Name,
         local_to_remote_mac: mac::Name,
         is_server: bool,
@@ -177,7 +178,8 @@ impl KexAlgorithmImplementor for Curve25519Kex {
             shared_secret.as_ref(),
             session_id,
             exchange_hash,
-            cipher,
+            remote_to_local_cipher,
+            local_to_remote_cipher,
             remote_to_local_mac,
             local_to_remote_mac,
             is_server,
@@ -188,47 +190,47 @@ impl KexAlgorithmImplementor for Curve25519Kex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Exchange;
 
-    fn client_kex() -> Curve25519Kex {
+    fn kex_ecdh_init(pubkey: [u8; 32]) -> Vec<u8> {
+        let mut payload = vec![msg::KEX_ECDH_INIT];
+        payload.extend_from_slice(&32u32.to_be_bytes());
+        payload.extend_from_slice(&pubkey);
+        payload
+    }
+
+    /// Low-order points make the shared secret non-contributory (all zeros).
+    #[test]
+    fn server_dh_rejects_low_order_points() {
+        // order 2, order 4, and two points of order 8
+        let low_order: [[u8; 32]; 4] = [
+            [0; 32],
+            hex_literal::hex!("0100000000000000000000000000000000000000000000000000000000000000"),
+            hex_literal::hex!("e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"),
+            hex_literal::hex!("5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"),
+        ];
+
+        for pubkey in low_order {
+            let mut kex = Curve25519Kex {
+                local_secret: None,
+                shared_secret: None,
+            };
+            let mut exchange = Exchange::new(b"client", b"server");
+            assert!(
+                kex.server_dh(&mut exchange, &kex_ecdh_init(pubkey)).is_err(),
+                "accepted low-order point {pubkey:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_dh_accepts_a_normal_point() {
         let mut kex = Curve25519Kex {
             local_secret: None,
             shared_secret: None,
         };
-        kex.client_dh(&mut Vec::new(), &mut Vec::new()).unwrap();
-        kex
-    }
-
-    /// The server's point arrives before its host key is verified, so anyone on
-    /// the path can choose it.
-    #[test]
-    fn client_rejects_server_points_of_the_wrong_length() {
-        for length in [0, 31, 33] {
-            assert!(
-                client_kex()
-                    .compute_shared_secret(&vec![9; length])
-                    .is_err(),
-                "accepted a {length}-byte point"
-            );
-        }
-    }
-
-    #[test]
-    fn client_rejects_low_order_server_points() {
-        let mut order_four = [0; 32];
-        order_four[0] = 1;
-        for point in [[0; 32], order_four] {
-            assert!(
-                client_kex().compute_shared_secret(&point).is_err(),
-                "accepted low-order point {point:02x?}"
-            );
-        }
-    }
-
-    #[test]
-    fn both_sides_agree_on_the_shared_secret() {
-        let mut client = client_kex();
-        let client_point = MontgomeryPoint::mul_base_clamped([7; 32]);
-        client.compute_shared_secret(&client_point.0).unwrap();
-        assert_ne!(client.shared_secret_bytes().unwrap(), [0; 32]);
+        let mut exchange = Exchange::new(b"client", b"server");
+        let peer = MontgomeryPoint::mul_base_clamped(rand::random::<[u8; 32]>());
+        kex.server_dh(&mut exchange, &kex_ecdh_init(peer.0)).unwrap();
     }
 }
