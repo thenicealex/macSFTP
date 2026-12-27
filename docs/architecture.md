@@ -140,7 +140,7 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 
 复用的 session 同时携带本 plan 已确认的远端事实，只减少 RTT、不改变冲突与失败语义：已验证存在的目录（后续文件用一次完整路径 stat 代替逐段 stat）和已证明支持 atomic hardlink commit 的目标目录（按目录而非按 session 记录，因为子目录可能是另一个 mount）。session 数量受三条上限约束：单 plan 8 个 job、全局 12 个、每条物理连接默认上限 9 条 channel（OpenSSH 默认 `MaxSessions=10`，browsing session 占一条）。`SharedConnection` 在单个 `AtomicU64` 内原子维护 `browsing`、`active_transfers`、`idle_transfers` 三类通道计数，所有通道生命周期均由 RAII 守卫（`BrowsingChannelGuard`、`TransferChannelLease`、`IdleChannelLease`）管理并在 Drop 时防下溢回收，并通过 `TransferChannelBudget::{Ready, Wait, ExceedsCeiling}` 评估单/双通道预算：同服 `RemoteTransfer` 需要同时持有 2 条传输 channel（1 读 + 1 写），当无其他传输在途且 `browsing + 2 <= transfer_channel_ceiling` 时允许绕过初始慢启动上限（2）直接启动以避免死锁；若 `browsing + needed > transfer_channel_ceiling`（例如受限堡垒机 `ceiling = 2`），`TransferManager::fail_unsatisfiable_pending` 会立即返回可重试的 `Server Channel Limit Reached`，防止队列永久挂起。下载的 SSH receive window 为 8 MiB、读取管道 16 × 256 KiB；upload 使用 `PipelinedUploadWriter` 保持滑动窗口并发写入（16 个在途 `SSH_FXP_WRITE`，分块根据 OpenSSH `limits@openssh.com` 的 `max_write_len` 协商，默认 256 KiB）；`RemoteTransfer` 使用严格有界内存（≤ 8 MiB 在途窗口）的 `source RawSftpSession -> dest RawSftpSession` 本机直连流式中转，不落本地临时盘，目标端通过 `.macsftp-part-<id>` 与 ADR-0006 `hardlink`→`rename` 回退原子提交。
 
-`LocalCopy`（`Local ↔ Local`）以 `TransferTarget::LocalOnly` / `RetryConnection::LocalOnly` 在 `TransferManager` 内离线调度，不依赖任何 SSH 连接；规划阶段执行软链感知的祖先包含防护（拒绝将目录复制到自身或子孙目录），写入前通过 Unix `(dev, ino)` 校验拒绝原地覆盖截断同一文件（允许 `Rename` / `AppendCopySuffix`），同样走 `.macsftp-part-<id>` 原子落盘。`RemoteTransfer` 在同服场景下同样执行归一化路径的自目录/子孙目录防护与单文件 `src == dst` 覆盖拒绝（`AppendCopySuffix` 允许生成副本）。macOS `com.apple.quarantine` 仅对 `TransferDirection::Download` 执行，`LocalCopy` 与 `RemoteTransfer` 永不打隔离属性，也不参与 `RemoteEditLifecycle`。
+`LocalCopy`（`Local ↔ Local`）以 `TransferTarget::LocalOnly` / `RetryConnection::LocalOnly` 在 `TransferManager` 内离线调度，不依赖任何 SSH 连接；规划阶段执行软链感知的祖先包含防护（拒绝将目录复制到自身或子孙目录），写入前通过 Unix `(dev, ino)` 校验拒绝原地覆盖截断同一文件（允许 `Rename` / `AppendCopySuffix`），同样走 `.macsftp-part-<id>` 原子落盘。`RemoteTransfer` 在同服场景下同样执行归一化路径的自目录/子孙目录防护与单文件 `src == dst` 覆盖拒绝（`AppendCopySuffix` 允许生成副本）。macOS `com.apple.quarantine` 仅对 `TransferDirection::Download` 执行，`LocalCopy` 与 `RemoteTransfer` 永不打隔离属性，也不参与 `RemoteEditLifecycle`。隔离对象是带执行位的文件、app 类 bundle，以及无需执行位即可在打开时启动、挂载、安装或解包的类型（`LAUNCHABLE_EXTENSIONS`，如 `.terminal`、`.fileloc`、`.pkg`、`.dmg`、`.zip`）；普通文档不标记。
 
 传输状态归约必须与 job 数量线性：`finalize_plan_for_job`、`set_plan_terminal_state` 与 `set_plan_cancelled` 都用 id 集合 + 单次遍历，禁止按 child id 逐个线性查找 job——目录传输的完成事件数等于文件数，按次扫描会让 UI 线程在整个传输期间冻结（2000 个 child 时实测超过两分钟）。plan 的终态转换由 reducer 记录在 `TransferStore::just_finished_plan`（每个 event 开头清空），UI 直接读这一位，不要自己再推导一次。冲突判定优先检查目标是否存在（`!destination_exists` 早期短路退出），避免无冲突传输中多余的网络 RTT 与并发子文件父目录创建导致的虚假冲突；文件列表索引映射提供针对空过滤+显示隐藏文件的恒等零分配快路，在万级目录长按键盘导航与平滑滚动时完全避免逐帧分配万级索引缓冲。
 
@@ -153,6 +153,7 @@ route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 
 - running transfer 使用显式 cancellation token；
 - retry 重新获得可用连接（`DualRemote` 同时解析源/目标两端，`LocalOnly` 离线直接重试），不长期强持有失败连接；
 - `.macsftp-part-*` 不是正常目标冲突；
+- 开启权限保留且源 mode 已知时，part 文件（本地与远端）以 `(mode & 0o777) | 0o600` 创建，而不是先按默认 umask 创建、提交后再 chmod：part 在整个传输期间都持有真实内容，否则 `0600` 源文件会在此期间对其他账户可读；
 - temp cleanup 失败写入 `ResidualTempStore`（`remote_records_for` 覆盖 `Upload` 与 `RemoteTransfer`，按目标主机清理），后续只清理由 macSFTP 记录的路径；残留记录与 `RemoveRemoteTempFile` 共享 `is_valid_residual_temp_path` 校验，额外要求以 `/` 开头的绝对路径，避免相对路径解析到进程 CWD 或服务端当前目录造成误删（进行中的 `is_valid_transfer_temp_path` 允许相对临时路径以兼容 home 相对远端目标）；同服多 tab 并发连接时通过 `in_flight_residual_cleanups` 按 `(transfer_id, path)` 去重，收到 `ResidualTempCleared` 后移除去重项；
 - residual cleanup command 无法路由到 live actor 时保留记录并写结构化 WARN，等待下一次连接重试，不能静默当作成功；
 - 权限或 mtime 保留失败通常产生 warning，不推翻已成功的数据传输；
@@ -190,7 +191,7 @@ Editing
 
 host-key mismatch 必须阻断连接，不提供一键覆盖。unknown key 可以通过绑定 request/session 的 modal 选择信任并写入应用 known_hosts。RSA host key 模长小于 2048 bit 一律在 `check_server_key` 最前置拒绝：即使已被 known_hosts 固定也不弹 trust/mismatch 框、不可覆盖，返回不可重试错误。
 
-解析目标是 OpenSSH-compatible 子集，包含项目测试覆盖的普通、hashed 和 revoked entry。无法解析的行按行忽略并记录 WARN，不能使整个文件不可用。
+解析目标是 OpenSSH-compatible 子集，包含项目测试覆盖的普通、hashed 和 revoked entry。host 按 ASCII 大小写不敏感比较，写入与 hash 前统一转小写。`*`/`?`/`!` pattern 只对 `@revoked` 生效：忽略它们会放行用户已全局吊销的 key；普通 pin 中的通配符仍不支持，代价只是多一次 trust 确认。无法解析的行按行忽略并记录 WARN，不能使整个文件不可用。
 
 每次握手检查 host key 与查询期望指纹前调用 `KnownHostsStore::reload_if_changed()`，按文件原始字节快照（而非 mtime）检测外部修改、吊销或删除：内容未变零重解析；非 `NotFound` 读取错误保留上次已加载的 pin（fail-closed），`NotFound` 视为文件清空；`add_trusted` 落盘追加后使字节缓存失效以便下次完整重读。
 

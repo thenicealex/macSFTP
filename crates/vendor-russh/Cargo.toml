@@ -133,7 +133,7 @@ features = ["alloc"]
 version = "0.10"
 
 [dependencies.curve25519-dalek]
-version = "=5.0.0-rc.1"
+version = "5.1.0"
 
 [dependencies.data-encoding]
 version = "2.3"

@@ -7,6 +7,13 @@ change, patch = bug fixes; see `docs/release-process.md`).
 
 ## [Unreleased]
 
+### Security
+
+- **SSH Protocol Hardening**: a malicious server, or an attacker on the network path, could crash the app before authentication with a deeply nested host-key certificate, or break the connection task with malformed Curve25519 points or packet lengths. These are now rejected as protocol errors. Messages for channels that are not open are ignored (RUSTSEC-2026-0492), and `curve25519-dalek` is upgraded to 5.1.0 (RUSTSEC-2026-0620).
+- **Known Hosts**: `@revoked` entries now honor `*`, `?`, and `!` patterns, so a key revoked with `@revoked *` is blocked everywhere. Host names compare case-insensitively, so retyping a pinned host in another case can no longer turn a host-key mismatch into a first-connection prompt.
+- **Private Files in Transit**: `.macsftp-part-*` files are created with the source file's permissions instead of the default umask, so a `0600` file is no longer readable by other accounts while it is being transferred.
+- **Download Quarantine**: downloads that launch, mount, install, or unpack without an execute bit (such as `.terminal`, `.fileloc`, `.pkg`, `.dmg`, and `.zip`) are now quarantined.
+
 ### Changed
 
 - **Compact Window-Level Toolbar**:

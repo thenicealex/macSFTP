@@ -129,6 +129,18 @@ impl ChannelFlushResult {
 }
 
 impl<C> CommonSession<C> {
+    /// Whether `channel` is open on both sides.
+    ///
+    /// The peer must not drive channel callbacks for a channel that was never
+    /// opened or whose open it has not confirmed. The encrypted channel table is
+    /// authoritative; `Session::channels` may already hold unconfirmed handles.
+    pub(crate) fn is_established_channel(&self, channel: ChannelId) -> bool {
+        self.encrypted
+            .as_ref()
+            .and_then(|enc| enc.channels.get(&channel))
+            .is_some_and(|channel| channel.confirmed)
+    }
+
     pub fn newkeys(&mut self, newkeys: NewKeys) {
         if let Some(ref mut enc) = self.encrypted {
             enc.exchange = Some(newkeys.exchange);

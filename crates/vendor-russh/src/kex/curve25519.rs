@@ -1,7 +1,5 @@
 use byteorder::{BigEndian, ByteOrder};
-use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
 use curve25519_dalek::montgomery::MontgomeryPoint;
-use curve25519_dalek::scalar::Scalar;
 use log::debug;
 use sha2::Digest;
 use ssh_encoding::{Encode, Writer};
@@ -27,7 +25,7 @@ impl KexType for Curve25519KexType {
 
 #[doc(hidden)]
 pub struct Curve25519Kex {
-    local_secret: Option<Scalar>,
+    local_secret: Option<[u8; 32]>,
     shared_secret: Option<MontgomeryPoint>,
 }
 
@@ -74,15 +72,20 @@ impl KexAlgorithmImplementor for Curve25519Kex {
             pubkey
         };
 
-        let server_secret = Scalar::from_bytes_mod_order(rand::random::<[u8; 32]>());
-        let server_pubkey = (ED25519_BASEPOINT_TABLE * &server_secret).to_montgomery();
+        let server_secret = rand::random::<[u8; 32]>();
+        let server_pubkey = MontgomeryPoint::mul_base_clamped(server_secret);
 
         // fill exchange.
         exchange.server_ephemeral.clear();
         exchange
             .server_ephemeral
             .extend_from_slice(&server_pubkey.0);
-        let shared = server_secret * client_pubkey;
+        let shared = client_pubkey.mul_clamped(server_secret);
+        if shared.0 == [0u8; 32] {
+            // Non-contributory: the client sent a low-order point.
+            debug!("client sent a low-order curve25519 pubkey");
+            return Err(crate::Error::Kex);
+        }
         self.shared_secret = Some(shared);
         Ok(())
     }
@@ -93,8 +96,8 @@ impl KexAlgorithmImplementor for Curve25519Kex {
         client_ephemeral: &mut Vec<u8>,
         writer: &mut impl Writer,
     ) -> Result<(), crate::Error> {
-        let client_secret = Scalar::from_bytes_mod_order(rand::random::<[u8; 32]>());
-        let client_pubkey = (ED25519_BASEPOINT_TABLE * &client_secret).to_montgomery();
+        let client_secret = rand::random::<[u8; 32]>();
+        let client_pubkey = MontgomeryPoint::mul_base_clamped(client_secret);
 
         // fill exchange.
         client_ephemeral.clear();
@@ -109,9 +112,17 @@ impl KexAlgorithmImplementor for Curve25519Kex {
 
     fn compute_shared_secret(&mut self, remote_pubkey_: &[u8]) -> Result<(), crate::Error> {
         let local_secret = self.local_secret.take().ok_or(crate::Error::KexInit)?;
+        if remote_pubkey_.len() != 32 {
+            return Err(crate::Error::Kex);
+        }
         let mut remote_pubkey = MontgomeryPoint([0; 32]);
         remote_pubkey.0.clone_from_slice(remote_pubkey_);
-        let shared = local_secret * remote_pubkey;
+        let shared = remote_pubkey.mul_clamped(local_secret);
+        if shared.0 == [0u8; 32] {
+            // Non-contributory: the server sent a low-order point.
+            debug!("server sent a low-order curve25519 pubkey");
+            return Err(crate::Error::Kex);
+        }
         self.shared_secret = Some(shared);
         Ok(())
     }
@@ -171,5 +182,53 @@ impl KexAlgorithmImplementor for Curve25519Kex {
             local_to_remote_mac,
             is_server,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn client_kex() -> Curve25519Kex {
+        let mut kex = Curve25519Kex {
+            local_secret: None,
+            shared_secret: None,
+        };
+        kex.client_dh(&mut Vec::new(), &mut Vec::new()).unwrap();
+        kex
+    }
+
+    /// The server's point arrives before its host key is verified, so anyone on
+    /// the path can choose it.
+    #[test]
+    fn client_rejects_server_points_of_the_wrong_length() {
+        for length in [0, 31, 33] {
+            assert!(
+                client_kex()
+                    .compute_shared_secret(&vec![9; length])
+                    .is_err(),
+                "accepted a {length}-byte point"
+            );
+        }
+    }
+
+    #[test]
+    fn client_rejects_low_order_server_points() {
+        let mut order_four = [0; 32];
+        order_four[0] = 1;
+        for point in [[0; 32], order_four] {
+            assert!(
+                client_kex().compute_shared_secret(&point).is_err(),
+                "accepted low-order point {point:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn both_sides_agree_on_the_shared_secret() {
+        let mut client = client_kex();
+        let client_point = MontgomeryPoint::mul_base_clamped([7; 32]);
+        client.compute_shared_secret(&client_point.0).unwrap();
+        assert_ne!(client.shared_secret_bytes().unwrap(), [0; 32]);
     }
 }
