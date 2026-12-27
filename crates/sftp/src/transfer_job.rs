@@ -208,7 +208,11 @@ pub(crate) async fn open_transfer_sftp(
     })?;
     let sftp_config = russh_sftp::client::Config {
         max_packet_len: 262144,
+        max_concurrent_reads: 16,
         max_concurrent_writes: 128,
+        // russh-sftp 3 defaults this to 32 KiB; keep Standard File writes at the
+        // same packet-sized chunks 2.3 used via max_packet_len.
+        max_write_packet_len: 262144,
         request_timeout_secs: 30,
     };
     SftpSession::new_with_config(channel.into_stream(), sftp_config)
@@ -314,7 +318,9 @@ impl TransferSessionSlot {
         let (client_io, _server_io) = tokio::io::duplex(1);
         let sftp_config = russh_sftp::client::Config {
             max_packet_len: 262144,
+            max_concurrent_reads: 16,
             max_concurrent_writes: 16,
+            max_write_packet_len: 262144,
             request_timeout_secs: 1,
         };
         let raw = Arc::new(russh_sftp::client::RawSftpSession::new_with_config(
@@ -5854,7 +5860,9 @@ mod tests {
         let (client_io, _server_io) = tokio::io::duplex(1024);
         let sftp_config = russh_sftp::client::Config {
             max_packet_len: 262144,
+            max_concurrent_reads: 16,
             max_concurrent_writes: 16,
+            max_write_packet_len: 262144,
             request_timeout_secs: 1,
         };
         // Raw session without a server running — any network round-trip would hang or fail
