@@ -4,6 +4,14 @@ The workspace version in the root `Cargo.toml` is the single product-version
 source. Every first-party crate inherits it; About uses `CARGO_PKG_VERSION`, and
 `scripts/build_app.sh` injects the app package version into `Info.plist`.
 
+## Versioning
+
+Releases follow Semantic Versioning (`MAJOR.MINOR.PATCH`):
+
+- **Major (`X.0.0`)**: breaking API change
+- **Minor (`0.Y.0`)**: non-breaking API change
+- **Patch (`0.0.Z`)**: bug fixes
+
 ## Tags
 
 - Release candidate: `vX.Y.Z-rc.N`

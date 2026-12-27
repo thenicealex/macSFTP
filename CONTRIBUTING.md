@@ -95,6 +95,15 @@ boundary changes:
 Published files under `docs/release-evidence/` are historical records. Do not
 rewrite them to describe current behavior.
 
+## Versioning
+
+Releases follow Semantic Versioning (`MAJOR.MINOR.PATCH`), as documented in
+`docs/release-process.md`:
+
+- **Major (`X.0.0`)**: breaking API change
+- **Minor (`0.Y.0`)**: non-breaking API change
+- **Patch (`0.0.Z`)**: bug fixes
+
 ## Pull requests
 
 Every pull request must explain the problem, solution, verification, risks, and

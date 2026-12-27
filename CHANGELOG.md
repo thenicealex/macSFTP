@@ -1,7 +1,9 @@
 # Changelog
 
 All notable user-visible and security changes are recorded here. The format is
-based on Keep a Changelog, and releases use semantic versioning.
+based on Keep a Changelog, and releases use Semantic Versioning
+(`MAJOR.MINOR.PATCH`: major = breaking API change, minor = non-breaking API
+change, patch = bug fixes; see `docs/release-process.md`).
 
 ## [Unreleased]
 
