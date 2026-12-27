@@ -10,6 +10,8 @@ change, patch = bug fixes; see `docs/release-process.md`).
 ### Changed
 
 - **russh 0.67.1**: upgraded the vendored SSH library from 0.62.2. RSA-SHA2 host-key verification still uses the local AWS-LC path, so the RustCrypto RSA private-key feature stays disabled. Rekeys now reject a changed server host key by default.
+- **russh-sftp 3.0.1**: upgraded the SFTP client from 2.3. Transfer sessions keep 256 KiB write packets and 16 in-flight reads; browsing still uses the library defaults.
+- **gpui-kit 1.1.0**: bumped the pinned UI kit while keeping official GPUI 0.3.0 via the `gpui-pre` backend.
 
 ## [0.10.1] - 2026-12-27
 

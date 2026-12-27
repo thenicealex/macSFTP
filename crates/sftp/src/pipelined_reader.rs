@@ -148,7 +148,9 @@ where
 {
     let sftp_config = russh_sftp::client::Config {
         max_packet_len: 262144 + 1024,
+        max_concurrent_reads: 16,
         max_concurrent_writes: 128,
+        max_write_packet_len: 262144 + 1024,
         request_timeout_secs: 30,
     };
     let mut raw = RawSftpSession::new_with_config(stream, sftp_config);
@@ -783,7 +785,9 @@ mod tests {
 
         let sftp_config = russh_sftp::client::Config {
             max_packet_len: 262144,
+            max_concurrent_reads: 16,
             max_concurrent_writes: 16,
+            max_write_packet_len: 262144,
             request_timeout_secs: 10,
         };
         let raw = RawSftpSession::new_with_config(client_io, sftp_config);

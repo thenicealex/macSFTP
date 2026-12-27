@@ -1974,6 +1974,14 @@ mod tests {
             loop {
                 match recv_timeout(&mut events, "plan cancelled").await {
                     AppEvent::TransferPlanProgress(_) => {}
+                    // Planning may already be blocked sending this after
+                    // PlanStarted filled the one-slot channel. Cancel still
+                    // has to stop handoff and emit PlanCancelled afterwards.
+                    AppEvent::TransferPlanCompleted {
+                        plan_id: completed_id,
+                    } => {
+                        assert_eq!(completed_id, plan_id);
+                    }
                     AppEvent::TransferPlanCancelled {
                         plan_id: cancelled_id,
                     } => {
