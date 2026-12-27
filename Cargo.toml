@@ -23,7 +23,7 @@ version = "0.10.1"
 # Single UI dependency: official GPUI 0.3.0 (selected via gpui-kit's `gpui-pre`
 # backend feature) and GPUI Base, pinned together by the Kit release. macSFTP
 # draws its own controls, so the Kit's component and asset layers stay off.
-gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre"] }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre"] }
 # Test-only companion of the Kit, pinned to the same official GPUI 0.3.0
 # release: the visual-evidence capture test supplies this platform text system
 # (real glyph metrics) to `HeadlessAppContext`. `font-kit` matches the feature

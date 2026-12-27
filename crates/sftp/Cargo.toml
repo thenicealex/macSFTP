@@ -44,7 +44,7 @@ russh = { version = "0.67", default-features = false, features = [
     "hash-sha1",
     "rsa-sha2-host-key",
 ] }
-russh-sftp = "2.3"
+russh-sftp = "3.0"
 ssh-key = "0.7.1"
 tracing = "0.1.44"
 zeroize = "1"
