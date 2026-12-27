@@ -11,7 +11,7 @@ pub fn decode_pkcs5(
     password: Option<&str>,
     enc: Encryption,
 ) -> Result<PrivateKey, Error> {
-    use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
+    use aes::cipher::{block_padding::Pkcs7, BlockModeDecrypt, KeyIvInit};
 
     if let Some(pass) = password {
         let sec = match enc {
@@ -29,13 +29,12 @@ pub fn decode_pkcs5(
             Encryption::Aes256Cbc(_) => unimplemented!(),
         };
         // TODO: presumably pkcs5 could contain non-RSA keys?
-        #[cfg(feature = "rsa")]
+        #[cfg(feature = "key-rsa")]
         {
             super::decode_rsa_pkcs1_der(&sec).map(Into::into)
         }
-        #[cfg(not(feature = "rsa"))]
+        #[cfg(not(feature = "key-rsa"))]
         {
-            let _ = sec;
             Err(Error::UnsupportedKeyType {
                 key_type_string: "RSA".to_string(),
                 key_type_raw: vec![],

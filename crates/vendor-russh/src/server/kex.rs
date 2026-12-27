@@ -1,14 +1,17 @@
 use core::fmt;
 use std::cell::RefCell;
 
+#[cfg(feature = "kex-dh")]
 use client::GexParams;
 use log::debug;
+#[cfg(feature = "kex-dh")]
 use num_bigint::BigUint;
-use ssh_encoding::Encode;
+use ssh_encoding::{Decoder, Encode};
 use ssh_key::Algorithm;
 
 use super::*;
 use crate::helpers::sign_with_hash_alg;
+#[cfg(feature = "kex-dh")]
 use crate::kex::dh::biguint_to_mpint;
 use crate::kex::{KEXES, KexAlgorithm, KexAlgorithmImplementor, KexCause};
 use crate::keys::key::PrivateKeyWithHashAlg;
@@ -24,6 +27,7 @@ thread_local! {
 #[allow(clippy::large_enum_variant)]
 enum ServerKexState {
     Created,
+    #[cfg(feature = "kex-dh")]
     WaitingForGexRequest {
         names: Names,
         kex: KexAlgorithm,
@@ -53,6 +57,7 @@ impl Debug for ServerKex {
             ServerKexState::Created => {
                 s.field("state", &"created");
             }
+            #[cfg(feature = "kex-dh")]
             ServerKexState::WaitingForGexRequest { .. } => {
                 s.field("state", &"waiting for GEX request");
             }
@@ -83,6 +88,34 @@ impl ServerKex {
         }
     }
 
+    /// `Created` is "our KEXINIT is out, the peer's has not arrived".
+    pub fn peer_kexinit_received(&self) -> bool {
+        !matches!(self.state, ServerKexState::Created)
+    }
+
+    pub fn strict_kex(&self) -> bool {
+        match self.state {
+            ServerKexState::Created => false,
+            #[cfg(feature = "kex-dh")]
+            ServerKexState::WaitingForGexRequest { ref names, .. } => names.strict_kex(),
+            ServerKexState::WaitingForDhInit { ref names, .. } => names.strict_kex(),
+            ServerKexState::WaitingForNewKeys { ref newkeys } => newkeys.names.strict_kex(),
+        }
+    }
+
+    /// A wrong `first_kex_packet_follows` guess was ignored in this exchange, so the peer's packets
+    /// after KEXINIT sit one sequence number later than the strict-kex order expects (RFC 4253 §7.1
+    /// requires the guess to be ignored and the correct packet to follow).
+    pub fn guess_ignored(&self) -> bool {
+        match self.state {
+            ServerKexState::Created => false,
+            #[cfg(feature = "kex-dh")]
+            ServerKexState::WaitingForGexRequest { ref names, .. } => names.guessed_ignored,
+            ServerKexState::WaitingForDhInit { ref names, .. } => names.guessed_ignored,
+            ServerKexState::WaitingForNewKeys { ref newkeys } => newkeys.names.guessed_ignored,
+        }
+    }
+
     pub fn kexinit(&mut self, output: &mut PacketWriter) -> Result<(), Error> {
         self.exchange.server_kex_init =
             negotiation::write_kex(&self.config.preferred, output, Some(self.config.as_ref()))?;
@@ -94,7 +127,8 @@ impl ServerKex {
         mut self,
         input: Option<&mut IncomingSshPacket>,
         output: &mut PacketWriter,
-        handler: &mut H,
+        // Only the DH-GEX branch consults the handler.
+        #[cfg_attr(not(feature = "kex-dh"), allow(unused_variables))] handler: &mut H,
     ) -> Result<KexProgress<Self>, H::Error> {
         match self.state {
             ServerKexState::Created => {
@@ -115,6 +149,7 @@ impl ServerKex {
                         &input.buffer,
                         &self.config.preferred,
                         Some(&self.config.keys),
+                        Some(&self.config.certificates),
                         &self.cause,
                     )?
                 };
@@ -145,14 +180,23 @@ impl ServerKex {
                     })?;
 
                     return Ok(KexProgress::Done {
+                        server_host_certificate: None,
+                        agent_session_binding: None,
                         newkeys,
                         server_host_key: None,
                     });
                 }
 
+                // Without the `kex-dh` feature no kex algorithm is DH-GEX,
+                // so the GEX request state is unreachable and compiled out.
+                #[cfg(feature = "kex-dh")]
                 if kex.is_dh_gex() {
                     self.state = ServerKexState::WaitingForGexRequest { names, kex };
                 } else {
+                    self.state = ServerKexState::WaitingForDhInit { names, kex };
+                }
+                #[cfg(not(feature = "kex-dh"))]
+                {
                     self.state = ServerKexState::WaitingForDhInit { names, kex };
                 }
 
@@ -161,6 +205,7 @@ impl ServerKex {
                     reset_seqn: false,
                 })
             }
+            #[cfg(feature = "kex-dh")]
             ServerKexState::WaitingForGexRequest { names, mut kex } => {
                 let Some(input) = input else {
                     return Err(Error::KexInit)?;
@@ -174,7 +219,7 @@ impl ServerKex {
                 }
 
                 #[allow(clippy::indexing_slicing)] // length checked
-                let mut r = &input.buffer[1..];
+                let mut r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
                 let gex_params = GexParams::decode(&mut r)?;
                 ensure_end(&r)?;
                 debug!("client requests a gex group: {gex_params:?}");
@@ -213,8 +258,11 @@ impl ServerKex {
 
                 if names.ignore_guessed {
                     // Ignore the next packet if (1) it follows and (2) it's not the correct guess.
+                    // Dropbear always guesses (its list starts with kexguess2@matt.ucc.asn.au), so with
+                    // strict kex its real KEX_ECDH_INIT then arrives at sequence number 2; see `guess_ignored`.
                     debug!("ignoring guessed kex");
                     names.ignore_guessed = false;
+                    names.guessed_ignored = true;
                     self.state = ServerKexState::WaitingForDhInit { names, kex };
                     return Ok(KexProgress::NeedsReply {
                         kex: self,
@@ -236,7 +284,7 @@ impl ServerKex {
                 }
 
                 #[allow(clippy::indexing_slicing)] // length checked
-                let mut r = &input.buffer[1..];
+                let mut r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
 
                 self.exchange
                     .client_ephemeral
@@ -246,19 +294,55 @@ impl ServerKex {
                 let exchange = &mut self.exchange;
                 kex.server_dh(exchange, &input.buffer)?;
 
-                let Some(matching_key_index) = self
-                    .config
-                    .keys
-                    .iter()
-                    .position(|key| is_key_compatible_with_algo(key, &names.key))
-                else {
-                    debug!("we don't have a host key of type {:?}", names.key);
-                    return Err(Error::UnknownKey.into());
+                // Present a certificate only when one was negotiated;
+                // `names.key` is then the plain algorithm the certificate
+                // contains, which is what signs the exchange below.
+                let (key, certificate) = if names.host_key_is_certificate {
+                    self.config
+                        .certificates
+                        .iter()
+                        .filter(|c| {
+                            // RSA certificates are usable with any RSA cert algorithm
+                            // variant (ssh-rsa-cert, rsa-sha2-256-cert, rsa-sha2-512-cert)
+                            // since the hash variant controls the KEx signing algorithm,
+                            // not the certificate itself.
+                            match (&c.algorithm(), &names.key) {
+                                (Algorithm::Rsa { .. }, Algorithm::Rsa { .. }) => true,
+                                _ => {
+                                    c.algorithm().to_certificate_type()
+                                        == names.key.to_certificate_type()
+                                }
+                            }
+                        })
+                        // Only certificates with a matching private key were
+                        // advertised, so skip any without one here as well.
+                        .find_map(|c| {
+                            self.config
+                                .keys
+                                .iter()
+                                .find(|k| k.public_key().key_data() == c.public_key())
+                                .map(|k| (k, Some(c)))
+                        })
+                        .ok_or(Error::UnknownKey)?
+                } else {
+                    let key = self
+                        .config
+                        .keys
+                        .iter()
+                        .find(|key| is_key_compatible_with_algo(key, &names.key))
+                        .ok_or(Error::UnknownKey)?;
+                    (key, None)
                 };
 
+                let certificate_blob = certificate
+                    .map(|cert| {
+                        let mut blob = Vec::new();
+                        cert.encode(&mut blob)?;
+                        Ok::<_, Error>(blob)
+                    })
+                    .transpose()?;
+
                 // Look up the key we'll be using to sign the exchange hash
-                #[allow(clippy::indexing_slicing)] // key index checked
-                let key = &self.config.keys[matching_key_index];
                 let signature_hash_alg = match &names.key {
                     Algorithm::Rsa { hash } => *hash,
                     _ => None,
@@ -269,7 +353,11 @@ impl ServerKex {
                     buffer.clear();
 
                     let mut pubkey_vec = Vec::new();
-                    key.public_key().to_bytes()?.encode(&mut pubkey_vec)?;
+                    if let Some(blob) = &certificate_blob {
+                        blob.encode(&mut pubkey_vec)?;
+                    } else {
+                        key.public_key().to_bytes()?.encode(&mut pubkey_vec)?;
+                    }
 
                     let hash = kex.compute_exchange_hash(&pubkey_vec, exchange, &mut buffer)?;
 
@@ -290,7 +378,11 @@ impl ServerKex {
                         false => &msg::KEX_ECDH_REPLY,
                     }
                     .encode(w)?;
-                    key.public_key().to_bytes()?.encode(w)?;
+                    if let Some(blob) = &certificate_blob {
+                        blob.encode(w)?;
+                    } else {
+                        key.public_key().to_bytes()?.encode(w)?;
+                    }
                     exchange.server_ephemeral.encode(w)?;
                     signature.encode(w)?;
                     Ok(())
@@ -331,11 +423,13 @@ impl ServerKex {
                     return Err(Error::Kex.into());
                 }
                 #[allow(clippy::indexing_slicing, reason = "checked")]
-                let r = &input.buffer[1..];
+                let r = Decoder::new(&input.buffer[1..]).map_err(crate::Error::from)?;
                 ensure_end(&r)?;
 
                 debug!("new keys received");
                 Ok(KexProgress::Done {
+                    server_host_certificate: None,
+                    agent_session_binding: None,
                     newkeys,
                     server_host_key: None,
                 })
@@ -359,7 +453,8 @@ fn compute_keys(
     let c = kex.compute_keys(
         session_id_ref,
         &hash,
-        names.cipher,
+        names.client_cipher,
+        names.server_cipher,
         names.client_mac,
         names.server_mac,
         true,

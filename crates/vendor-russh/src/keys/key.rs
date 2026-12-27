@@ -13,9 +13,11 @@ use rand::rng;
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-use ssh_encoding::Decode;
+use ssh_encoding::{Decode, Decoder};
 use ssh_key::public::KeyData;
-use ssh_key::{Algorithm, EcdsaCurve, PublicKey};
+#[cfg(feature = "key-ecdsa")]
+use ssh_key::EcdsaCurve;
+use ssh_key::{Algorithm, PublicKey};
 
 use crate::keys::Error;
 
@@ -24,9 +26,9 @@ pub trait PublicKeyExt {
 }
 
 impl PublicKeyExt for PublicKey {
-    fn decode(mut bytes: &[u8]) -> Result<PublicKey, Error> {
-        check_certificate_nesting(bytes)?;
-        let key = KeyData::decode(&mut bytes)?;
+    fn decode(bytes: &[u8]) -> Result<PublicKey, Error> {
+        check_cert_nesting(bytes)?;
+        let key = KeyData::decode(&mut Decoder::new(bytes)?)?;
         Ok(PublicKey::new(key, ""))
     }
 }
@@ -38,23 +40,20 @@ pub trait Verify {
 }
 
 /// Upper bound on certificate nesting in a key blob.
-const MAX_CERTIFICATE_NESTING: usize = 8;
+const MAX_CERT_NESTING: usize = 8;
 
-/// Reject key blobs whose certificates are nested deeply enough to overflow the
-/// stack.
+/// Reject key/certificate blobs nested deeply enough to overflow the stack.
 ///
-/// `ssh-key` decodes a certificate's CA key with `KeyData::decode`, which
-/// recurses into another certificate without a depth limit, and a stack
-/// overflow aborts the whole process. Every level carries its own
-/// `*-cert-v01@*` algorithm name, so counting that marker bounds the depth. A
-/// legitimate certificate has one: its CA key is a plain key.
-pub(crate) fn check_certificate_nesting(blob: &[u8]) -> Result<(), ssh_key::Error> {
+/// `ssh-key` decodes a certificate's `signature_key` with `KeyData::decode`,
+/// which recurses into another certificate with no depth limit, so a crafted
+/// pre-auth blob aborts the process. Every nesting level must carry its own
+/// `*-cert-v01@*` algorithm name, so counting that marker bounds the depth.
+/// A legitimate certificate has one (its CA key is a plain key).
+// ponytail: substring count can over-count markers inside opaque fields; the
+// limit leaves headroom. Drop once ssh-key caps the depth itself.
+pub(crate) fn check_cert_nesting(blob: &[u8]) -> Result<(), ssh_key::Error> {
     const MARKER: &[u8] = b"-cert-v01@";
-    let nesting = blob
-        .windows(MARKER.len())
-        .filter(|window| *window == MARKER)
-        .count();
-    if nesting > MAX_CERTIFICATE_NESTING {
+    if blob.windows(MARKER.len()).filter(|w| *w == MARKER).count() > MAX_CERT_NESTING {
         return Err(ssh_key::Error::CertificateFieldInvalid(
             ssh_key::certificate::Field::SignatureKey,
         ));
@@ -63,9 +62,9 @@ pub(crate) fn check_certificate_nesting(blob: &[u8]) -> Result<(), ssh_key::Erro
 }
 
 /// Parse a public key from a byte slice.
-pub fn parse_public_key(mut p: &[u8]) -> Result<PublicKey, Error> {
-    check_certificate_nesting(p)?;
-    Ok(ssh_key::public::KeyData::decode(&mut p)?.into())
+pub fn parse_public_key(p: &[u8]) -> Result<PublicKey, Error> {
+    check_cert_nesting(p)?;
+    Ok(ssh_key::public::KeyData::decode(&mut Decoder::new(p)?)?.into())
 }
 
 /// Obtain a cryptographic-safe random number generator.
@@ -126,74 +125,97 @@ mod private_key_with_hash_alg {
 pub use private_key_with_hash_alg::PrivateKeyWithHashAlg;
 
 pub const ALL_KEY_TYPES: &[Algorithm] = &[
+    #[cfg(feature = "key-dsa")]
     Algorithm::Dsa,
+    #[cfg(feature = "key-ecdsa")]
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP256,
     },
+    #[cfg(feature = "key-ecdsa")]
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP384,
     },
+    #[cfg(feature = "key-ecdsa")]
     Algorithm::Ecdsa {
         curve: EcdsaCurve::NistP521,
     },
     Algorithm::Ed25519,
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     Algorithm::Rsa { hash: None },
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     Algorithm::Rsa {
         hash: Some(ssh_key::HashAlg::Sha256),
     },
-    #[cfg(feature = "rsa")]
+    #[cfg(feature = "key-rsa")]
     Algorithm::Rsa {
         hash: Some(ssh_key::HashAlg::Sha512),
     },
+    #[cfg(feature = "key-ecdsa")]
     Algorithm::SkEcdsaSha2NistP256,
     Algorithm::SkEd25519,
+    #[cfg(feature = "key-mldsa")]
+    Algorithm::MlDsa44Ed25519,
+    #[cfg(feature = "key-mldsa")]
+    Algorithm::MlDsa87P384,
 ];
 
 #[cfg(test)]
-mod tests {
-    use super::parse_public_key;
-
-    fn push_string(output: &mut Vec<u8>, value: &[u8]) {
-        output.extend((value.len() as u32).to_be_bytes());
-        output.extend(value);
+mod test {
+    #[test]
+    fn all_key_types_lists_dsa_only_with_feature() {
+        assert_eq!(
+            super::ALL_KEY_TYPES.contains(&ssh_key::Algorithm::Dsa),
+            cfg!(feature = "key-dsa")
+        );
     }
 
-    /// Smallest certificate chain in which every CA key is another certificate.
-    fn nested_certificate(depth: usize) -> Vec<u8> {
+    fn s(v: &mut Vec<u8>, b: &[u8]) {
+        v.extend((b.len() as u32).to_be_bytes());
+        v.extend(b);
+    }
+
+    /// Smallest certificate chain where each level's CA key is the next certificate.
+    fn nested_cert(depth: usize) -> Vec<u8> {
         let mut inner = Vec::new();
-        push_string(&mut inner, b"a@b");
-        push_string(&mut inner, b"");
+        s(&mut inner, b"a@b");
+        s(&mut inner, b"");
         for _ in 0..depth {
-            let mut certificate = Vec::new();
-            push_string(&mut certificate, b"a-cert-v01@x");
-            push_string(&mut certificate, b""); // nonce
-            push_string(&mut certificate, b""); // opaque public key
-            certificate.extend(0u64.to_be_bytes()); // serial
-            certificate.extend(1u32.to_be_bytes()); // user certificate
-            push_string(&mut certificate, b""); // key id
-            push_string(&mut certificate, b""); // principals
-            certificate.extend(0u64.to_be_bytes()); // valid after
-            certificate.extend(u64::MAX.to_be_bytes()); // valid before
-            push_string(&mut certificate, b""); // critical options
-            push_string(&mut certificate, b""); // extensions
-            push_string(&mut certificate, b""); // reserved
-            push_string(&mut certificate, &inner); // signature key
-            let mut signature = Vec::new();
-            push_string(&mut signature, b"a@b");
-            push_string(&mut signature, b"x");
-            push_string(&mut certificate, &signature);
-            inner = certificate;
+            let mut v = Vec::new();
+            s(&mut v, b"a-cert-v01@x");
+            s(&mut v, b""); // nonce
+            s(&mut v, b""); // opaque public key
+            v.extend(0u64.to_be_bytes()); // serial
+            v.extend(1u32.to_be_bytes()); // user cert
+            s(&mut v, b""); // key id
+            s(&mut v, b""); // principals
+            v.extend(0u64.to_be_bytes());
+            v.extend(u64::MAX.to_be_bytes());
+            s(&mut v, b""); // critical options
+            s(&mut v, b""); // extensions
+            s(&mut v, b""); // reserved
+            s(&mut v, &inner); // signature key
+            let mut sig = Vec::new();
+            s(&mut sig, b"a@b");
+            s(&mut sig, b"x");
+            s(&mut v, &sig);
+            inner = v;
         }
         inner
     }
 
-    /// The host key blob is parsed before its signature is checked, and it fits
-    /// in one packet at this depth. Unbounded recursion aborts the process.
     #[test]
     fn deeply_nested_certificate_is_rejected() {
-        assert!(parse_public_key(&nested_certificate(2)).is_ok());
-        assert!(parse_public_key(&nested_certificate(1400)).is_err());
+        // A single certificate is well-formed and still decodes.
+        assert!(super::parse_public_key(&nested_cert(1)).is_ok());
+        // A certificate key used as a CA key is rejected (draft-ietf-sshm-cert §2.1.1).
+        assert!(super::parse_public_key(&nested_cert(2)).is_err());
+        // One packet's worth of nesting; without the guard this aborts on stack overflow.
+        let deep = nested_cert(2848);
+        assert!(super::parse_public_key(&deep).is_err());
+        assert!(crate::cert::PublicKeyOrCertificate::decode("ssh-ed25519", &deep).is_err());
+        assert!(
+            crate::cert::PublicKeyOrCertificate::decode("ssh-ed25519-cert-v01@openssh.com", &deep)
+                .is_err()
+        );
     }
 }

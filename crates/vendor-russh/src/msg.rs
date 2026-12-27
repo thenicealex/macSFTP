@@ -41,10 +41,20 @@ pub const KEX_DH_GEX_GROUP: u8 = 31;
 pub const KEX_DH_GEX_INIT: u8 = 32;
 pub const KEX_DH_GEX_REPLY: u8 = 33;
 
-// PQ/T Hybrid Key Exchange with ML-KEM
+// PQ/T Hybrid Key Exchange with ML-KEM / sntrup761
 // https://datatracker.ietf.org/doc/draft-ietf-sshm-mlkem-hybrid-kex/
+#[cfg(any(
+    feature = "kex-mlkem",
+    feature = "kex-mlkem-nistp",
+    feature = "kex-sntrup"
+))]
 pub const KEX_HYBRID_INIT: u8 = 30;
 #[allow(dead_code)]
+#[cfg(any(
+    feature = "kex-mlkem",
+    feature = "kex-mlkem-nistp",
+    feature = "kex-sntrup"
+))]
 pub const KEX_HYBRID_REPLY: u8 = 31;
 
 // https://tools.ietf.org/html/rfc4250#section-4.1.2
@@ -57,6 +67,13 @@ pub const USERAUTH_INFO_RESPONSE: u8 = 61;
 
 // some numbers have same meaning
 pub const USERAUTH_INFO_REQUEST_OR_USERAUTH_PK_OK: u8 = 60;
+#[allow(dead_code)]
+pub const USERAUTH_GSSAPI_RESPONSE: u8 = 60;
+pub const USERAUTH_GSSAPI_TOKEN: u8 = 61;
+pub const USERAUTH_GSSAPI_EXCHANGE_COMPLETE: u8 = 63;
+pub const USERAUTH_GSSAPI_ERROR: u8 = 64;
+pub const USERAUTH_GSSAPI_ERRTOK: u8 = 65;
+pub const USERAUTH_GSSAPI_MIC: u8 = 66;
 
 // https://tools.ietf.org/html/rfc4254#section-9
 pub const GLOBAL_REQUEST: u8 = 80;
