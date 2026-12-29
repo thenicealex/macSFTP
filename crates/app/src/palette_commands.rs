@@ -457,19 +457,44 @@ pub fn labeled_shortcut(label: &str, command_id: &str) -> String {
     }
 }
 
-/// Filter the registry by `when` and case-insensitive title/keyword substring.
-/// Empty query returns every command that passes the context predicate.
+/// Filter the registry by `when` and scored case-insensitive fuzzy matching
+/// across `title` and `keywords`. Empty/whitespace queries keep the exact
+/// original registration order.
 pub fn filter_palette_commands(query: &str, ctx: &PaletteContext) -> Vec<&'static PaletteCommand> {
-    let needle = query.trim().to_lowercase();
-    all_palette_commands()
+    let needle = query.trim();
+    if needle.is_empty() {
+        return all_palette_commands()
+            .iter()
+            .filter(|command| when_matches(command.when, ctx))
+            .collect();
+    }
+
+    let needle_ascii = needle.is_ascii().then(|| needle.to_ascii_lowercase());
+    let needle_unicode = if needle_ascii.is_none() {
+        Some(needle.to_lowercase().chars().collect::<Vec<char>>())
+    } else {
+        None
+    };
+
+    let mut scored: Vec<(i32, usize, usize, &'static PaletteCommand)> = all_palette_commands()
         .iter()
-        .filter(|command| when_matches(command.when, ctx))
-        .filter(|command| {
-            if needle.is_empty() {
-                return true;
-            }
-            title_or_keywords_match(command, &needle)
+        .enumerate()
+        .filter(|(_, command)| when_matches(command.when, ctx))
+        .filter_map(|(index, command)| {
+            let score =
+                command_match_score(command, needle_ascii.as_deref(), needle_unicode.as_deref())?;
+            Some((score, command.title.len(), index, command))
         })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored
+        .into_iter()
+        .map(|(_, _, _, command)| command)
         .collect()
 }
 
@@ -485,14 +510,203 @@ fn when_matches(when: PaletteWhen, ctx: &PaletteContext) -> bool {
     }
 }
 
-fn title_or_keywords_match(command: &PaletteCommand, needle: &str) -> bool {
-    if command.title.to_lowercase().contains(needle) {
-        return true;
-    }
-    command
+fn command_match_score(
+    command: &PaletteCommand,
+    needle_ascii: Option<&str>,
+    needle_unicode: Option<&[char]>,
+) -> Option<i32> {
+    let title_score = match (needle_ascii, needle_unicode) {
+        (Some(needle), _) => fuzzy_score_str(command.title, Some(needle), None),
+        (None, Some(needle)) => fuzzy_score_str(command.title, None, Some(needle)),
+        (None, None) => None,
+    };
+
+    // Slightly favor title hits over keyword hits so a title acronym (e.g.
+    // "st" → "Swap Active Tabs") outranks an incidental keyword match while
+    // exact keywords (e.g. "mkdir", "diff") still surface at the top.
+    const KEYWORD_PENALTY: i32 = 25;
+    let best_keyword_score = command
         .keywords
         .iter()
-        .any(|keyword| keyword.to_lowercase().contains(needle))
+        .filter_map(|keyword| match (needle_ascii, needle_unicode) {
+            (Some(needle), _) => fuzzy_score_str(keyword, Some(needle), None),
+            (None, Some(needle)) => fuzzy_score_str(keyword, None, Some(needle)),
+            (None, None) => None,
+        })
+        .max()
+        .map(|score| score - KEYWORD_PENALTY);
+
+    match (title_score, best_keyword_score) {
+        (Some(title), Some(keyword)) => Some(title.max(keyword)),
+        (title, keyword) => title.or(keyword),
+    }
+}
+
+fn fuzzy_score_str(
+    candidate: &str,
+    needle_ascii: Option<&str>,
+    needle_unicode: Option<&[char]>,
+) -> Option<i32> {
+    if let Some(needle) = needle_ascii
+        && candidate.is_ascii()
+    {
+        let haystack: Vec<u8> = candidate
+            .bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .collect();
+        let needle_bytes = needle.as_bytes();
+        return score_subsequence(&haystack, needle_bytes, |index| {
+            index == 0 || is_word_separator_byte(haystack[index - 1])
+        });
+    }
+
+    let haystack_chars: Vec<char> = candidate.to_lowercase().chars().collect();
+    let owned_needle;
+    let needle_chars = if let Some(chars) = needle_unicode {
+        chars
+    } else {
+        let needle = needle_ascii?;
+        owned_needle = needle.chars().collect::<Vec<char>>();
+        &owned_needle
+    };
+
+    score_subsequence(&haystack_chars, needle_chars, |index| {
+        index == 0 || is_word_separator_char(haystack_chars[index - 1])
+    })
+}
+
+fn is_word_separator_byte(byte: u8) -> bool {
+    matches!(byte, b' ' | b'-' | b'_' | b'/' | b'(' | b')' | b'.')
+}
+
+fn is_word_separator_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '-' | '_' | '/' | '(' | ')' | '.' | '…' | '→' | '\t'
+    )
+}
+
+fn find_subslice<T: PartialEq>(haystack: &[T], needle: &[T]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn score_subsequence<T: Copy + Eq>(
+    haystack: &[T],
+    needle: &[T],
+    is_boundary: impl Fn(usize) -> bool,
+) -> Option<i32> {
+    const BASE_MATCH: i32 = 10;
+    const START_BONUS: i32 = 40;
+    const BOUNDARY_BONUS: i32 = 35;
+    const CONSECUTIVE_BONUS: i32 = 25;
+    const GAP_PENALTY: i32 = 1;
+    const EXACT_BONUS: i32 = 200;
+    const PREFIX_BONUS: i32 = 120;
+    const BOUNDARY_SUBSTRING_BONUS: i32 = 70;
+    const MIDWORD_SUBSTRING_BONUS: i32 = 25;
+    const MAX_LEADING_PENALTY: i32 = 15;
+
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+
+    let n = haystack.len();
+    let mut prev: Vec<Option<i32>> = vec![None; n];
+    let mut cur: Vec<Option<i32>> = vec![None; n];
+
+    let mut matched_first = false;
+    for (j, &ch) in haystack.iter().enumerate() {
+        if ch == needle[0] {
+            let bonus = if j == 0 {
+                START_BONUS
+            } else if is_boundary(j) {
+                BOUNDARY_BONUS
+            } else {
+                0
+            };
+            let leading_penalty = (j as i32).min(MAX_LEADING_PENALTY);
+            prev[j] = Some(BASE_MATCH + bonus - leading_penalty);
+            matched_first = true;
+        }
+    }
+    if !matched_first {
+        return None;
+    }
+
+    for &needle_ch in &needle[1..] {
+        cur.fill(None);
+        let mut best_prior: Option<i32> = None;
+        let mut matched_any = false;
+
+        for (j, &hay_ch) in haystack.iter().enumerate() {
+            if let Some(score) = best_prior {
+                best_prior = Some(score - GAP_PENALTY);
+            }
+            if j >= 2
+                && let Some(prior_score) = prev[j - 2]
+            {
+                let candidate = prior_score - GAP_PENALTY;
+                best_prior = Some(match best_prior {
+                    Some(existing) => existing.max(candidate),
+                    None => candidate,
+                });
+            }
+
+            if hay_ch == needle_ch {
+                let consecutive = if j > 0 {
+                    prev[j - 1].map(|score| score + BASE_MATCH + CONSECUTIVE_BONUS)
+                } else {
+                    None
+                };
+                let non_consecutive = best_prior.map(|score| {
+                    let bonus = if is_boundary(j) { BOUNDARY_BONUS } else { 0 };
+                    score + BASE_MATCH + bonus
+                });
+                let best = match (consecutive, non_consecutive) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                };
+                if best.is_some() {
+                    cur[j] = best;
+                    matched_any = true;
+                }
+            }
+        }
+
+        if !matched_any {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+
+    let mut score = prev.into_iter().flatten().max()?;
+
+    if haystack == needle {
+        score += EXACT_BONUS;
+    }
+    if haystack.starts_with(needle) {
+        score += PREFIX_BONUS;
+    }
+    if let Some(pos) = find_subslice(haystack, needle) {
+        if is_boundary(pos) {
+            score += BOUNDARY_SUBSTRING_BONUS + BOUNDARY_BONUS;
+        } else {
+            score += MIDWORD_SUBSTRING_BONUS;
+        }
+    }
+
+    Some(score)
 }
 
 #[cfg(test)]
@@ -696,5 +910,123 @@ mod tests {
             "About macSFTP"
         );
         assert_eq!(labeled_shortcut("Unknown", "NotACommand"), "Unknown");
+    }
+
+    fn full_context() -> PaletteContext {
+        PaletteContext {
+            has_tabs: true,
+            has_active_tab: true,
+            focused_remote_connected: true,
+            can_transfer_between_panes: true,
+            local_remote_transfer_ready: true,
+            can_compare_selected_files: true,
+        }
+    }
+
+    #[test]
+    fn empty_and_whitespace_queries_preserve_registration_order() {
+        let ctx = full_context();
+        let expected: Vec<&str> = all_palette_commands().iter().map(|c| c.id).collect();
+        let empty_ids: Vec<&str> = filter_palette_commands("", &ctx)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let ws_ids: Vec<&str> = filter_palette_commands("   \t  ", &ctx)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(empty_ids, expected);
+        assert_eq!(ws_ids, expected);
+    }
+
+    #[test]
+    fn fuzzy_matches_acronyms_and_subsequences() {
+        let ctx = full_context();
+        let cmp_hits = filter_palette_commands("cmp", &ctx);
+        assert_eq!(
+            cmp_hits.first().map(|c| c.id),
+            Some("CompareSelectedFiles"),
+            "cmp should rank Compare Selected Files first, got {:?}",
+            cmp_hits.iter().map(|c| c.id).collect::<Vec<_>>()
+        );
+
+        let qkl_hits = filter_palette_commands("qkl", &ctx);
+        assert_eq!(
+            qkl_hits.first().map(|c| c.id),
+            Some("QuickLookSelection"),
+            "qkl should rank Quick Look first, got {:?}",
+            qkl_hits.iter().map(|c| c.id).collect::<Vec<_>>()
+        );
+
+        let sat_hits = filter_palette_commands("sat", &ctx);
+        assert_eq!(
+            sat_hits.first().map(|c| c.id),
+            Some("SwapActiveTabs"),
+            "sat should rank Swap Active Tabs first as an exact acronym, got {:?}",
+            sat_hits.iter().map(|c| c.id).collect::<Vec<_>>()
+        );
+
+        let st_ids: Vec<&str> = filter_palette_commands("st", &ctx)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        let rank_of = |id: &str| {
+            st_ids
+                .iter()
+                .position(|candidate| *candidate == id)
+                .unwrap_or_else(|| panic!("expected {id} in results for 'st': {st_ids:?}"))
+        };
+        assert!(
+            rank_of("SwapActiveTabs") < rank_of("SortBySizeDescending"),
+            "title acronym SwapActiveTabs should outrank mid-word substring 'Largest': {st_ids:?}"
+        );
+        assert!(
+            rank_of("SwapActiveTabs") < rank_of("OpenSettings"),
+            "title acronym SwapActiveTabs should outrank non-boundary 'Settings': {st_ids:?}"
+        );
+        assert!(
+            rank_of("SwapActiveTabs") < rank_of("RefreshPane"),
+            "title acronym SwapActiveTabs should outrank keyword mid-word 'list': {st_ids:?}"
+        );
+        assert!(
+            st_ids.contains(&"CancelAllTransfers"),
+            "keyword prefix 'stop' should match 'st': {st_ids:?}"
+        );
+    }
+
+    #[test]
+    fn prefix_and_substring_outrank_scattered_subsequence() {
+        let ctx = full_context();
+        let open_hits = filter_palette_commands("open", &ctx);
+        assert_eq!(
+            open_hits.first().map(|c| c.id),
+            Some("OpenSelectedEntry"),
+            "exact title match 'Open' must rank above longer titles and keywords"
+        );
+
+        let rename_hits = filter_palette_commands("ren", &ctx);
+        assert_eq!(rename_hits.first().map(|c| c.id), Some("RenameEntry"));
+
+        let diff_hits = filter_palette_commands("diff", &ctx);
+        assert_eq!(
+            diff_hits.first().map(|c| c.id),
+            Some("CompareSelectedFiles")
+        );
+    }
+
+    #[test]
+    fn non_matching_query_returns_empty() {
+        let ctx = full_context();
+        assert!(filter_palette_commands("zzzzqqq", &ctx).is_empty());
+        assert!(filter_palette_commands("cmpz", &ctx).is_empty());
+    }
+
+    #[test]
+    fn unicode_query_handles_case_folding_without_panicking() {
+        let ctx = full_context();
+        // Ensure non-ASCII queries take the Unicode path safely.
+        assert!(filter_palette_commands("café", &ctx).is_empty());
+        let arrow_hits = filter_palette_commands("A→Z", &ctx);
+        assert!(arrow_hits.iter().any(|c| c.id == "SortByNameAscending"));
     }
 }
