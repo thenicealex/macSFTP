@@ -29,7 +29,9 @@ use tracing_subscriber::{EnvFilter, fmt};
 use crate::app_actions::NewWindow;
 use crate::app_menus::menu_bar;
 use crate::assets::Assets;
-use crate::event_coordinator::{AppEventCoordinator, present_orphaned_transfer_conflicts};
+use crate::event_coordinator::{
+    AppEventCoordinator, flush_residual_temps_sync, present_orphaned_transfer_conflicts,
+};
 use crate::resources::{AppResources, SharedTransfers};
 use crate::session_coordinator::{
     SessionCoordinator, checkpoint_after_window_closed, checkpoint_before_quit,
@@ -245,6 +247,7 @@ fn main() {
         });
         cx.on_app_quit(|cx| {
             checkpoint_before_quit(cx);
+            flush_residual_temps_sync(cx);
             cleanup_edit_temps(cx);
             cleanup_comparison_temps(cx);
             cleanup_preview_temps(cx);

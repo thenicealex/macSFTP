@@ -1,9 +1,135 @@
 use macsftp_core::ResidualTempRecord;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::StorageError;
 use crate::{file_lock::FileLock, write_private_file_atomically};
+
+/// A single pending mutation to `residual_temp.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResidualTempDelta {
+    Add(ResidualTempRecord),
+    Remove {
+        transfer_id: macsftp_core::TransferId,
+        path: String,
+    },
+}
+
+/// Collapse redundant residual-temp persistence operations in place.
+///
+/// An `Add` followed by a `Remove` for the same `(transfer_id, path)` cancels
+/// out completely so short-lived transfers avoid disk I/O and fsyncs.
+/// Duplicate `Add`s keep the first record (matching `insert_record`), and
+/// duplicate `Remove`s collapse to one.
+pub fn coalesce_residual_temp_deltas(deltas: &mut Vec<ResidualTempDelta>) {
+    enum KeyState {
+        Add(ResidualTempRecord),
+        Remove,
+        RemoveThenAdd(ResidualTempRecord),
+    }
+
+    if deltas.len() <= 1 {
+        return;
+    }
+
+    let mut by_key: HashMap<(macsftp_core::TransferId, String), (usize, KeyState)> =
+        HashMap::with_capacity(deltas.len());
+    for (seq, delta) in deltas.drain(..).enumerate() {
+        match delta {
+            ResidualTempDelta::Add(record) => {
+                let key = (record.transfer_id, record.path.clone());
+                match by_key.get_mut(&key) {
+                    None => {
+                        by_key.insert(key, (seq, KeyState::Add(record)));
+                    }
+                    Some((_, KeyState::Add(_))) => {}
+                    Some((_, state @ KeyState::Remove)) => {
+                        *state = KeyState::RemoveThenAdd(record);
+                    }
+                    Some((_, KeyState::RemoveThenAdd(_))) => {}
+                }
+            }
+            ResidualTempDelta::Remove { transfer_id, path } => {
+                let key = (transfer_id, path);
+                match by_key.get_mut(&key) {
+                    None => {
+                        by_key.insert(key, (seq, KeyState::Remove));
+                    }
+                    Some((_, KeyState::Add(_))) => {
+                        by_key.remove(&key);
+                    }
+                    Some((_, KeyState::Remove)) => {}
+                    Some((_, state @ KeyState::RemoveThenAdd(_))) => {
+                        *state = KeyState::Remove;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut entries: Vec<_> = by_key.into_iter().collect();
+    entries.sort_by_key(|(_, (seq, _))| *seq);
+    for ((transfer_id, path), (_, state)) in entries {
+        match state {
+            KeyState::Add(record) => deltas.push(ResidualTempDelta::Add(record)),
+            KeyState::Remove => deltas.push(ResidualTempDelta::Remove { transfer_id, path }),
+            KeyState::RemoveThenAdd(record) => {
+                deltas.push(ResidualTempDelta::Remove { transfer_id, path });
+                deltas.push(ResidualTempDelta::Add(record));
+            }
+        }
+    }
+}
+
+fn apply_deltas_to_records(
+    records: &mut Vec<ResidualTempRecord>,
+    deltas: Vec<ResidualTempDelta>,
+) -> bool {
+    let mut changed = false;
+    for delta in deltas {
+        match delta {
+            ResidualTempDelta::Add(record) => {
+                if !macsftp_core::is_valid_residual_temp_path(&record.path) {
+                    continue;
+                }
+                let before = records.len();
+                ResidualTempStore::insert_record(records, record);
+                changed |= records.len() != before;
+            }
+            ResidualTempDelta::Remove { transfer_id, path } => {
+                changed |= ResidualTempStore::remove_record(records, transfer_id, &path);
+            }
+        }
+    }
+    changed
+}
+
+/// Persist a batch of residual-temp mutations under a single advisory lock,
+/// read, and atomic write. Coalesces redundant deltas before touching disk and
+/// skips I/O entirely when the batch is empty or cancels out.
+pub fn apply_batch_to_file(
+    path: &macsftp_core::LocalPath,
+    deltas: &[ResidualTempDelta],
+) -> Result<(), StorageError> {
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    let mut coalesced = deltas.to_vec();
+    coalesce_residual_temp_deltas(&mut coalesced);
+    if coalesced.is_empty() {
+        return Ok(());
+    }
+    let _lock = FileLock::acquire(Path::new(path.as_str())).map_err(|error| StorageError::Io {
+        path: path.as_str().to_string(),
+        message: error.to_string(),
+    })?;
+    let mut staged = ResidualTempFile::load(path)?;
+    if apply_deltas_to_records(&mut staged.records, coalesced) {
+        staged.save(path)?;
+    }
+    Ok(())
+}
 
 /// On-disk envelope for residual temporary-transfer files (current architecture §8
 /// residual). The versioned wrapper lets the record format evolve without
@@ -231,6 +357,39 @@ impl ResidualTempStore {
         Ok(removed)
     }
 
+    /// Apply a batch of mutations under a single advisory lock and atomic
+    /// write, skipping disk I/O if the coalesced batch is empty or makes no
+    /// changes.
+    pub fn apply_batch_and_save(
+        &mut self,
+        deltas: &[ResidualTempDelta],
+    ) -> Result<(), StorageError> {
+        if self.initial_error.is_some() {
+            return Err(StorageError::RecoveryRequired {
+                path: self.path.as_str().to_string(),
+            });
+        }
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let mut coalesced = deltas.to_vec();
+        coalesce_residual_temp_deltas(&mut coalesced);
+        if coalesced.is_empty() {
+            return Ok(());
+        }
+        let _lock =
+            FileLock::acquire(Path::new(self.path.as_str())).map_err(|error| StorageError::Io {
+                path: self.path.as_str().to_string(),
+                message: error.to_string(),
+            })?;
+        let mut staged = ResidualTempFile::load(&self.path)?;
+        if apply_deltas_to_records(&mut staged.records, coalesced) {
+            staged.save(&self.path)?;
+        }
+        self.records = staged.records;
+        Ok(())
+    }
+
     fn modify(
         &mut self,
         apply: impl FnOnce(&mut Vec<ResidualTempRecord>),
@@ -261,7 +420,10 @@ mod tests {
 
     use macsftp_core::{LocalPath, ResidualTempRecord, Timestamp, TransferDirection, TransferId};
 
-    use super::{ResidualTempFile, ResidualTempStore, StorageError};
+    use super::{
+        ResidualTempDelta, ResidualTempFile, ResidualTempStore, StorageError,
+        apply_batch_to_file, coalesce_residual_temp_deltas,
+    };
 
     // Unique temp path per call so concurrent tests never clobber each
     // other's residual_temp.json (current architecture §14).
@@ -557,5 +719,113 @@ mod tests {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
             .expect("restore residual directory permissions");
         std::fs::remove_dir_all(&directory).expect("clean up protected residual directory");
+    }
+
+    #[test]
+    fn coalesce_cancels_add_remove_and_dedupes_repeats() {
+        let a = sample(true, 1, "/srv/.a.txt.macsftp-part-1");
+        let a_dup = sample(false, 1, "/srv/.a.txt.macsftp-part-1");
+        let b = sample(true, 2, "/srv/.b.txt.macsftp-part-2");
+        let c = sample(true, 3, "/srv/.c.txt.macsftp-part-3");
+
+        let mut deltas = vec![
+            ResidualTempDelta::Add(a.clone()),
+            ResidualTempDelta::Add(b.clone()),
+            ResidualTempDelta::Add(b.clone()),
+            ResidualTempDelta::Remove {
+                transfer_id: TransferId(1),
+                path: "/srv/.a.txt.macsftp-part-1".to_string(),
+            },
+            ResidualTempDelta::Remove {
+                transfer_id: TransferId(3),
+                path: "/srv/.c.txt.macsftp-part-3".to_string(),
+            },
+            ResidualTempDelta::Remove {
+                transfer_id: TransferId(3),
+                path: "/srv/.c.txt.macsftp-part-3".to_string(),
+            },
+            ResidualTempDelta::Add(a_dup.clone()),
+            ResidualTempDelta::Remove {
+                transfer_id: TransferId(1),
+                path: "/srv/.a.txt.macsftp-part-1".to_string(),
+            },
+            ResidualTempDelta::Remove {
+                transfer_id: TransferId(4),
+                path: "/srv/.d.txt.macsftp-part-4".to_string(),
+            },
+            ResidualTempDelta::Add(c.clone()),
+            ResidualTempDelta::Remove {
+                transfer_id: TransferId(4),
+                path: "/srv/.d.txt.macsftp-part-4".to_string(),
+            },
+        ];
+        coalesce_residual_temp_deltas(&mut deltas);
+
+        assert_eq!(
+            deltas,
+            vec![
+                ResidualTempDelta::Add(b),
+                ResidualTempDelta::Remove {
+                    transfer_id: TransferId(3),
+                    path: "/srv/.c.txt.macsftp-part-3".to_string(),
+                },
+                ResidualTempDelta::Add(c),
+                ResidualTempDelta::Remove {
+                    transfer_id: TransferId(4),
+                    path: "/srv/.d.txt.macsftp-part-4".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_batch_persists_multiple_mutations_and_skips_empty_or_cancelled_batches() {
+        let empty_path = temp_path();
+        let _ = std::fs::remove_file(empty_path.as_str());
+        apply_batch_to_file(&empty_path, &[]).expect("empty batch succeeds");
+        assert!(
+            !std::path::Path::new(empty_path.as_str()).exists(),
+            "empty batch must not create a file"
+        );
+
+        let cancelled = vec![
+            ResidualTempDelta::Add(sample(true, 10, "/srv/.fast.txt.macsftp-part-10")),
+            ResidualTempDelta::Remove {
+                transfer_id: TransferId(10),
+                path: "/srv/.fast.txt.macsftp-part-10".to_string(),
+            },
+        ];
+        apply_batch_to_file(&empty_path, &cancelled).expect("cancelled batch succeeds");
+        assert!(
+            !std::path::Path::new(empty_path.as_str()).exists(),
+            "cancelled add+remove batch must not create a file"
+        );
+
+        let path = temp_path();
+        let _ = std::fs::remove_file(path.as_str());
+        let mut store = ResidualTempStore::open_or_empty(path.clone());
+        let first = sample(true, 1, "/srv/.a.txt.macsftp-part-1");
+        let second = sample(false, 2, "/tmp/.b.txt.macsftp-part-2");
+        let third = sample(true, 3, "/srv/.c.txt.macsftp-part-3");
+        let invalid = sample(true, 4, "/etc/passwd");
+
+        store
+            .apply_batch_and_save(&[
+                ResidualTempDelta::Add(first.clone()),
+                ResidualTempDelta::Add(second.clone()),
+                ResidualTempDelta::Add(third.clone()),
+                ResidualTempDelta::Add(invalid),
+                ResidualTempDelta::Remove {
+                    transfer_id: TransferId(2),
+                    path: second.path.clone(),
+                },
+            ])
+            .expect("batch save succeeds");
+
+        let reopened = ResidualTempStore::open(path.clone()).expect("reopen after batch");
+        assert_eq!(reopened.records(), &[first, third]);
+
+        let _ = std::fs::remove_file(path.as_str());
+        let _ = std::fs::remove_file(format!("{}.lock", path.as_str()));
     }
 }
