@@ -1567,11 +1567,11 @@ impl TransferStore {
             TransferEvent::PlanFailed { plan_id, error } => self.set_plan_terminal_state(
                 *plan_id,
                 TransferPlanState::Failed {
-                    error: error.clone(),
+                    error: Box::new(error.clone()),
                 },
                 TransferState::Failed {
                     retryable: error.retryable,
-                    error: error.clone(),
+                    error: Box::new(error.clone()),
                 },
             ),
             TransferEvent::Running(snapshot) => {
@@ -1692,7 +1692,7 @@ impl TransferStore {
                 failure.transfer_id,
                 TransferState::Failed {
                     retryable: failure.error.retryable,
-                    error: failure.error.clone(),
+                    error: Box::new(failure.error.clone()),
                 },
             ),
         }
@@ -2276,11 +2276,11 @@ impl TransferStore {
             );
             (
                 TransferPlanState::Failed {
-                    error: error.clone(),
+                    error: Box::new(error.clone()),
                 },
                 TransferState::Failed {
                     retryable: true,
-                    error,
+                    error: Box::new(error),
                 },
             )
         } else {
@@ -4833,7 +4833,7 @@ pub enum TransferPlanState {
     Paused,
     Completed,
     Cancelled,
-    Failed { error: UserFacingError },
+    Failed { error: Box<UserFacingError> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4857,7 +4857,7 @@ pub enum TransferState {
     Completed,
     Skipped,
     Failed {
-        error: UserFacingError,
+        error: Box<UserFacingError>,
         retryable: bool,
     },
 }
@@ -5799,12 +5799,12 @@ mod tests {
         assert_eq!(
             store.plans[0].state,
             super::TransferPlanState::Failed {
-                error: error.clone()
+                error: Box::new(error.clone())
             }
         );
         let expected_job = super::TransferState::Failed {
             retryable: error.retryable,
-            error: error.clone(),
+            error: Box::new(error.clone()),
         };
         assert_eq!(store.jobs[0].state, expected_job, "root must be failed");
         assert_eq!(store.jobs[1].state, expected_job, "child A must be failed");
@@ -8468,7 +8468,11 @@ mod tests {
             TransferState::Skipped,
             TransferState::Failed {
                 retryable: true,
-                error: UserFacingError::new(ErrorCode::Unknown, "Failed", "Transfer failed"),
+                error: Box::new(UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Failed",
+                    "Transfer failed",
+                )),
             },
         ];
 
@@ -8891,15 +8895,21 @@ mod tests {
             non_retryable,
             TransferState::Failed {
                 retryable: false,
-                error: UserFacingError::new(ErrorCode::PermissionDenied, "Denied", "No access."),
+                error: Box::new(UserFacingError::new(
+                    ErrorCode::PermissionDenied,
+                    "Denied",
+                    "No access.",
+                )),
             },
         ));
         store.upsert_job(make_job(
             retryable,
             TransferState::Failed {
                 retryable: true,
-                error: UserFacingError::new(ErrorCode::NetworkTimeout, "Timeout", "Timed out.")
-                    .with_retryable(true),
+                error: Box::new(
+                    UserFacingError::new(ErrorCode::NetworkTimeout, "Timeout", "Timed out.")
+                        .with_retryable(true),
+                ),
             },
         ));
 
@@ -9255,11 +9265,11 @@ mod tests {
             TransferState::Skipped,
             TransferState::Failed {
                 retryable: false,
-                error: err.clone(),
+                error: Box::new(err.clone()),
             },
             TransferState::Failed {
                 retryable: true,
-                error: err,
+                error: Box::new(err),
             },
         ];
 
@@ -9536,5 +9546,21 @@ mod tests {
         assert_eq!(failed.plans[0].child_jobs.len(), 80);
         assert_eq!(failed.jobs.len(), 81);
         assert!(!failed.compact_completed_plan(failed_id));
+    }
+
+    #[test]
+    fn boxed_failed_states_stay_compact() {
+        // Boxing `UserFacingError` keeps every `Queued`/`Completed` job and
+        // plan free of the error struct's inline `String` fields.
+        assert!(
+            std::mem::size_of::<TransferPlanState>() <= 24,
+            "TransferPlanState grew to {} bytes",
+            std::mem::size_of::<TransferPlanState>()
+        );
+        assert!(
+            std::mem::size_of::<TransferState>() <= 48,
+            "TransferState grew to {} bytes",
+            std::mem::size_of::<TransferState>()
+        );
     }
 }

@@ -12996,12 +12996,14 @@ fn retry_failed_transfers_dispatches_only_retryable_visible_jobs(cx: &mut TestAp
                 800,
                 TransferState::Failed {
                     retryable: true,
-                    error: macsftp_core::UserFacingError::new(
-                        macsftp_core::ErrorCode::NetworkTimeout,
-                        "Timed out",
-                        "Try again.",
-                    )
-                    .with_retryable(true),
+                    error: Box::new(
+                        macsftp_core::UserFacingError::new(
+                            macsftp_core::ErrorCode::NetworkTimeout,
+                            "Timed out",
+                            "Try again.",
+                        )
+                        .with_retryable(true),
+                    ),
                 },
             ),
             now,
@@ -13011,11 +13013,11 @@ fn retry_failed_transfers_dispatches_only_retryable_visible_jobs(cx: &mut TestAp
                 801,
                 TransferState::Failed {
                     retryable: false,
-                    error: macsftp_core::UserFacingError::new(
+                    error: Box::new(macsftp_core::UserFacingError::new(
                         macsftp_core::ErrorCode::PermissionDenied,
                         "Denied",
                         "Check permissions.",
-                    ),
+                    )),
                 },
             ),
             now,

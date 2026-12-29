@@ -1170,10 +1170,10 @@ mod tests {
         );
         let store = store_with_child(
             TransferPlanState::Failed {
-                error: error.clone(),
+                error: Box::new(error.clone()),
             },
             TransferState::Failed {
-                error,
+                error: Box::new(error),
                 retryable: true,
             },
             TransferState::Queued,
@@ -1191,14 +1191,14 @@ mod tests {
         );
         let store = store_with_child(
             TransferPlanState::Failed {
-                error: error.clone(),
+                error: Box::new(error.clone()),
             },
             TransferState::Failed {
-                error: error.clone(),
+                error: Box::new(error.clone()),
                 retryable: true,
             },
             TransferState::Failed {
-                error,
+                error: Box::new(error),
                 retryable: true,
             },
         );
@@ -1288,7 +1288,7 @@ mod tests {
         let failed = job(
             1,
             TransferState::Failed {
-                error,
+                error: Box::new(error),
                 retryable: true,
             },
         );
@@ -1312,7 +1312,7 @@ mod tests {
         let failed = job(
             2,
             TransferState::Failed {
-                error,
+                error: Box::new(error),
                 retryable: false,
             },
         );
