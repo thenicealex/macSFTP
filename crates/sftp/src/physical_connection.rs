@@ -705,7 +705,7 @@ fn client_config() -> client::Config {
     let mut config = client::Config::default();
     config.keepalive_interval = Some(Duration::from_secs(15));
     config.keepalive_max = 3;
-    config.window_size = 8 * 1024 * 1024;
+    config.window_size = 16 * 1024 * 1024;
     config.nodelay = true;
     config.channel_buffer_size = 512;
     // The local russh patch verifies RSA-SHA2 host signatures with AWS-LC.
@@ -2156,7 +2156,7 @@ mod tests {
     fn client_config_enables_high_throughput_network_settings() {
         let config = client_config();
 
-        assert_eq!(config.window_size, 8 * 1024 * 1024);
+        assert_eq!(config.window_size, 16 * 1024 * 1024);
         assert!(config.nodelay);
         assert_eq!(config.channel_buffer_size, 512);
     }

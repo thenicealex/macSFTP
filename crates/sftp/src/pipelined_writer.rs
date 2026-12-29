@@ -12,12 +12,12 @@ use crate::bandwidth::{BandwidthDirection, BandwidthLimiter};
 use crate::pipelined_reader::advance_contiguous_offset;
 use crate::runtime::ProgressThrottle;
 
-pub const TARGET_PIPELINE_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+pub const TARGET_PIPELINE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_WINDOW_CAPACITY: usize = 32;
 pub const DEFAULT_CHUNK_SIZE: u32 = 256 * 1024;
 
 /// Calculates the optimal sliding window capacity (number of concurrent in-flight chunks)
-/// to saturate the 8 MiB SSH transport channel window across high-latency networks.
+/// to saturate the 16 MiB SSH transport channel window across high-latency networks.
 ///
 /// Bounded between 16 (for 512 KiB+ chunks or default) and 128 (for small 32 KiB chunks)
 /// to avoid excessive async task spawning while maintaining a full pipeline.
@@ -680,11 +680,11 @@ mod tests {
     #[test]
     fn test_optimal_window_capacity_calculation() {
         assert_eq!(optimal_window_capacity(0), DEFAULT_WINDOW_CAPACITY);
-        // 256 KiB chunks: 8 MiB / 256 KiB = 32 chunks
-        assert_eq!(optimal_window_capacity(256 * 1024), 32);
-        // 128 KiB chunks: 8 MiB / 128 KiB = 64 chunks
-        assert_eq!(optimal_window_capacity(128 * 1024), 64);
-        // 64 KiB chunks: 8 MiB / 64 KiB = 128 chunks
+        // 256 KiB chunks: 16 MiB / 256 KiB = 64 chunks
+        assert_eq!(optimal_window_capacity(256 * 1024), 64);
+        // 128 KiB chunks: 16 MiB / 128 KiB = 128 chunks
+        assert_eq!(optimal_window_capacity(128 * 1024), 128);
+        // 64 KiB chunks: clamped to upper bound of 128 chunks (8 MiB)
         assert_eq!(optimal_window_capacity(64 * 1024), 128);
         // 32 KiB chunks: clamped to upper bound of 128 chunks (4 MiB)
         assert_eq!(optimal_window_capacity(32 * 1024), 128);

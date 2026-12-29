@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
+use aws_lc_rs::digest::{SHA256, digest};
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use ssh_key::HashAlg;
@@ -16,6 +18,49 @@ pub enum HostKeyCheckResult {
     NotFound,
     /// An entry exists but the key is different — potential MITM.
     Mismatch,
+}
+
+/// Classic git racy-clean guard: if a file was modified within this window,
+/// a same-length overwrite may share the same filesystem timestamp tick, so
+/// we re-hash instead of trusting `(len, modified)` alone.
+const RACY_MTIME_WINDOW: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<SystemTime>,
+    sha256: [u8; 32],
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    let hash = digest(&SHA256, bytes);
+    let mut output = [0u8; 32];
+    output.copy_from_slice(hash.as_ref());
+    output
+}
+
+fn empty_fingerprint() -> FileFingerprint {
+    FileFingerprint {
+        len: 0,
+        modified: None,
+        sha256: sha256_bytes(b""),
+    }
+}
+
+fn metadata_matches_cached(cached: FileFingerprint, len: u64, modified: Option<SystemTime>) -> bool {
+    if cached.len != len {
+        return false;
+    }
+    let (Some(cached_modified), Some(current_modified)) = (cached.modified, modified) else {
+        return false;
+    };
+    if cached_modified != current_modified {
+        return false;
+    }
+    match SystemTime::now().duration_since(current_modified) {
+        Ok(age) => age > RACY_MTIME_WINDOW,
+        Err(_) => false,
+    }
 }
 
 /// In-memory store of known_hosts entries loaded from multiple files.
@@ -36,11 +81,11 @@ pub struct KnownHostsStore {
     user_entries: Vec<Entry>,
     app_path: Option<PathBuf>,
     user_path: Option<PathBuf>,
-    /// Raw file bytes currently reflected by the in-memory entries.
-    /// Content comparison (not mtime) avoids filesystem timestamp-granularity
-    /// misses; `None` means "invalidate / never loaded".
-    app_file_bytes: Option<Vec<u8>>,
-    user_file_bytes: Option<Vec<u8>>,
+    /// Metadata + SHA-256 fingerprint currently reflected by the in-memory
+    /// entries. Unchanged stable files skip reading and re-parsing entirely;
+    /// `None` means "invalidate / never loaded".
+    app_fingerprint: Option<FileFingerprint>,
+    user_fingerprint: Option<FileFingerprint>,
 }
 
 impl KnownHostsStore {
@@ -50,8 +95,8 @@ impl KnownHostsStore {
     /// Parse failures on individual lines are skipped with a WARN log;
     /// the rest of the file is still loaded.
     pub fn load(app_path: &Path, user_path: Option<&Path>) -> Self {
-        let (app_file_bytes, app_entries) = load_file_state(app_path);
-        let (user_file_bytes, user_entries) = match user_path {
+        let (app_fingerprint, app_entries) = load_file_state(app_path);
+        let (user_fingerprint, user_entries) = match user_path {
             Some(path) => load_file_state(path),
             None => (None, Vec::new()),
         };
@@ -60,8 +105,8 @@ impl KnownHostsStore {
             user_entries,
             app_path: Some(app_path.to_path_buf()),
             user_path: user_path.map(Path::to_path_buf),
-            app_file_bytes,
-            user_file_bytes,
+            app_fingerprint,
+            user_fingerprint,
         }
     }
 
@@ -72,8 +117,8 @@ impl KnownHostsStore {
             user_entries: Vec::new(),
             app_path: None,
             user_path: None,
-            app_file_bytes: None,
-            user_file_bytes: None,
+            app_fingerprint: None,
+            user_fingerprint: None,
         }
     }
 
@@ -81,22 +126,15 @@ impl KnownHostsStore {
     /// loaded. Must be called before trusting a key lookup on a shared store.
     ///
     /// Read errors other than `NotFound` keep the last successfully loaded
-    /// entries and cached bytes, so a transient permission/IO failure cannot
-    /// silently unpin trusted hosts. `NotFound` clears that file's entries.
+    /// entries and cached fingerprint, so a transient permission/IO failure
+    /// cannot silently unpin trusted hosts. `NotFound` clears that file's
+    /// entries.
     pub fn reload_if_changed(&mut self) {
-        if let Some(path) = self.app_path.clone() {
-            let (bytes, entries) = load_file_state(&path);
-            if bytes.is_some() && bytes != self.app_file_bytes {
-                self.app_entries = entries;
-                self.app_file_bytes = bytes;
-            }
+        if let Some(path) = self.app_path.as_deref() {
+            reload_file_if_changed(path, &mut self.app_fingerprint, &mut self.app_entries);
         }
-        if let Some(path) = self.user_path.clone() {
-            let (bytes, entries) = load_file_state(&path);
-            if bytes.is_some() && bytes != self.user_file_bytes {
-                self.user_entries = entries;
-                self.user_file_bytes = bytes;
-            }
+        if let Some(path) = self.user_path.as_deref() {
+            reload_file_if_changed(path, &mut self.user_fingerprint, &mut self.user_entries);
         }
     }
 
@@ -197,8 +235,8 @@ impl KnownHostsStore {
 
         self.app_entries.push(entry);
         // Force a re-read on the next check so concurrent external edits made
-        // around our append are not masked by a guessed byte snapshot.
-        self.app_file_bytes = None;
+        // around our append are not masked by a guessed fingerprint.
+        self.app_fingerprint = None;
         Ok(())
     }
 
@@ -336,19 +374,94 @@ fn wildcard_matches(pattern: &str, text: &str) -> bool {
 /// Load a known_hosts file, skipping unparseable content with a WARN.
 /// Returns `(None, ...)` on non-NotFound read errors so callers can distinguish
 /// "unreadable" (keep old pins) from "missing/empty" (clear pins).
-fn load_file_state(path: &Path) -> (Option<Vec<u8>>, Vec<Entry>) {
+fn load_file_state(path: &Path) -> (Option<FileFingerprint>, Vec<Entry>) {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (Some(empty_fingerprint()), Vec::new());
+        }
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "known_hosts: failed to read file metadata; keeping previously loaded entries");
+            return (None, Vec::new());
+        }
+    };
+    let modified = metadata.modified().ok();
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (Some(Vec::new()), Vec::new());
+            return (Some(empty_fingerprint()), Vec::new());
         }
         Err(error) => {
             warn!(path = %path.display(), error = %error, "known_hosts: failed to read file; keeping previously loaded entries");
             return (None, Vec::new());
         }
     };
+    let fingerprint = FileFingerprint {
+        len: bytes.len() as u64,
+        modified,
+        sha256: sha256_bytes(&bytes),
+    };
     let entries = parse_entries(&bytes, path);
-    (Some(bytes), entries)
+    (Some(fingerprint), entries)
+}
+
+fn reload_file_if_changed(
+    path: &Path,
+    cached_fingerprint: &mut Option<FileFingerprint>,
+    entries: &mut Vec<Entry>,
+) {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let empty = empty_fingerprint();
+            if *cached_fingerprint != Some(empty) {
+                entries.clear();
+                *cached_fingerprint = Some(empty);
+            }
+            return;
+        }
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "known_hosts: failed to read file metadata; keeping previously loaded entries");
+            return;
+        }
+    };
+
+    let len = metadata.len();
+    let modified = metadata.modified().ok();
+    if let Some(cached) = *cached_fingerprint
+        && metadata_matches_cached(cached, len, modified)
+    {
+        return;
+    }
+
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let empty = empty_fingerprint();
+            if *cached_fingerprint != Some(empty) {
+                entries.clear();
+                *cached_fingerprint = Some(empty);
+            }
+            return;
+        }
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "known_hosts: failed to read file; keeping previously loaded entries");
+            return;
+        }
+    };
+
+    let sha256 = sha256_bytes(&bytes);
+    let fingerprint = FileFingerprint {
+        len: bytes.len() as u64,
+        modified,
+        sha256,
+    };
+    if cached_fingerprint.is_some_and(|cached| cached.sha256 == sha256) {
+        *cached_fingerprint = Some(fingerprint);
+        return;
+    }
+    *entries = parse_entries(&bytes, path);
+    *cached_fingerprint = Some(fingerprint);
 }
 
 fn parse_entries(bytes: &[u8], path: &Path) -> Vec<Entry> {
@@ -1132,5 +1245,34 @@ mod tests {
         );
 
         std::fs::remove_file(path).expect("remove standalone-revoked known_hosts fixture");
+    }
+
+    #[test]
+    fn metadata_matches_cached_applies_racy_clean_window() {
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(10);
+        let fp = FileFingerprint {
+            len: 128,
+            modified: Some(old),
+            sha256: [7u8; 32],
+        };
+        assert!(metadata_matches_cached(fp, 128, Some(old)));
+        assert!(!metadata_matches_cached(fp, 129, Some(old)));
+        assert!(!metadata_matches_cached(fp, 128, None));
+        assert!(!metadata_matches_cached(
+            fp,
+            128,
+            Some(old + Duration::from_secs(1))
+        ));
+
+        let recent_fp = FileFingerprint {
+            len: 128,
+            modified: Some(now),
+            sha256: [7u8; 32],
+        };
+        assert!(
+            !metadata_matches_cached(recent_fp, 128, Some(now)),
+            "recently modified file must re-hash inside the racy-clean window"
+        );
     }
 }

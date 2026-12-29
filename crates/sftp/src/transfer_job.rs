@@ -259,15 +259,37 @@ impl From<SftpSession> for TransferSession {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PlanTransferFacts {
     pub(crate) verified_directories: Arc<Mutex<HashSet<String>>>,
+    /// Directories created from scratch during this plan. When a transfer
+    /// targets a child inside a freshly created directory, conflict checks
+    /// can skip the redundant destination-existence stat RTT (file creation
+    /// still uses `O_EXCL` / `OpenFlags::EXCLUDE`).
+    pub(crate) freshly_created_dirs: Arc<Mutex<HashSet<String>>>,
     /// Destination directories where the atomic hardlink commit has already
     /// been proven. Tracked per directory, not per session: a plan can write
     /// into a subdirectory that is a different mount, where hardlinks may be
     /// unsupported.
     pub(crate) hardlink_commit_directories: Arc<Mutex<HashSet<String>>>,
+    /// Destination directories where the server returned `OpUnsupported` for
+    /// `hardlink@openssh.com`, so subsequent files skip redundant probes.
+    pub(crate) hardlink_unsupported_directories: Arc<Mutex<HashSet<String>>>,
     pub(crate) destination_root: Arc<Mutex<Option<LocalPath>>>,
 }
 
 impl PlanTransferFacts {
+    pub(crate) fn mark_directory_created(&self, path: String) {
+        self.freshly_created_dirs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path);
+    }
+
+    pub(crate) fn directory_was_created_by_plan(&self, path: &str) -> bool {
+        self.freshly_created_dirs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(path)
+    }
+
     pub(crate) fn destination_root(&self) -> Option<LocalPath> {
         self.destination_root
             .lock()
@@ -364,6 +386,10 @@ impl TransferSessionSlot {
             .insert(path);
     }
 
+    pub(crate) fn mark_directory_created(&self, path: String) {
+        self.facts.mark_directory_created(path);
+    }
+
     pub(crate) fn hardlink_commit_confirmed(&self, directory: &str) -> bool {
         self.facts
             .hardlink_commit_directories
@@ -375,6 +401,22 @@ impl TransferSessionSlot {
     pub(crate) fn confirm_hardlink_commit(&self, directory: String) {
         self.facts
             .hardlink_commit_directories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(directory);
+    }
+
+    pub(crate) fn hardlink_unsupported(&self, directory: &str) -> bool {
+        self.facts
+            .hardlink_unsupported_directories
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(directory)
+    }
+
+    pub(crate) fn mark_hardlink_unsupported(&self, directory: String) {
+        self.facts
+            .hardlink_unsupported_directories
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(directory);
@@ -979,6 +1021,7 @@ pub(crate) async fn run_transfer_job(
     };
     let result = match resolve_transfer_conflict(
         conflict_sessions,
+        &transfer_session.facts,
         &mut job,
         plan_id,
         &event_tx,
@@ -1161,6 +1204,7 @@ pub(crate) async fn run_local_copy_job(
             source: None,
             destination: None,
         },
+        &facts,
         &mut job,
         plan_id,
         &event_tx,
@@ -1259,6 +1303,7 @@ pub(crate) async fn run_remote_relay_job(
             source: Some(source_session.session()),
             destination: Some(dest_session.session()),
         },
+        &dest_session.facts,
         &mut job,
         plan_id,
         &event_tx,
@@ -1338,8 +1383,32 @@ struct ConflictSessions<'a> {
     destination: Option<&'a TransferSession>,
 }
 
+fn destination_parent_was_created_by_plan(
+    facts: &PlanTransferFacts,
+    destination: &TransferEndpoint,
+) -> bool {
+    match destination {
+        TransferEndpoint::Remote(path) => {
+            let normalized = normalize_remote_path(path.as_str());
+            let Some((parent, _)) = normalized.rsplit_once('/') else {
+                return false;
+            };
+            let key = if parent.is_empty() { "/" } else { parent };
+            facts.directory_was_created_by_plan(key)
+        }
+        TransferEndpoint::Local(path) => {
+            let Some(parent) = Path::new(path.as_str()).parent() else {
+                return false;
+            };
+            facts.directory_was_created_by_plan(&parent.to_string_lossy())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resolve_transfer_conflict(
     sessions: ConflictSessions<'_>,
+    facts: &PlanTransferFacts,
     job: &mut TransferJob,
     plan_id: TransferPlanId,
     event_tx: &flume::Sender<AppEvent>,
@@ -1347,6 +1416,13 @@ async fn resolve_transfer_conflict(
     conflict_context: TransferConflictContext,
 ) -> Result<(), UserFacingError> {
     if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
+        return Ok(());
+    }
+    if matches!(
+        job.conflict_policy,
+        ConflictPolicy::Ask | ConflictPolicy::SkipAll | ConflictPolicy::RenameAll(_)
+    ) && destination_parent_was_created_by_plan(facts, &job.destination)
+    {
         return Ok(());
     }
     if !destination_exists(sessions.destination, job).await? {
@@ -1631,10 +1707,10 @@ async fn conflict_source_details(
     }
 }
 
-async fn destination_exists(
+async fn destination_metadata(
     session: Option<&TransferSession>,
     job: &TransferJob,
-) -> Result<bool, UserFacingError> {
+) -> Result<Option<(Option<u64>, Option<Timestamp>)>, UserFacingError> {
     match &job.destination {
         TransferEndpoint::Remote(destination) => {
             let Some(session) = session else {
@@ -1645,9 +1721,14 @@ async fn destination_exists(
                 ));
             };
             match session.symlink_metadata(destination.as_str()).await {
-                Ok(_) => Ok(true),
+                Ok(metadata) => Ok(Some((
+                    metadata.size,
+                    metadata
+                        .mtime
+                        .map(|seconds| Timestamp::from_secs_since_epoch(u64::from(seconds))),
+                ))),
                 Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => {
-                    Ok(false)
+                    Ok(None)
                 }
                 Err(error) => Err(transfer_error(
                     ErrorCode::Unknown,
@@ -1659,8 +1740,11 @@ async fn destination_exists(
         }
         TransferEndpoint::Local(destination) => {
             match tokio::fs::symlink_metadata(destination.as_str()).await {
-                Ok(_) => Ok(true),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Ok(metadata) => Ok(Some((
+                    Some(metadata.len()),
+                    metadata.modified().ok().map(Timestamp::from_system_time),
+                ))),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(local_transfer_error(
                     "Local Destination Unavailable",
                     &error,
@@ -1668,6 +1752,13 @@ async fn destination_exists(
             }
         }
     }
+}
+
+async fn destination_exists(
+    session: Option<&TransferSession>,
+    job: &TransferJob,
+) -> Result<bool, UserFacingError> {
+    Ok(destination_metadata(session, job).await?.is_some())
 }
 
 fn rename_destination(job: &mut TransferJob, new_name: &str) -> Result<(), UserFacingError> {
@@ -1891,21 +1982,25 @@ async fn upload_transfer(
         cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id)).await;
         return Err(error);
     }
+    let commit_directory = destination
+        .as_str()
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
     if matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
         // Proving the server accepts the atomic hardlink commit costs three
-        // round trips; one success is enough for every later file this session
-        // commits into the same directory.
-        let commit_directory = destination
-            .as_str()
-            .rsplit_once('/')
-            .map(|(parent, _)| parent)
-            .unwrap_or("");
-        if !transfer_session.hardlink_commit_confirmed(commit_directory) {
+        // round trips; one success (or OpUnsupported) is enough for every
+        // later file this session commits into the same directory.
+        if !transfer_session.hardlink_commit_confirmed(commit_directory)
+            && !transfer_session.hardlink_unsupported(commit_directory)
+        {
             match verify_remote_hardlink(sftp, &temporary_destination, event_tx, job.id).await {
                 Ok(true) => {
                     transfer_session.confirm_hardlink_commit(commit_directory.to_string());
                 }
-                Ok(false) => {}
+                Ok(false) => {
+                    transfer_session.mark_hardlink_unsupported(commit_directory.to_string());
+                }
                 Err(error) => {
                     cleanup_remote_temp(
                         sftp,
@@ -1924,11 +2019,26 @@ async fn upload_transfer(
             return Err(error);
         }
     }
-    let commit_method = match commit_remote_temp(sftp, &temporary_destination, destination).await {
-        Ok(method) => method,
-        Err(error) => {
-            cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id)).await;
-            return Err(error);
+    let commit_method = if transfer_session.hardlink_unsupported(commit_directory) {
+        match sftp
+            .rename(temporary_destination.as_str(), destination.as_str())
+            .await
+        {
+            Ok(()) => RemoteCommitMethod::Rename,
+            Err(error) => {
+                cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id))
+                    .await;
+                return Err(remote_destination_create_error(error));
+            }
+        }
+    } else {
+        match commit_remote_temp(sftp, &temporary_destination, destination).await {
+            Ok(method) => method,
+            Err(error) => {
+                cleanup_remote_temp(sftp, &temporary_destination, event_tx, job.id, Some(job.id))
+                    .await;
+                return Err(error);
+            }
         }
     };
     match commit_method {
@@ -2310,6 +2420,7 @@ async fn create_remote_directory(
                 match sftp.create_dir(current.clone()).await {
                     Ok(()) => {
                         transfer_session.mark_directory_verified(current.clone());
+                        transfer_session.mark_directory_created(current.clone());
                     }
                     Err(SftpError::Status(status)) if status.status_code == StatusCode::Failure => {
                         sftp.metadata(current.clone()).await.map(|_| ()).map_err(|error| {
@@ -2434,6 +2545,7 @@ async fn create_remote_directory_raw(
                 match raw.mkdir(current.clone(), FileAttributes::empty()).await {
                     Ok(_) => {
                         transfer_session.mark_directory_verified(current.clone());
+                        transfer_session.mark_directory_created(current.clone());
                     }
                     Err(SftpError::Status(status)) if status.status_code == StatusCode::Failure => {
                         raw.stat(current.clone()).await.map(|_| ()).map_err(|error| {
@@ -2498,18 +2610,33 @@ async fn cleanup_remote_temp_raw(
     cleaned
 }
 
-async fn commit_remote_temp_raw(
+async fn commit_remote_temp_raw_with_facts(
+    transfer_session: &TransferSessionSlot,
     raw: &RawSftpSession,
     temporary: &RemotePath,
     destination: &RemotePath,
 ) -> Result<RemoteCommitMethod, UserFacingError> {
-    match raw.hardlink(temporary.as_str(), destination.as_str()).await {
-        Ok(_) => Ok(RemoteCommitMethod::Hardlink),
-        Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => raw
+    let commit_directory = destination
+        .as_str()
+        .rsplit_once('/')
+        .map(|(parent, _)| parent)
+        .unwrap_or("");
+    if transfer_session.hardlink_unsupported(commit_directory) {
+        return raw
             .rename(temporary.as_str(), destination.as_str())
             .await
             .map(|_| RemoteCommitMethod::Rename)
-            .map_err(remote_destination_create_error),
+            .map_err(remote_destination_create_error);
+    }
+    match raw.hardlink(temporary.as_str(), destination.as_str()).await {
+        Ok(_) => Ok(RemoteCommitMethod::Hardlink),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::OpUnsupported => {
+            transfer_session.mark_hardlink_unsupported(commit_directory.to_string());
+            raw.rename(temporary.as_str(), destination.as_str())
+                .await
+                .map(|_| RemoteCommitMethod::Rename)
+                .map_err(remote_destination_create_error)
+        }
         Err(error) => Err(remote_destination_create_error(error)),
     }
 }
@@ -2570,12 +2697,16 @@ async fn prepare_remote_overwrite_raw(
         .rsplit_once('/')
         .map(|(parent, _)| parent)
         .unwrap_or("");
-    if !transfer_session.hardlink_commit_confirmed(commit_directory) {
+    if !transfer_session.hardlink_commit_confirmed(commit_directory)
+        && !transfer_session.hardlink_unsupported(commit_directory)
+    {
         match verify_remote_hardlink_raw(raw, temporary_destination, event_tx, job.id).await {
             Ok(true) => {
                 transfer_session.confirm_hardlink_commit(commit_directory.to_string());
             }
-            Ok(false) => {}
+            Ok(false) => {
+                transfer_session.mark_hardlink_unsupported(commit_directory.to_string());
+            }
             Err(error) => {
                 cleanup_remote_temp_raw(raw, temporary_destination, event_tx, job.id, Some(job.id))
                     .await;
@@ -2888,7 +3019,13 @@ async fn upload_single_file_pipelined(
         event_tx,
     )
     .await?;
-    let commit_method = match commit_remote_temp_raw(raw, &temporary_destination, destination).await
+    let commit_method = match commit_remote_temp_raw_with_facts(
+        transfer_session,
+        raw,
+        &temporary_destination,
+        destination,
+    )
+    .await
     {
         Ok(method) => method,
         Err(error) => {
@@ -3289,8 +3426,14 @@ async fn remote_relay_transfer(
         event_tx,
     )
     .await?;
-    let commit_method =
-        match commit_remote_temp_raw(dest_raw, &temporary_destination, destination).await {
+    let commit_method = match commit_remote_temp_raw_with_facts(
+        dest_session,
+        dest_raw,
+        &temporary_destination,
+        destination,
+    )
+    .await
+    {
             Ok(method) => method,
             Err(error) => {
                 cleanup_remote_temp_raw(
@@ -4057,11 +4200,12 @@ async fn download_directory(
     if may_clear_destination && matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
         remove_local_destination(destination.as_str()).await?;
     }
-    ensure_safe_local_directory(
+    ensure_safe_local_directory_tracking(
         transfer_session.destination_root().as_ref(),
         Path::new(destination.as_str()),
         cancel,
         "Download Folder Creation Failed",
+        Some(&transfer_session.facts),
     )
     .await?;
     preserve_download_metadata(job, source_metadata, event_tx).await;
@@ -4098,11 +4242,12 @@ async fn ensure_local_parent_directory_with_facts(
     let Some(parent) = Path::new(destination.as_str()).parent() else {
         return Ok(());
     };
-    ensure_safe_local_directory(
+    ensure_safe_local_directory_tracking(
         facts.destination_root().as_ref(),
         parent,
         cancel,
         "Copy Folder Creation Failed",
+        Some(facts),
     )
     .await
 }
@@ -4144,6 +4289,90 @@ async fn open_local_resume_part(
         return None;
     }
     Some(file)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+async fn try_apfs_cow_local_copy(
+    source: &LocalPath,
+    source_metadata: &std::fs::Metadata,
+    temporary_destination: &LocalPath,
+    destination: &LocalPath,
+    part_mode: Option<u32>,
+    event_tx: &flume::Sender<AppEvent>,
+    job: &TransferJob,
+    bytes_total: Option<u64>,
+    cancel: &CancellationToken,
+) -> Result<Option<bool>, UserFacingError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Some(parent) = Path::new(destination.as_str()).parent() else {
+        return Ok(None);
+    };
+    let Ok(parent_metadata) = tokio::fs::symlink_metadata(parent).await else {
+        return Ok(None);
+    };
+    if source_metadata.dev() != parent_metadata.dev() {
+        return Ok(None);
+    }
+    if cancel.is_cancelled() {
+        return Err(cancelled_transfer_error());
+    }
+    if tokio::fs::symlink_metadata(temporary_destination.as_str())
+        .await
+        .is_ok()
+        && !cleanup_local_temp(temporary_destination, event_tx, job.id, None).await
+    {
+        return Ok(None);
+    }
+    emit_residual_temp_created(
+        event_tx,
+        ResidualTempRecord {
+            connection_key: "local".to_string(),
+            direction: TransferDirection::LocalCopy,
+            transfer_id: job.id,
+            path: temporary_destination.as_str().to_string(),
+            created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+        },
+    )
+    .await;
+    let source_path = PathBuf::from(source.as_str());
+    let temp_path = PathBuf::from(temporary_destination.as_str());
+    let join_result = tokio::task::spawn_blocking(move || -> std::io::Result<u64> {
+        let bytes = std::fs::copy(&source_path, &temp_path)?;
+        if let Some(mode) = part_mode {
+            std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(mode))?;
+        }
+        Ok(bytes)
+    })
+    .await;
+    match join_result {
+        Ok(Ok(bytes_copied)) => {
+            if cancel.is_cancelled() {
+                cleanup_local_temp(temporary_destination, event_tx, job.id, Some(job.id)).await;
+                return Err(cancelled_transfer_error());
+            }
+            emit_transfer_progress(event_tx, job.id, bytes_copied, bytes_total).await?;
+            Ok(Some(true))
+        }
+        Ok(Err(error))
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                || error.raw_os_error() == Some(28) =>
+        {
+            cleanup_local_temp(temporary_destination, event_tx, job.id, Some(job.id)).await;
+            Err(local_transfer_error("Copy Failed", &error))
+        }
+        Ok(Err(error)) => {
+            warn!(error = %error, "APFS CoW local copy fast path fell back to chunked copy");
+            cleanup_local_temp(temporary_destination, event_tx, job.id, Some(job.id)).await;
+            Ok(Some(false))
+        }
+        Err(join_error) => {
+            warn!(error = %join_error, "APFS CoW local copy worker failed; falling back to chunked copy");
+            cleanup_local_temp(temporary_destination, event_tx, job.id, Some(job.id)).await;
+            Ok(Some(false))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4234,81 +4463,107 @@ async fn local_copy_transfer(
     } else {
         0
     };
-    let mut destination_file = if let Some(file) = resumed_file {
-        file
-    } else {
-        match create_local_part(&temporary_destination, part_mode).await {
-            Ok(file) => Ok(file),
-            Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if cleanup_local_temp(&temporary_destination, event_tx, job.id, None).await {
-                    create_local_part(&temporary_destination, part_mode)
-                        .await
-                        .map_err(local_destination_create_error)
-                } else {
-                    Err(local_destination_create_error(open_err))
-                }
-            }
-            Err(open_err) => Err(local_destination_create_error(open_err)),
-        }?
-    };
-    if start_offset == 0 {
-        emit_residual_temp_created(
-            event_tx,
-            ResidualTempRecord {
-                connection_key: "local".to_string(),
-                direction: TransferDirection::LocalCopy,
-                transfer_id: job.id,
-                path: temporary_destination.as_str().to_string(),
-                created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
-            },
+    #[cfg(target_os = "macos")]
+    let cow_completed = if start_offset == 0 && resume_checkpoint.is_none() && !cancel.is_cancelled()
+    {
+        matches!(
+            try_apfs_cow_local_copy(
+                source,
+                &source_metadata,
+                &temporary_destination,
+                destination,
+                part_mode,
+                event_tx,
+                job,
+                bytes_total,
+                cancel,
+            )
+            .await?,
+            Some(true)
         )
-        .await;
-    }
+    } else {
+        false
+    };
+    #[cfg(not(target_os = "macos"))]
+    let cow_completed = false;
 
-    let committed_tracker = Arc::new(AtomicU64::new(start_offset));
-    let copy_result = async {
-        let mut source_file = tokio::fs::File::open(source.as_str())
-            .await
-            .map_err(|error| local_transfer_error("Copy Source Unavailable", &error))?;
-        if start_offset > 0 {
-            source_file
-                .seek(std::io::SeekFrom::Start(start_offset))
+    if !cow_completed {
+        let mut destination_file = if let Some(file) = resumed_file {
+            file
+        } else {
+            match create_local_part(&temporary_destination, part_mode).await {
+                Ok(file) => Ok(file),
+                Err(open_err) if open_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if cleanup_local_temp(&temporary_destination, event_tx, job.id, None).await {
+                        create_local_part(&temporary_destination, part_mode)
+                            .await
+                            .map_err(local_destination_create_error)
+                    } else {
+                        Err(local_destination_create_error(open_err))
+                    }
+                }
+                Err(open_err) => Err(local_destination_create_error(open_err)),
+            }?
+        };
+        if start_offset == 0 {
+            emit_residual_temp_created(
+                event_tx,
+                ResidualTempRecord {
+                    connection_key: "local".to_string(),
+                    direction: TransferDirection::LocalCopy,
+                    transfer_id: job.id,
+                    path: temporary_destination.as_str().to_string(),
+                    created_at: Timestamp::from_system_time(std::time::SystemTime::now()),
+                },
+            )
+            .await;
+        }
+
+        let committed_tracker = Arc::new(AtomicU64::new(start_offset));
+        let copy_result = async {
+            let mut source_file = tokio::fs::File::open(source.as_str())
                 .await
                 .map_err(|error| local_transfer_error("Copy Source Unavailable", &error))?;
+            if start_offset > 0 {
+                source_file
+                    .seek(std::io::SeekFrom::Start(start_offset))
+                    .await
+                    .map_err(|error| local_transfer_error("Copy Source Unavailable", &error))?;
+            }
+            copy_file_chunks(
+                &mut source_file,
+                &mut destination_file,
+                job.id,
+                bytes_total,
+                event_tx,
+                cancel,
+                start_offset,
+                Some(&committed_tracker),
+            )
+            .await
         }
-        copy_file_chunks(
-            &mut source_file,
-            &mut destination_file,
-            job.id,
-            bytes_total,
-            event_tx,
-            cancel,
-            start_offset,
-            Some(&committed_tracker),
-        )
-        .await
-    }
-    .await;
-    if let Err(error) = copy_result {
-        if error.code == ErrorCode::Cancelled
-            && is_pause_requested(stop_reason)
-            && destination_file.flush().await.is_ok()
-        {
-            let committed = committed_tracker.load(Ordering::Acquire);
-            pause_snapshot.bytes_done = committed;
-            pause_snapshot.bytes_total = bytes_total;
-            pause_snapshot.checkpoint = Some(ResumeCheckpoint {
-                part_path: temporary_destination.as_str().to_string(),
-                committed_offset: committed,
-                source_size,
-                source_mtime,
-            });
-        } else {
-            cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
+        .await;
+        if let Err(error) = copy_result {
+            if error.code == ErrorCode::Cancelled
+                && is_pause_requested(stop_reason)
+                && destination_file.flush().await.is_ok()
+            {
+                let committed = committed_tracker.load(Ordering::Acquire);
+                pause_snapshot.bytes_done = committed;
+                pause_snapshot.bytes_total = bytes_total;
+                pause_snapshot.checkpoint = Some(ResumeCheckpoint {
+                    part_path: temporary_destination.as_str().to_string(),
+                    committed_offset: committed,
+                    source_size,
+                    source_mtime,
+                });
+            } else {
+                cleanup_local_temp(&temporary_destination, event_tx, job.id, Some(job.id)).await;
+            }
+            return Err(error);
         }
-        return Err(error);
+        drop(destination_file);
     }
-    drop(destination_file);
 
     if let Ok(existing) = tokio::fs::symlink_metadata(destination.as_str()).await
         && existing.is_dir()
@@ -4366,11 +4621,12 @@ async fn local_copy_directory(
     if may_clear_destination && matches!(job.conflict_policy, ConflictPolicy::OverwriteAll) {
         remove_local_destination(destination.as_str()).await?;
     }
-    ensure_safe_local_directory(
+    ensure_safe_local_directory_tracking(
         facts.destination_root().as_ref(),
         Path::new(destination.as_str()),
         cancel,
         "Copy Folder Creation Failed",
+        Some(facts),
     )
     .await?;
     preserve_local_copy_metadata(job, source_metadata, event_tx).await;
@@ -4657,6 +4913,7 @@ async fn ensure_real_directory_component(
     path: &Path,
     cancel: &CancellationToken,
     error_title: &'static str,
+    created_dirs: Option<&PlanTransferFacts>,
 ) -> Result<(), UserFacingError> {
     if cancel.is_cancelled() {
         return Err(cancelled_transfer_error());
@@ -4687,7 +4944,12 @@ async fn ensure_real_directory_component(
                 result = tokio::fs::create_dir(path) => result,
             };
             match create_result {
-                Ok(()) => Ok(()),
+                Ok(()) => {
+                    if let Some(facts) = created_dirs {
+                        facts.mark_directory_created(path.to_string_lossy().into_owned());
+                    }
+                    Ok(())
+                }
                 Err(create_error) if create_error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let recheck = tokio::select! {
                         _ = cancel.cancelled() => return Err(cancelled_transfer_error()),
@@ -4719,6 +4981,7 @@ async fn ensure_single_anchor_directory(
     anchor: &Path,
     cancel: &CancellationToken,
     error_title: &'static str,
+    created_dirs: Option<&PlanTransferFacts>,
 ) -> Result<(), UserFacingError> {
     if cancel.is_cancelled() {
         return Err(cancelled_transfer_error());
@@ -4739,35 +5002,48 @@ async fn ensure_single_anchor_directory(
             }
         }
     }
-    ensure_real_directory_component(anchor, cancel, error_title).await
+    ensure_real_directory_component(anchor, cancel, error_title, created_dirs).await
 }
 
 /// Ensure `target_dir` exists as a chain of real directories from
 /// `destination_root` downward, refusing any symlink at or below
 /// `destination_root` while permitting OS system symlinks above it
 /// (such as macOS `/var -> /private/var` and `/tmp -> /private/tmp`).
+#[cfg(test)]
 async fn ensure_safe_local_directory(
     destination_root: Option<&LocalPath>,
     target_dir: &Path,
     cancel: &CancellationToken,
     error_title: &'static str,
 ) -> Result<(), UserFacingError> {
+    ensure_safe_local_directory_tracking(destination_root, target_dir, cancel, error_title, None)
+        .await
+}
+
+async fn ensure_safe_local_directory_tracking(
+    destination_root: Option<&LocalPath>,
+    target_dir: &Path,
+    cancel: &CancellationToken,
+    error_title: &'static str,
+    created_dirs: Option<&PlanTransferFacts>,
+) -> Result<(), UserFacingError> {
     if target_dir.as_os_str().is_empty() {
         return Ok(());
     }
     let Some(root) = destination_root else {
-        return ensure_single_anchor_directory(target_dir, cancel, error_title).await;
+        return ensure_single_anchor_directory(target_dir, cancel, error_title, created_dirs).await;
     };
     let root_path = Path::new(root.as_str());
     if let Ok(relative) = target_dir.strip_prefix(root_path) {
-        ensure_single_anchor_directory(root_path, cancel, error_title).await?;
+        ensure_single_anchor_directory(root_path, cancel, error_title, created_dirs).await?;
         let mut current = root_path.to_path_buf();
         for component in relative.components() {
             match component {
                 Component::CurDir => {}
                 Component::Normal(segment) => {
                     current.push(segment);
-                    ensure_real_directory_component(&current, cancel, error_title).await?;
+                    ensure_real_directory_component(&current, cancel, error_title, created_dirs)
+                        .await?;
                 }
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(unsafe_local_destination_error(
@@ -4788,7 +5064,7 @@ async fn ensure_safe_local_directory(
             }
         }
     }
-    ensure_single_anchor_directory(target_dir, cancel, error_title).await
+    ensure_single_anchor_directory(target_dir, cancel, error_title, created_dirs).await
 }
 
 async fn ensure_local_parent_directory(
@@ -4799,11 +5075,12 @@ async fn ensure_local_parent_directory(
     let Some(parent) = Path::new(destination.as_str()).parent() else {
         return Ok(());
     };
-    ensure_safe_local_directory(
+    ensure_safe_local_directory_tracking(
         transfer_session.destination_root().as_ref(),
         parent,
         cancel,
         "Download Folder Creation Failed",
+        Some(&transfer_session.facts),
     )
     .await
 }
@@ -5900,6 +6177,7 @@ mod tests {
                 source: None,
                 destination: Some(&session),
             },
+            &super::PlanTransferFacts::default(),
             &mut job,
             TransferPlanId(1),
             &event_tx,
@@ -6787,6 +7065,7 @@ mod tests {
                         source: None,
                         destination: None,
                     },
+                    &crate::transfer_job::PlanTransferFacts::default(),
                     &mut job_a,
                     plan_id,
                     &tx_a,
@@ -6806,6 +7085,7 @@ mod tests {
                         source: None,
                         destination: None,
                     },
+                    &crate::transfer_job::PlanTransferFacts::default(),
                     &mut job_b,
                     plan_id,
                     &tx_b,
@@ -6892,6 +7172,7 @@ mod tests {
                     source: None,
                     destination: None,
                 },
+                &crate::transfer_job::PlanTransferFacts::default(),
                 &mut job_c,
                 plan_id,
                 &event_tx,
