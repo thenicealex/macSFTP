@@ -80,6 +80,9 @@ function PrincipleIcon({ id }: { id: string }) {
   }
 }
 
+const basePath = process.env.NEXT_PUBLIC_BASE_PATH || "";
+const appIconSrc = `${basePath}/app-icon.png`;
+
 export default function Home() {
   return (
     <main id="top">
@@ -88,7 +91,7 @@ export default function Home() {
       <nav className="site-nav" aria-label="Primary navigation">
         <div className="site-nav-inner">
           <a className="brand" href="#top" aria-label="macSFTP home">
-            <Image src="/app-icon.png" alt="" width={32} height={32} priority unoptimized />
+            <Image src={appIconSrc} alt="" width={32} height={32} priority unoptimized />
             <span>macSFTP</span>
           </a>
           <div className="nav-links">
@@ -186,7 +189,7 @@ export default function Home() {
       <footer className="site-footer">
         <div className="footer-bar">
           <a className="brand footer-brand" href="#top">
-            <Image src="/app-icon.png" alt="" width={28} height={28} unoptimized />
+            <Image src={appIconSrc} alt="" width={28} height={28} unoptimized />
             <span>macSFTP</span>
           </a>
           <p>A native macOS SFTP client.</p>
