@@ -7,38 +7,38 @@ type PaneKey = "local" | "remote";
 
 interface FileItem {
   name: string;
-  kind: string;
+  isFolder: boolean;
   size: string;
   modified: string;
 }
 
 const LOCAL_FILES: FileItem[] = [
-  { name: "Applications", kind: "Folder", size: "—", modified: "Today, 09:41" },
-  { name: "Documents", kind: "Folder", size: "—", modified: "Yesterday" },
-  { name: "design-system", kind: "Folder", size: "—", modified: "Jul 17, 18:22" },
-  { name: "release-notes.md", kind: "Markdown", size: "14 KB", modified: "Jul 16, 21:08" },
-  { name: "hero-export.webp", kind: "Image", size: "1.8 MB", modified: "Jul 15, 16:42" },
+  { name: "Applications", isFolder: true, size: "—", modified: "Today, 09:41" },
+  { name: "Documents", isFolder: true, size: "—", modified: "Yesterday" },
+  { name: "design-system", isFolder: true, size: "—", modified: "Jul 17, 18:22" },
+  { name: "release-notes.md", isFolder: false, size: "14 KB", modified: "Jul 16, 21:08" },
+  { name: "hero-export.webp", isFolder: false, size: "1.8 MB", modified: "Jul 15, 16:42" },
 ];
 
 const REMOTE_FILES_BY_TAB: Record<TabKey, { path: string; files: FileItem[] }> = {
   production: {
     path: "/var/www/site",
     files: [
-      { name: "..", kind: "Parent", size: "—", modified: "—" },
-      { name: "assets", kind: "Folder", size: "—", modified: "Jul 17, 18:25" },
-      { name: "releases", kind: "Folder", size: "—", modified: "Jul 16, 08:12" },
-      { name: "index.html", kind: "HTML", size: "28 KB", modified: "Jul 17, 18:26" },
-      { name: "manifest.json", kind: "JSON", size: "3 KB", modified: "Jul 17, 18:26" },
+      { name: "..", isFolder: true, size: "—", modified: "—" },
+      { name: "assets", isFolder: true, size: "—", modified: "Jul 17, 18:25" },
+      { name: "releases", isFolder: true, size: "—", modified: "Jul 16, 08:12" },
+      { name: "index.html", isFolder: false, size: "28 KB", modified: "Jul 17, 18:26" },
+      { name: "manifest.json", isFolder: false, size: "3 KB", modified: "Jul 17, 18:26" },
     ],
   },
   staging: {
     path: "/srv/staging/app",
     files: [
-      { name: "..", kind: "Parent", size: "—", modified: "—" },
-      { name: "dist", kind: "Folder", size: "—", modified: "Today, 10:14" },
-      { name: "config.toml", kind: "TOML", size: "4 KB", modified: "Today, 09:50" },
-      { name: "server.log", kind: "Log", size: "412 KB", modified: "Today, 10:12" },
-      { name: "schema.sql", kind: "SQL", size: "19 KB", modified: "Yesterday" },
+      { name: "..", isFolder: true, size: "—", modified: "—" },
+      { name: "dist", isFolder: true, size: "—", modified: "Today, 10:14" },
+      { name: "config.toml", isFolder: false, size: "4 KB", modified: "Today, 09:50" },
+      { name: "server.log", isFolder: false, size: "412 KB", modified: "Today, 10:12" },
+      { name: "schema.sql", isFolder: false, size: "19 KB", modified: "Yesterday" },
     ],
   },
 };
@@ -115,14 +115,13 @@ export default function AppPreview() {
           </div>
           <div className="file-header file-row">
             <span>Name</span>
-            <span>Kind</span>
             <span className="col-right">Size</span>
             <span>Modified</span>
           </div>
           <div className="file-list">
             {LOCAL_FILES.map((file) => {
               const isSelected = selectedLocal === file.name;
-              const isFolder = file.kind === "Folder";
+              const isFolder = file.isFolder;
               return (
                 <button
                   type="button"
@@ -139,7 +138,6 @@ export default function AppPreview() {
                     </span>
                     <span>{file.name}</span>
                   </span>
-                  <span>{file.kind}</span>
                   <span className="col-right tabular">{file.size}</span>
                   <span className="tabular">{file.modified}</span>
                 </button>
@@ -166,14 +164,13 @@ export default function AppPreview() {
           </div>
           <div className="file-header file-row">
             <span>Name</span>
-            <span>Kind</span>
             <span className="col-right">Size</span>
             <span>Modified</span>
           </div>
           <div className="file-list">
             {remoteData.files.map((file) => {
               const isSelected = selectedRemote === file.name;
-              const isFolder = file.kind === "Folder" || file.kind === "Parent";
+              const isFolder = file.isFolder;
               return (
                 <button
                   type="button"
@@ -190,7 +187,6 @@ export default function AppPreview() {
                     </span>
                     <span>{file.name}</span>
                   </span>
-                  <span>{file.kind}</span>
                   <span className="col-right tabular">{file.size}</span>
                   <span className="tabular">{file.modified}</span>
                 </button>

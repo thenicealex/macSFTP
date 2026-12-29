@@ -408,7 +408,7 @@ button:focus-visible {
   width: 100%;
   min-width: 0;
   display: grid;
-  grid-template-columns: minmax(130px, 2fr) minmax(60px, 0.75fr) minmax(56px, 0.6fr) minmax(96px, 0.95fr);
+  grid-template-columns: minmax(150px, 2.2fr) minmax(64px, 0.65fr) minmax(104px, 0.95fr);
   align-items: center;
   height: 30px;
   padding: 0 10px;
@@ -920,11 +920,7 @@ button:focus-visible {
   }
 
   .file-row {
-    grid-template-columns: minmax(110px, 1.8fr) 64px 72px;
-  }
-
-  .file-row > span:nth-child(2) {
-    display: none;
+    grid-template-columns: minmax(110px, 1.8fr) 64px 86px;
   }
 
   .transfer-row {
