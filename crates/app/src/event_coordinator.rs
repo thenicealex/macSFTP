@@ -410,8 +410,10 @@ fn schedule_residual_temp_delta(store_path: LocalPath, delta: ResidualTempDelta,
 /// stale-event guard decides whether that window owns the referenced tab.
 pub struct AppEventCoordinator {
     residual_temp_flusher: ResidualTempFlusher,
+    local_dir_watcher: Option<macsftp_platform::LocalDirWatcher>,
     _event_drain: Task<()>,
     _local_event_drain: Task<()>,
+    _local_dir_drain: Task<()>,
     _edit_watcher: Option<macsftp_platform::EditWatcher>,
 }
 
@@ -474,13 +476,99 @@ impl AppEventCoordinator {
             }
         });
 
+        let (local_dir_tx, mut local_dir_rx) = tokio::sync::mpsc::channel::<LocalPath>(64);
+        let local_dir_watcher = match macsftp_platform::LocalDirWatcher::start(std::sync::Arc::new(
+            move |changed_path| {
+                if let Err(error) = local_dir_tx.try_send(changed_path) {
+                    warn!(error = %error, "could not queue local directory change");
+                }
+            },
+        )) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                warn!(error = %error, "could not start local directory watcher");
+                None
+            }
+        };
+
+        let local_dir_drain = cx.spawn(async move |cx| {
+            let mut changed_paths = std::collections::HashSet::with_capacity(EVENT_BATCH_DRAIN_LIMIT);
+            while let Some(path) = local_dir_rx.recv().await {
+                changed_paths.insert(path);
+                while changed_paths.len() < EVENT_BATCH_DRAIN_LIMIT {
+                    match local_dir_rx.try_recv() {
+                        Ok(path) => {
+                            changed_paths.insert(path);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let paths: Vec<LocalPath> = changed_paths.drain().collect();
+                cx.update(|cx| {
+                    reload_local_tabs_for_changed_paths(&paths, cx);
+                });
+            }
+        });
+
         Self {
             residual_temp_flusher: ResidualTempFlusher::default(),
+            local_dir_watcher,
             _event_drain: event_drain,
             _local_event_drain: local_event_drain,
+            _local_dir_drain: local_dir_drain,
             _edit_watcher: edit_watcher,
         }
     }
+}
+
+/// Reload every `Local` tab across all windows showing any path in `paths`,
+/// preserving selection and scroll positions.
+fn reload_local_tabs_for_changed_paths(paths: &[LocalPath], cx: &mut App) {
+    if paths.is_empty() {
+        return;
+    }
+    for window in workspace_windows(cx) {
+        let _closed = window.update(cx, |workspace, _window, cx| {
+            for path in paths {
+                workspace.reload_local_tabs_showing(path, cx);
+            }
+        });
+    }
+}
+
+/// Synchronize the non-recursive `LocalDirWatcher` watch set with the active
+/// `Local` tabs (left and right panes) across every open window.
+pub(crate) fn sync_watched_local_dirs(cx: &mut App) {
+    if !cx.has_global::<AppEventCoordinator>() {
+        return;
+    }
+    let mut watched = std::collections::HashSet::new();
+    for window in workspace_windows(cx) {
+        if let Ok(workspace) = window.read(cx) {
+            for slot in [macsftp_core::PaneSlot::Left, macsftp_core::PaneSlot::Right] {
+                if let Some(path) = workspace
+                    .active_tab(slot)
+                    .and_then(|tab| tab.local())
+                    .and_then(|local| local.path.clone())
+                {
+                    watched.insert(path);
+                }
+            }
+        }
+    }
+    if let Some(watcher) = cx
+        .global_mut::<AppEventCoordinator>()
+        .local_dir_watcher
+        .as_mut()
+    {
+        watcher.set_watched_paths(watched);
+    }
+}
+
+/// Defer [`sync_watched_local_dirs`] so callers inside a `Workspace` `&mut self`
+/// update never re-entrantly borrow their own entity while scanning windows.
+pub(crate) fn schedule_sync_watched_local_dirs(cx: &mut App) {
+    cx.defer(sync_watched_local_dirs);
 }
 
 fn dispatch_events_batch<I: IntoIterator<Item = AppEvent>>(events: I, cx: &mut App) {
@@ -5476,5 +5564,100 @@ mod reload_tests {
             assert_eq!(store.jobs.len(), 1);
             assert_eq!(store.jobs[0].id, root_id);
         });
+    }
+
+    #[gpui_kit::test]
+    fn reload_local_tabs_for_changed_paths_reloads_matching_tab_only(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        install_globals(cx, "local-dir-watcher-reload");
+        let base = std::env::temp_dir().join(format!(
+            "macsftp-watch-reload-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let watched_dir = base.join("watched");
+        let other_dir = base.join("other");
+        std::fs::create_dir_all(&watched_dir).expect("create watched dir");
+        std::fs::create_dir_all(&other_dir).expect("create other dir");
+        let initial_file = watched_dir.join("keep.txt");
+        std::fs::write(&initial_file, b"keep").expect("write initial file");
+        let other_file = other_dir.join("other.txt");
+        std::fs::write(&other_file, b"other").expect("write other file");
+
+        let watched_path = LocalPath::new(watched_dir.to_string_lossy());
+        let other_path = LocalPath::new(other_dir.to_string_lossy());
+        let initial_entry = macsftp_core::EntryPath::Local(LocalPath::new(
+            initial_file.to_string_lossy(),
+        ));
+
+        let (workspace, _channels) = connected_window(cx);
+        workspace
+            .update(cx, |workspace, window, cx| {
+                let tab_id = workspace
+                    .left_tab()
+                    .expect("left active tab")
+                    .id;
+                workspace.switch_tab_to_local(tab_id, watched_path.clone(), window, cx);
+            })
+            .expect("set watched local tab");
+        cx.run_until_parked();
+
+        workspace
+            .update(cx, |workspace, _window, _cx| {
+                let tab = workspace.left_tab_mut().expect("watched tab");
+                tab.selection.selected_paths = vec![initial_entry.clone()];
+            })
+            .expect("select initial file");
+
+        let added_file = watched_dir.join("added.txt");
+        std::fs::write(&added_file, b"added").expect("write added file");
+
+        // Unrelated directory change must not touch the watched tab's entries.
+        cx.update(|cx| {
+            super::reload_local_tabs_for_changed_paths(&[other_path], cx);
+        });
+        cx.run_until_parked();
+        workspace
+            .read_with(cx, |workspace, _cx| {
+                let names: Vec<&str> = workspace
+                    .left_tab()
+                    .expect("watched tab")
+                    .local()
+                    .expect("local pane")
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["keep.txt"]);
+            })
+            .expect("verify unrelated change ignored");
+
+        // Matching directory change reloads the listing and keeps selection.
+        cx.update(|cx| {
+            super::reload_local_tabs_for_changed_paths(&[watched_path], cx);
+        });
+        cx.run_until_parked();
+        workspace
+            .read_with(cx, |workspace, _cx| {
+                let tab = workspace.left_tab().expect("watched tab");
+                let names: Vec<&str> = tab
+                    .local()
+                    .expect("local pane")
+                    .entries
+                    .iter()
+                    .map(|entry| entry.name.as_str())
+                    .collect();
+                assert_eq!(names, vec!["added.txt", "keep.txt"]);
+                assert_eq!(tab.selection.selected_paths, vec![initial_entry]);
+            })
+            .expect("verify matching change reloaded and preserved selection");
+
+        if let Err(error) = std::fs::remove_dir_all(&base) {
+            tracing::warn!(%error, "could not remove local watcher test dir");
+        }
     }
 }

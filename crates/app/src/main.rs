@@ -300,6 +300,7 @@ fn main() {
             checkpoint_after_window_closed(cx);
             crate::workspace::cleanup_orphaned_edit_sessions(cx);
             present_orphaned_transfer_conflicts(cx);
+            crate::event_coordinator::schedule_sync_watched_local_dirs(cx);
         })
         .detach();
 
@@ -317,9 +318,14 @@ fn main() {
         // task alive: quitting on failure must wait until the task resolves.
         let restore = restore_workspace_windows(cx);
         cx.spawn(async move |cx| {
-            if let Err(error) = restore.await {
-                error!(error = ?error, "failed to open macSFTP window");
-                cx.update(|cx| cx.quit());
+            match restore.await {
+                Ok(()) => {
+                    cx.update(crate::event_coordinator::schedule_sync_watched_local_dirs);
+                }
+                Err(error) => {
+                    error!(error = ?error, "failed to open macSFTP window");
+                    cx.update(|cx| cx.quit());
+                }
             }
         })
         .detach();

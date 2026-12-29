@@ -779,6 +779,7 @@ impl Workspace {
         if cleared_overlay || drained {
             self.restore_focus_after_modal(window, cx);
         }
+        crate::event_coordinator::schedule_sync_watched_local_dirs(cx);
         cx.notify();
     }
 
@@ -947,6 +948,7 @@ impl Workspace {
         if cleared_overlay || drained_modals {
             self.restore_focus_after_modal(window, cx);
         }
+        crate::event_coordinator::schedule_sync_watched_local_dirs(cx);
         cx.notify();
     }
 
@@ -977,6 +979,7 @@ impl Workspace {
             self.tab_switcher.index = 0;
         }
         self.focus_pane(target_slot, window, cx);
+        crate::event_coordinator::schedule_sync_watched_local_dirs(cx);
         cx.notify();
         true
     }
@@ -1006,6 +1009,7 @@ impl Workspace {
             self.tab_switcher.index = 0;
         }
         self.focus_pane(self.state.focused_slot, window, cx);
+        crate::event_coordinator::schedule_sync_watched_local_dirs(cx);
         cx.notify();
         true
     }
@@ -1030,6 +1034,7 @@ impl Workspace {
             }
             self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
             self.focus_pane(slot, window, cx);
+            crate::event_coordinator::schedule_sync_watched_local_dirs(cx);
             cx.notify();
         }
     }

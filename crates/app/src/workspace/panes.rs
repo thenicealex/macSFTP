@@ -741,6 +741,7 @@ impl crate::workspace::Workspace {
         if let Some(slot) = active_slot {
             self.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
         }
+        crate::event_coordinator::schedule_sync_watched_local_dirs(cx);
         cx.notify();
     }
 
