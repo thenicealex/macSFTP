@@ -9,7 +9,7 @@ use macsftp_core::{
     AppCommand, AuthMethodKind, ConflictDecision, ConflictDecisionCommand, ConflictRequestId,
     ConnectionState, DisconnectReason, HostKeyDecisionCommand, HostKeyPrompt,
     KeyboardInteractivePrompt, KeyboardInteractiveRequestId, KeyboardInteractiveResponse,
-    LocalPath, ModalRequest, ModalRequestId, PaneSlot, PaneTarget, RemotePath, TabId,
+    LocalPath, ModalRequest, ModalRequestId, PaneSlot, PaneTarget, RemotePath, TabId, Timestamp,
     TransferConflictPrompt, TransferEndpoint, TrustRequestId,
 };
 use macsftp_ui::{
@@ -26,6 +26,55 @@ use crate::workspace::profiles::{SettingsSection, profile_list_label};
 use crate::workspace::view_state::KeyboardInteractiveUi;
 use crate::workspace::*;
 use macsftp_core::HistoryOp;
+
+/// Formatted metadata lines and relative recency badge for the transfer conflict modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConflictComparisonSummary {
+    pub(crate) existing_line: String,
+    pub(crate) incoming_line: String,
+    pub(crate) incoming_badge: Option<&'static str>,
+}
+
+/// Format existing (destination) and incoming (source) file metadata using full
+/// `YYYY-MM-DD HH:MM` UTC timestamps and compare whole-second mtimes.
+pub(crate) fn conflict_comparison_summary(
+    source_size: Option<u64>,
+    source_modified_at: Option<Timestamp>,
+    dest_size: Option<u64>,
+    dest_modified_at: Option<Timestamp>,
+) -> ConflictComparisonSummary {
+    let format_meta = |size: Option<u64>, modified_at: Option<Timestamp>| -> String {
+        let mut parts = Vec::new();
+        if size.is_some() {
+            parts.push(format_size(size).to_string());
+        }
+        if modified_at.is_some() {
+            parts.push(format_timestamp(modified_at).to_string());
+        }
+        if parts.is_empty() {
+            "Details unavailable".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    };
+
+    let incoming_badge = match (source_modified_at, dest_modified_at) {
+        (Some(source), Some(dest)) => {
+            match source.truncated_to_secs().cmp(&dest.truncated_to_secs()) {
+                std::cmp::Ordering::Greater => Some("Newer"),
+                std::cmp::Ordering::Less => Some("Older"),
+                std::cmp::Ordering::Equal => Some("Same time"),
+            }
+        }
+        _ => None,
+    };
+
+    ConflictComparisonSummary {
+        existing_line: format_meta(dest_size, dest_modified_at),
+        incoming_line: format_meta(source_size, source_modified_at),
+        incoming_badge,
+    }
+}
 
 pub(crate) fn modal_scrim(id: &'static str, theme: &Theme, opacity: f32) -> Stateful<Div> {
     div()
@@ -2583,17 +2632,11 @@ impl crate::workspace::Workspace {
             format!("{head}…{tail}")
         };
 
+        let comparison =
+            conflict_comparison_summary(prompt.source_size, prompt.source_modified_at, None, None);
         let mut meta_parts = vec![format!("Already in {dest_dir}")];
-        if prompt.source_size.is_some() {
-            meta_parts.push(format_size(prompt.source_size).to_string());
-        }
-        if prompt.source_modified_at.is_some() {
-            let formatted = format_timestamp(prompt.source_modified_at);
-            let time_part = formatted
-                .split_whitespace()
-                .last()
-                .unwrap_or(formatted.as_ref());
-            meta_parts.push(time_part.to_string());
+        if prompt.source_size.is_some() || prompt.source_modified_at.is_some() {
+            meta_parts.push(comparison.incoming_line.clone());
         }
         let subtitle = meta_parts.join(" · ");
 
@@ -3035,5 +3078,60 @@ impl crate::workspace::Workspace {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod conflict_tests {
+    use macsftp_core::Timestamp;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::conflict_comparison_summary;
+
+    #[test]
+    fn conflict_summary_shows_full_timestamp_and_newer_badge() {
+        let older = Timestamp::from_secs_since_epoch(1_700_000_000); // 2023-11-14 22:13
+        let newer = Timestamp::from_secs_since_epoch(1_700_086_400); // 2023-11-15 22:13
+        let summary = conflict_comparison_summary(Some(2048), Some(newer), Some(1024), Some(older));
+        assert_eq!(summary.incoming_badge, Some("Newer"));
+        assert!(summary.incoming_line.contains("2023-11-15 22:13"));
+        assert!(summary.existing_line.contains("2023-11-14 22:13"));
+    }
+
+    #[test]
+    fn conflict_summary_detects_older_and_same_time_to_seconds() {
+        let early = Timestamp::from_secs_since_epoch(1_700_000_000);
+        let late = Timestamp::from_secs_since_epoch(1_700_000_060);
+        assert_eq!(
+            conflict_comparison_summary(None, Some(early), None, Some(late)).incoming_badge,
+            Some("Older")
+        );
+
+        let with_nanos = Timestamp::from_system_time(
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000) + Duration::from_nanos(500_000),
+        );
+        assert_eq!(
+            conflict_comparison_summary(Some(512), Some(with_nanos), Some(512), Some(early))
+                .incoming_badge,
+            Some("Same time")
+        );
+    }
+
+    #[test]
+    fn conflict_summary_handles_missing_metadata() {
+        let summary = conflict_comparison_summary(None, None, None, None);
+        assert_eq!(summary.existing_line, "Details unavailable");
+        assert_eq!(summary.incoming_line, "Details unavailable");
+        assert_eq!(summary.incoming_badge, None);
+
+        let source_only = conflict_comparison_summary(
+            Some(100),
+            Some(Timestamp::from_secs_since_epoch(1_700_000_000)),
+            None,
+            None,
+        );
+        assert_eq!(source_only.existing_line, "Details unavailable");
+        assert!(source_only.incoming_line.contains("2023-11-14 22:13"));
+        assert_eq!(source_only.incoming_badge, None);
     }
 }

@@ -1,9 +1,11 @@
 mod diagnostics;
+mod local_dir_watcher;
 mod open_with;
 mod ssh_config;
 mod tailscale;
 
 pub use diagnostics::{prune_log_files, write_crash_marker};
+pub use local_dir_watcher::{LocalDirWatcher, LocalDirWatcherError};
 pub use open_with::{
     OpenWithApp, OpenWithApplications, OpenWithError, list_applications_for_path,
     open_with_application,
