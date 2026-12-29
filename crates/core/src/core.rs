@@ -4959,6 +4959,32 @@ impl std::fmt::Display for SshConfigLoadError {
 
 impl std::error::Error for SshConfigLoadError {}
 
+/// An online tailnet device discovered through `tailscale status --json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailscaleNode {
+    pub host_name: String,
+    pub address: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TailscaleLoadError {
+    NotInstalled,
+    CommandFailed,
+    InvalidResponse,
+}
+
+impl std::fmt::Display for TailscaleLoadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotInstalled => formatter.write_str("Tailscale is not installed or not on PATH"),
+            Self::CommandFailed => formatter.write_str("Could not read Tailscale status"),
+            Self::InvalidResponse => formatter.write_str("Could not parse Tailscale status"),
+        }
+    }
+}
+
+impl std::error::Error for TailscaleLoadError {}
+
 #[cfg(test)]
 mod tests {
     use super::AppEvent;

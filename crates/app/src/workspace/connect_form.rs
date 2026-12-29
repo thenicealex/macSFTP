@@ -74,6 +74,10 @@ pub(crate) struct ConnectForm {
     pub(crate) ssh_config_picker_open: bool,
     /// Cached `~/.ssh/config` entries for the Connect form picker.
     pub(crate) ssh_config: crate::workspace::view_state::SshConfigPickerState,
+    /// Whether the inline Tailscale device picker is expanded.
+    pub(crate) tailscale_picker_open: bool,
+    /// Cached online tailnet devices for the Connect form picker.
+    pub(crate) tailscale: crate::workspace::view_state::TailscalePickerState,
     /// Whether the password field currently shows characters instead of
     /// bullets. Deliberately per-form: a fresh form always starts masked.
     pub(crate) show_password: bool,
@@ -109,6 +113,8 @@ impl ConnectForm {
             profile_picker_filter: InputState::new(),
             ssh_config_picker_open: false,
             ssh_config: crate::workspace::view_state::SshConfigPickerState::default(),
+            tailscale_picker_open: false,
+            tailscale: crate::workspace::view_state::TailscalePickerState::default(),
             show_password: false,
             show_passphrase: false,
         }
@@ -259,6 +265,7 @@ impl ConnectForm {
         self.route = ResolvedConnectionRoute::Direct;
         self.profile_picker_open = false;
         self.ssh_config_picker_open = false;
+        self.tailscale_picker_open = false;
         self.profile_picker_filter = InputState::new();
     }
 
@@ -266,6 +273,7 @@ impl ConnectForm {
     pub(crate) fn close_profile_picker(&mut self) {
         self.profile_picker_open = false;
         self.ssh_config_picker_open = false;
+        self.tailscale_picker_open = false;
         self.profile_picker_filter = InputState::new();
     }
 }
@@ -359,6 +367,9 @@ impl crate::workspace::Workspace {
                                 secondary: false,
                                 shift: false,
                             } => {
+                                if form.tailscale_picker_open {
+                                    return;
+                                }
                                 if field == ConnectField::ProfileFilter {
                                     let first_id = workspace
                                         .filtered_connect_profiles(cx)
@@ -400,6 +411,20 @@ impl crate::workspace::Workspace {
         let Some(form) = self.connect_form_ui.form.as_mut() else {
             return;
         };
+        if form.tailscale_picker_open {
+            let on_rows = self
+                .connect_form_ui
+                .tailscale_picker_rows_focus
+                .is_focused(window);
+            let target_rows = !form.tailscale.entries.is_empty() && !on_rows;
+            if target_rows {
+                window.focus(&self.connect_form_ui.tailscale_picker_rows_focus, cx);
+            } else {
+                window.focus(&self.connect_form_ui.tailscale_picker_trigger_focus, cx);
+            }
+            cx.notify();
+            return;
+        }
         if let Some((&field, _)) = form.inputs.iter().find(|(field, input)| {
             **field != ConnectField::ProfileFilter && input.is_focused(window, cx)
         }) {
@@ -407,6 +432,25 @@ impl crate::workspace::Workspace {
         }
         form.cycle_focus(backwards);
         self.focus_connect_field(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn move_tailscale_picker_selection(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self.connect_form_ui.form.as_mut() else {
+            return;
+        };
+        let count = form.tailscale.entries.len();
+        if count == 0 {
+            return;
+        }
+        let selected = form.tailscale.selected_index as isize + delta;
+        form.tailscale.selected_index = selected.rem_euclid(count as isize) as usize;
+        window.focus(&self.connect_form_ui.tailscale_picker_rows_focus, cx);
         cx.notify();
     }
 
@@ -578,8 +622,138 @@ impl crate::workspace::Workspace {
         if let Some(form) = &mut self.connect_form_ui.form {
             form.profile_picker_open = false;
             form.ssh_config_picker_open = false;
+            form.tailscale_picker_open = false;
             form.profile_picker_filter = InputState::new();
         }
+        cx.notify();
+    }
+
+    /// Toggle the Tailscale device picker in Connect, loading nodes in the
+    /// background on first open.
+    pub(crate) fn toggle_connect_tailscale_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let should_load = {
+            let Some(form) = &mut self.connect_form_ui.form else {
+                return;
+            };
+            form.tailscale_picker_open = !form.tailscale_picker_open;
+            if form.tailscale_picker_open {
+                form.profile_picker_open = false;
+                form.ssh_config_picker_open = false;
+                form.profile_picker_filter = InputState::new();
+                form.tailscale.selected_index = 0;
+            }
+            form.tailscale_picker_open && !form.tailscale.loaded && !form.tailscale.loading
+        };
+        if should_load {
+            self.load_connect_tailscale_nodes(cx);
+        }
+        if self
+            .connect_form_ui
+            .form
+            .as_ref()
+            .is_some_and(|form| form.tailscale_picker_open)
+        {
+            // Trigger focus is deferred until the picker panel renders; focusing
+            // before that leaves the handle unbound and swallows picker keys.
+            let trigger_focus = self.connect_form_ui.tailscale_picker_trigger_focus.clone();
+            window.defer(cx, move |window, cx| {
+                window.focus(&trigger_focus, cx);
+            });
+        } else {
+            self.focus_connect_field(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Shared background loader for Tailscale device pickers.
+    pub(crate) fn spawn_load_tailscale_nodes(
+        &mut self,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(
+            &mut Self,
+            Result<Vec<macsftp_core::TailscaleNode>, macsftp_core::TailscaleLoadError>,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        let load_task = cx
+            .background_executor()
+            .spawn(async move { macsftp_platform::load_tailscale_nodes() });
+        cx.spawn(async move |workspace, cx| {
+            let result = load_task.await;
+            if let Err(error) = workspace.update(cx, |workspace, cx| {
+                apply(workspace, result, cx);
+                cx.notify();
+            }) {
+                warn!(%error, "workspace closed before Tailscale status load completed");
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Reload Tailscale devices for the Connect form picker in a background task.
+    pub(crate) fn load_connect_tailscale_nodes(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.connect_form_ui.form else {
+            return;
+        };
+        if form.tailscale.loading {
+            return;
+        }
+        form.tailscale.loading = true;
+        form.tailscale.error = None;
+        self.spawn_load_tailscale_nodes(cx, |workspace, result, _cx| {
+            let Some(form) = &mut workspace.connect_form_ui.form else {
+                return;
+            };
+            form.tailscale.loading = false;
+            form.tailscale.loaded = true;
+            match result {
+                Ok(entries) => {
+                    form.tailscale.entries = entries;
+                    form.tailscale.error = None;
+                }
+                Err(error) => {
+                    form.tailscale.entries.clear();
+                    form.tailscale.error = Some(error.to_string().into());
+                }
+            }
+        });
+    }
+
+    /// Prefill Connect form endpoint fields from a selected Tailscale node.
+    pub(crate) fn select_connect_tailscale_host(
+        &mut self,
+        address: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let node = self
+            .connect_form_ui
+            .form
+            .as_ref()
+            .and_then(|form| form.tailscale.entries.iter().find(|node| node.address == address))
+            .cloned();
+        let Some(node) = node else {
+            return;
+        };
+        if let Some(form) = &mut self.connect_form_ui.form {
+            let username = form.fields.username.value().to_string();
+            form.detach_from_profile();
+            form.route = ResolvedConnectionRoute::Direct;
+            form.fields.prefill_endpoint(&node.address, 22, &username);
+            form.error = None;
+            form.tailscale_picker_open = false;
+            form.profile_picker_open = false;
+        }
+        self.focus_connect_field(window, cx);
+        self.show_status(
+            format!("Prefilled from Tailscale node '{}'.", node.host_name).into(),
+            cx,
+        );
         cx.notify();
     }
 
@@ -593,6 +767,7 @@ impl crate::workspace::Workspace {
             form.ssh_config_picker_open = !form.ssh_config_picker_open;
             if form.ssh_config_picker_open {
                 form.profile_picker_open = false;
+                form.tailscale_picker_open = false;
                 form.profile_picker_filter = InputState::new();
             }
             form.ssh_config_picker_open && !form.ssh_config.loaded && !form.ssh_config.loading
@@ -716,6 +891,70 @@ impl crate::workspace::Workspace {
             return;
         };
         let keystroke = &event.keystroke;
+
+        if form.tailscale_picker_open {
+            if keystroke.key == "escape" {
+                form.tailscale_picker_open = false;
+                self.focus_connect_field(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if keystroke.key == "enter" && !keystroke.modifiers.modified() {
+                cx.stop_propagation();
+                let rows_focused = self
+                    .connect_form_ui
+                    .tailscale_picker_rows_focus
+                    .is_focused(window);
+                if !rows_focused {
+                    if form.tailscale.entries.is_empty() {
+                        window.focus(&self.connect_form_ui.tailscale_picker_trigger_focus, cx);
+                    } else {
+                        window.focus(&self.connect_form_ui.tailscale_picker_rows_focus, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+                let address = form
+                    .tailscale
+                    .entries
+                    .get(form.tailscale.selected_index)
+                    .map(|node| node.address.clone());
+                if let Some(address) = address {
+                    self.select_connect_tailscale_host(&address, window, cx);
+                }
+                return;
+            }
+            if keystroke.key == "space"
+                && !keystroke.modifiers.modified()
+                && self
+                    .connect_form_ui
+                    .tailscale_picker_trigger_focus
+                    .is_focused(window)
+            {
+                cx.stop_propagation();
+                if form.tailscale.entries.is_empty() {
+                    window.focus(&self.connect_form_ui.tailscale_picker_trigger_focus, cx);
+                } else {
+                    window.focus(&self.connect_form_ui.tailscale_picker_rows_focus, cx);
+                }
+                cx.notify();
+                return;
+            }
+            if keystroke.key == "up" || keystroke.key == "down" {
+                let delta = if keystroke.key == "up" { -1 } else { 1 };
+                self.move_tailscale_picker_selection(delta, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if keystroke.key == "tab" {
+                self.cycle_connect_focus(keystroke.modifiers.shift, window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            return;
+        }
 
         if keystroke.key == "escape" {
             if form.profile_picker_open {

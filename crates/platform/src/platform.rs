@@ -1,6 +1,7 @@
 mod diagnostics;
 mod open_with;
 mod ssh_config;
+mod tailscale;
 
 pub use diagnostics::{prune_log_files, write_crash_marker};
 pub use open_with::{
@@ -8,6 +9,7 @@ pub use open_with::{
     open_with_application,
 };
 pub use ssh_config::{load_default_ssh_config, load_ssh_config_for_home, parse_ssh_config_reader};
+pub use tailscale::{load_tailscale_nodes, parse_tailscale_status};
 
 use macsftp_core::{FileKind, LocalEntry, LocalPath, Timestamp, is_bidi_or_control};
 

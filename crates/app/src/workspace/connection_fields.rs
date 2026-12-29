@@ -83,7 +83,7 @@ impl ConnectionFields {
         }
     }
 
-    fn prefill_endpoint(&mut self, host: &str, port: u16, username: &str) {
+    pub(crate) fn prefill_endpoint(&mut self, host: &str, port: u16, username: &str) {
         self.host = InputState::with_value(host.to_string());
         self.port = InputState::with_value(port.to_string());
         self.username = InputState::with_value(username.to_string());

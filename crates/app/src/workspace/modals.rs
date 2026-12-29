@@ -207,6 +207,7 @@ pub(crate) enum OverlayKind {
     LargeEditConfirm,
     LargeCompareConfirm,
     LargePreviewConfirm,
+    ConnectTailscalePicker,
     ConnectProfilePicker,
     ConnectForm,
     KeyboardInteractive,
@@ -218,7 +219,7 @@ impl OverlayKind {
     // Keep in exact reverse of `Workspace::render`'s bottom-to-top paint order
     // (`crates/app/src/workspace.rs`) so `top_overlay`, focus routing, and
     // Escape dismissal always target the visually topmost overlay.
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::CommandPalette,
         Self::TabSwitcher,
         Self::About,
@@ -234,6 +235,7 @@ impl OverlayKind {
         Self::TransferConflict,
         Self::HostKeyTrust,
         Self::KeyboardInteractive,
+        Self::ConnectTailscalePicker,
         Self::ConnectProfilePicker,
         Self::ConnectForm,
         Self::InlineEdit,
@@ -242,7 +244,8 @@ impl OverlayKind {
 
     pub(crate) const fn blocks_surface_switch(self) -> bool {
         match self {
-            Self::ConnectProfilePicker
+            Self::ConnectTailscalePicker
+            | Self::ConnectProfilePicker
             | Self::ConnectForm
             | Self::KeyboardInteractive
             | Self::HostKeyTrust
@@ -277,6 +280,7 @@ impl OverlayKind {
             | Self::LargeEditConfirm
             | Self::LargeCompareConfirm
             | Self::LargePreviewConfirm
+            | Self::ConnectTailscalePicker
             | Self::ConnectProfilePicker
             | Self::ConnectForm
             | Self::KeyboardInteractive
@@ -287,7 +291,8 @@ impl OverlayKind {
 
     pub(crate) const fn blocks_go_to_path(self) -> bool {
         match self {
-            Self::ConnectProfilePicker
+            Self::ConnectTailscalePicker
+            | Self::ConnectProfilePicker
             | Self::ConnectForm
             | Self::KeyboardInteractive
             | Self::HostKeyTrust
@@ -345,6 +350,11 @@ impl crate::workspace::Workspace {
             OverlayKind::LargeEditConfirm => self.modal_inputs.large_edit_confirm.is_some(),
             OverlayKind::LargeCompareConfirm => self.modal_inputs.large_compare_confirm.is_some(),
             OverlayKind::LargePreviewConfirm => self.modal_inputs.large_preview_confirm.is_some(),
+            OverlayKind::ConnectTailscalePicker => self
+                .connect_form_ui
+                .form
+                .as_ref()
+                .is_some_and(|form| form.tailscale_picker_open),
             OverlayKind::ConnectProfilePicker => self
                 .connect_form_ui
                 .form
@@ -436,7 +446,7 @@ impl crate::workspace::Workspace {
                     window.focus(&self.connect_form_ui.focus, cx);
                 }
             }
-            Some(OverlayKind::ConnectForm) => {
+            Some(OverlayKind::ConnectForm | OverlayKind::ConnectTailscalePicker) => {
                 self.focus_connect_field(window, cx);
             }
             Some(OverlayKind::SettingsSurface) => {
@@ -912,6 +922,13 @@ impl crate::workspace::Workspace {
                 self.cancel_large_preview(cx);
                 self.restore_focus_after_modal(window, cx);
             }
+            OverlayKind::ConnectTailscalePicker => {
+                if let Some(form) = &mut self.connect_form_ui.form {
+                    form.tailscale_picker_open = false;
+                }
+                self.restore_focus_after_modal(window, cx);
+                cx.notify();
+            }
             OverlayKind::ConnectProfilePicker => {
                 if let Some(form) = &mut self.connect_form_ui.form {
                     form.close_profile_picker();
@@ -1373,6 +1390,10 @@ impl crate::workspace::Workspace {
                         .on_click(cx.listener(|workspace, _event, _window, cx| {
                             if let Some(form) = &mut workspace.connect_form_ui.form {
                                 form.profile_picker_open = !form.profile_picker_open;
+                                if form.profile_picker_open {
+                                    form.ssh_config_picker_open = false;
+                                    form.tailscale_picker_open = false;
+                                }
                                 cx.notify();
                             }
                         }))
@@ -1631,6 +1652,7 @@ impl crate::workspace::Workspace {
                             if let Some(form) = &mut workspace.connect_form_ui.form {
                                 form.ssh_config_picker_open = true;
                                 form.profile_picker_open = false;
+                                form.tailscale_picker_open = false;
                             }
                             workspace.load_connect_ssh_config(cx);
                         }),
@@ -1733,6 +1755,192 @@ impl crate::workspace::Workspace {
                     cx,
                 ));
             card = card.child(ssh_picker_panel);
+        }
+
+        let tailscale_picker_open = form.tailscale_picker_open;
+        let tailscale_loading = form.tailscale.loading;
+        let tailscale_error = form.tailscale.error.clone();
+        let tailscale_entries = form.tailscale.entries.clone();
+        let tailscale_selected_index = form.tailscale.selected_index;
+        let tailscale_trigger_focus = self.connect_form_ui.tailscale_picker_trigger_focus.clone();
+        let tailscale_rows_focus = self.connect_form_ui.tailscale_picker_rows_focus.clone();
+        let tailscale_trigger_focused = tailscale_trigger_focus.is_focused(window);
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(96.0))
+                        .flex_none()
+                        .text_role(&theme, theme.typography.label)
+                        .text_color(theme.colors.text_muted)
+                        .child("Tailscale"),
+                )
+                .child(
+                    div()
+                        .id("tailscale-picker-trigger")
+                        .debug_selector(|| "tailscale-picker-trigger".to_string())
+                        .aria_label("Choose a Tailscale device")
+                        .track_focus(&tailscale_trigger_focus)
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .border_1()
+                        .border_color(if tailscale_picker_open || tailscale_trigger_focused {
+                            theme.colors.border_focused
+                        } else {
+                            theme.colors.border
+                        })
+                        .rounded(theme.sizes.input_radius)
+                        .cursor_pointer()
+                        .on_mouse_down(gpui_kit::MouseButton::Left, {
+                            let focus = tailscale_trigger_focus.clone();
+                            move |_, window, cx| {
+                                window.focus(&focus, cx);
+                            }
+                        })
+                        .on_click(cx.listener(|workspace, _event, window, cx| {
+                            workspace.toggle_connect_tailscale_picker(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_role(&theme, theme.typography.body)
+                                .text_color(theme.colors.text)
+                                .child("Choose a Tailscale device…"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_muted)
+                                .child(if tailscale_picker_open { "▴" } else { "▾" }),
+                        ),
+                )
+                .child(text_button("connect-reload-tailscale", "Reload").on_click(
+                    cx.listener(|workspace, _event, _window, cx| {
+                        if let Some(form) = &mut workspace.connect_form_ui.form {
+                            form.tailscale_picker_open = true;
+                            form.profile_picker_open = false;
+                            form.ssh_config_picker_open = false;
+                        }
+                        workspace.load_connect_tailscale_nodes(cx);
+                    }),
+                )),
+        );
+
+        if tailscale_picker_open {
+            let mut tailscale_picker_content = div().flex().flex_col().gap_0();
+            if tailscale_loading {
+                tailscale_picker_content = tailscale_picker_content.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_role(&theme, theme.typography.secondary)
+                        .text_color(theme.colors.text_muted)
+                        .child("Reading Tailscale status…"),
+                );
+            } else if let Some(error) = tailscale_error {
+                tailscale_picker_content = tailscale_picker_content.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_role(&theme, theme.typography.secondary)
+                        .text_color(theme.colors.error)
+                        .child(error),
+                );
+            } else if tailscale_entries.is_empty() {
+                tailscale_picker_content = tailscale_picker_content.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .text_role(&theme, theme.typography.secondary)
+                        .text_color(theme.colors.text_muted)
+                        .child("No online Tailscale devices found."),
+                );
+            } else {
+                tailscale_picker_content = tailscale_picker_content
+                    .track_focus(&tailscale_rows_focus)
+                    .children(
+                        tailscale_entries.into_iter().enumerate().map(|(index, node)| {
+                            let address = node.address.clone();
+                            let selected = index == tailscale_selected_index;
+                            div()
+                                .id(("tailscale-picker-row", index))
+                                .debug_selector(move || format!("tailscale-picker-row-{index}"))
+                                .px_2()
+                                .py_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(theme.sizes.button_radius)
+                                .bg(if selected {
+                                    theme.colors.element_selected
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme.colors.element_hover))
+                                .on_click(cx.listener(move |workspace, _event, window, cx| {
+                                    workspace.select_connect_tailscale_host(&address, window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_role(&theme, theme.typography.body)
+                                        .text_color(theme.colors.text)
+                                        .child(node.host_name),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .max_w(px(180.0))
+                                        .truncate()
+                                        .text_role(&theme, theme.typography.secondary)
+                                        .text_color(theme.colors.text_muted)
+                                        .child(node.address),
+                                )
+                        }),
+                    );
+            }
+            let tailscale_picker_panel = div()
+                .id("tailscale-picker-panel")
+                .ml(px(96.0 + 6.5))
+                .max_h(px(180.0))
+                .relative()
+                .border_1()
+                .border_color(theme.colors.border)
+                .rounded(theme.sizes.input_radius)
+                .bg(theme.colors.surface)
+                .child(
+                    div()
+                        .id("tailscale-picker-scroll")
+                        .max_h(px(180.0))
+                        .overflow_y_scroll()
+                        .scrollbar_width(px(0.0))
+                        .track_scroll(&self.connect_form_ui.tailscale_picker_scroll)
+                        .child(tailscale_picker_content),
+                )
+                .child(macsftp_ui::Scrollbar::vertical(
+                    "tailscale-picker-scrollbar",
+                    self.connect_form_ui.tailscale_picker_scroll.clone(),
+                    &self.connect_form_ui.tailscale_picker_scrollbar,
+                    window,
+                    cx,
+                ));
+            card = card.child(tailscale_picker_panel);
         }
 
         // When prefilled from a saved profile, `use_profile` restores the

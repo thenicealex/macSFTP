@@ -13326,6 +13326,251 @@ fn connect_form_prefills_from_ssh_config_entry(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn connect_form_prefills_from_tailscale_node(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_mut()
+            .expect("connect form opens");
+        form.fields.username = macsftp_ui::InputState::with_value("alice".to_string());
+        form.tailscale.loaded = true;
+        form.tailscale.entries = vec![macsftp_core::TailscaleNode {
+            host_name: "rex".to_string(),
+            address: "rex.tail02c2b7.ts.net".to_string(),
+        }];
+        form.tailscale_picker_open = true;
+        workspace.select_connect_tailscale_host("rex.tail02c2b7.ts.net", window, cx);
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form remains open");
+        assert_eq!(form.source_profile_id, None);
+        assert!(!form.tailscale_picker_open);
+        assert_eq!(form.host.value(), "rex.tail02c2b7.ts.net");
+        assert_eq!(form.port.value(), "22");
+        assert_eq!(form.username.value(), "alice");
+        assert!(matches!(
+            form.route,
+            macsftp_core::ResolvedConnectionRoute::Direct
+        ));
+    });
+}
+
+#[gpui_kit::test]
+fn tailscale_picker_is_top_overlay_and_escape_keeps_connect_form(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        workspace.toggle_connect_tailscale_picker(window, cx);
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::ConnectTailscalePicker)
+        );
+    });
+
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.toggle_connect_ssh_config_picker(cx);
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form remains open");
+        assert!(!form.tailscale_picker_open);
+        assert!(form.ssh_config_picker_open);
+    });
+    cx.run_until_parked();
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.toggle_connect_tailscale_picker(window, cx);
+    });
+    let profile_trigger = cx
+        .debug_bounds("profile-picker-trigger")
+        .expect("profile picker trigger must render");
+    cx.simulate_click(profile_trigger.center(), gpui_kit::Modifiers::default());
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form remains open");
+        assert!(!form.tailscale_picker_open);
+        assert!(!form.ssh_config_picker_open);
+        assert!(form.profile_picker_open);
+    });
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.toggle_connect_tailscale_picker(window, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(CancelActiveModal);
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::ConnectForm)
+        );
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("escape closes the picker but keeps the Connect form");
+        assert!(!form.tailscale_picker_open);
+    });
+}
+
+#[gpui_kit::test]
+fn tailscale_picker_keyboard_selects_node_without_submitting_connect(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_mut()
+            .expect("connect form opens");
+        form.tailscale.loaded = true;
+        form.tailscale.entries = vec![
+            macsftp_core::TailscaleNode {
+                host_name: "rex".to_string(),
+                address: "rex.tail02c2b7.ts.net".to_string(),
+            },
+            macsftp_core::TailscaleNode {
+                host_name: "nas".to_string(),
+                address: "100.2.2.2".to_string(),
+            },
+        ];
+        workspace.toggle_connect_tailscale_picker(window, cx);
+    });
+    cx.run_until_parked();
+
+    // Enter on the trigger focuses the list; Down moves to the second node;
+    // Enter selects it rather than submitting the Connect form.
+    cx.simulate_keystrokes("enter down enter");
+    cx.run_until_parked();
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "keyboard selection must not submit Connect"
+    );
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form remains open");
+        assert!(!form.tailscale_picker_open);
+        assert_eq!(form.host.value(), "100.2.2.2");
+        assert_eq!(form.port.value(), "22");
+    });
+
+    // Enter while a regular field has focus must also not submit Connect
+    // while the Tailscale picker is open.
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.toggle_connect_tailscale_picker(window, cx);
+        workspace.focus_connect_field(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(
+        channels.command_rx.try_recv().is_err(),
+        "Enter must never submit Connect while the picker is open"
+    );
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form remains open");
+        assert!(form.tailscale_picker_open);
+    });
+}
+
+#[gpui_kit::test]
+fn tailscale_picker_restores_focus_when_stacked_overlay_closes(
+    cx: &mut TestAppContext,
+) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        workspace.toggle_connect_tailscale_picker(window, cx);
+        workspace.palette.open = true;
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::CommandPalette)
+        );
+    });
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.palette.open = false;
+        workspace.restore_focus_after_modal(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::ConnectForm)
+        );
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("escape must reach the Connect form");
+        assert!(!form.tailscale_picker_open);
+    });
+}
+
+#[gpui_kit::test]
+fn launcher_tailscale_action_opens_connect_picker(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("open-tailscale-right", cx);
+    });
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("Tailscale launcher action opens Connect form");
+        assert!(form.tailscale_picker_open);
+        assert!(form.tailscale.loading);
+    });
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("Connect form remains open after loader finishes");
+        assert!(!form.tailscale.loading);
+    });
+}
+
+#[gpui_kit::test]
 fn settings_imports_selected_ssh_config_hosts_via_save_request(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
     workspace.update(&mut cx, |workspace, cx| {

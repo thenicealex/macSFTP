@@ -1734,6 +1734,20 @@ impl crate::workspace::Workspace {
                 }
             }))
             .into_any_element();
+            let tailscale_action = text_button(
+                SharedString::from(format!("open-tailscale-{slot_tag}")),
+                "Tailscale…",
+            )
+            .on_click(cx.listener(move |workspace, _event, window, cx| {
+                workspace.state.focused_slot = slot;
+                if let Some(tab_id) = active_tab_id {
+                    workspace.open_connect_form_for_tab(tab_id, window, cx);
+                } else {
+                    workspace.request_connect(window, cx);
+                }
+                workspace.toggle_connect_tailscale_picker(window, cx);
+            }))
+            .into_any_element();
             let local_action = text_button(
                 SharedString::from(format!("open-local-{slot_tag}")),
                 "Local Files",
@@ -1765,7 +1779,7 @@ impl crate::workspace::Workspace {
             launcher_with_recents(
                 None,
                 None,
-                vec![connect_action, local_action, profiles_action],
+                vec![connect_action, tailscale_action, local_action, profiles_action],
                 window,
                 cx,
             )

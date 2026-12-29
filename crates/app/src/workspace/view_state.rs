@@ -379,10 +379,18 @@ pub(crate) struct ConnectFormUi {
     pub(crate) scrollbar: ScrollbarState,
     pub(crate) ssh_config_picker_scroll: gpui_kit::ScrollHandle,
     pub(crate) ssh_config_picker_scrollbar: ScrollbarState,
+    pub(crate) tailscale_picker_scroll: gpui_kit::ScrollHandle,
+    pub(crate) tailscale_picker_scrollbar: ScrollbarState,
+    pub(crate) tailscale_picker_trigger_focus: gpui_kit::FocusHandle,
+    pub(crate) tailscale_picker_rows_focus: gpui_kit::FocusHandle,
 }
 
 impl ConnectFormUi {
-    pub(crate) fn new(focus: gpui_kit::FocusHandle) -> Self {
+    pub(crate) fn new(
+        focus: gpui_kit::FocusHandle,
+        tailscale_picker_trigger_focus: gpui_kit::FocusHandle,
+        tailscale_picker_rows_focus: gpui_kit::FocusHandle,
+    ) -> Self {
         Self {
             form: None,
             focus,
@@ -390,6 +398,10 @@ impl ConnectFormUi {
             scrollbar: ScrollbarState::new(),
             ssh_config_picker_scroll: gpui_kit::ScrollHandle::new(),
             ssh_config_picker_scrollbar: ScrollbarState::new(),
+            tailscale_picker_scroll: gpui_kit::ScrollHandle::new(),
+            tailscale_picker_scrollbar: ScrollbarState::new(),
+            tailscale_picker_trigger_focus,
+            tailscale_picker_rows_focus,
         }
     }
 }
@@ -554,6 +566,16 @@ pub(crate) struct SshConfigPickerState {
     pub(crate) loaded: bool,
     pub(crate) entries: Vec<macsftp_core::SshConfigHostEntry>,
     pub(crate) error: Option<gpui_kit::SharedString>,
+}
+
+/// Cached online tailnet devices for the Connect form picker.
+#[derive(Debug, Default)]
+pub(crate) struct TailscalePickerState {
+    pub(crate) loading: bool,
+    pub(crate) loaded: bool,
+    pub(crate) entries: Vec<macsftp_core::TailscaleNode>,
+    pub(crate) error: Option<gpui_kit::SharedString>,
+    pub(crate) selected_index: usize,
 }
 
 /// Settings surface state (sidebar section, Profiles list, editor fields).

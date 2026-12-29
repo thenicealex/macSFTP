@@ -378,7 +378,11 @@ impl Workspace {
             pending_reveal_paths: std::collections::HashMap::new(),
             config_error,
             log_file,
-            connect_form_ui: view_state::ConnectFormUi::new(cx.focus_handle()),
+            connect_form_ui: view_state::ConnectFormUi::new(
+                cx.focus_handle(),
+                cx.focus_handle(),
+                cx.focus_handle(),
+            ),
 
             modal_inputs: view_state::ModalInputsUi::new(),
             go_to_path: view_state::GoToPathUi::new(),

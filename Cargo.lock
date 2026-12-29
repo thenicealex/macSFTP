@@ -4544,6 +4544,7 @@ dependencies = [
  "notify",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
+ "serde_json",
  "ssh2-config",
  "tracing",
 ]
