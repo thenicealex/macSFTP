@@ -1,5 +1,5 @@
 target/
-build/
+/build/
 .claude/
 .pi/
 .codegraph/
@@ -10,6 +10,4 @@ build/
 .impeccable/
 .alma/
 
-# Website lives in its own repository; the accidental gitlink was removed.
-website/
 .alma-snapshots
