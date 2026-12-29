@@ -9,6 +9,11 @@ use macsftp_core::{
     TransferPlanId, TransferPlanState, WindowEvent,
 };
 use macsftp_sftp::EventReceiver;
+use macsftp_storage::residual_temp::{
+    ResidualTempDelta, apply_batch_to_file, coalesce_residual_temp_deltas,
+};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing::warn;
 
 use crate::edit_effects::{EditEffectHost, execute_edit_effects};
@@ -295,12 +300,116 @@ pub(crate) fn cleanup_preview_dir_in_background(
         .detach();
 }
 
+const RESIDUAL_TEMP_FLUSH_DEBOUNCE: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+struct ResidualTempPending {
+    store_path: Option<LocalPath>,
+    deltas: Vec<ResidualTempDelta>,
+    flush_scheduled: bool,
+}
+
+#[derive(Clone, Default)]
+struct ResidualTempFlusher {
+    state: Arc<ResidualTempFlushState>,
+}
+
+#[derive(Default)]
+struct ResidualTempFlushState {
+    pending: Mutex<ResidualTempPending>,
+    /// Serializes background and quit-time flushes so batches apply in order.
+    io_lock: Mutex<()>,
+}
+
+impl ResidualTempFlusher {
+    /// Record a pending delta and coalesce matching `Add` + `Remove` pairs.
+    /// Returns `true` when the caller should spawn the debounced flush task.
+    fn enqueue(&self, store_path: LocalPath, delta: ResidualTempDelta) -> bool {
+        let mut pending = match self.state.pending.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        pending.store_path = Some(store_path);
+        pending.deltas.push(delta);
+        coalesce_residual_temp_deltas(&mut pending.deltas);
+        if pending.deltas.is_empty() || pending.flush_scheduled {
+            return false;
+        }
+        pending.flush_scheduled = true;
+        true
+    }
+
+    fn flush_pending(&self) {
+        let _io_guard = match self.state.io_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let (store_path, deltas) = {
+            let mut pending = match self.state.pending.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let deltas = std::mem::take(&mut pending.deltas);
+            let store_path = pending.store_path.clone();
+            pending.flush_scheduled = false;
+            (store_path, deltas)
+        };
+        let Some(store_path) = store_path else {
+            return;
+        };
+        if deltas.is_empty() {
+            return;
+        }
+        if let Err(error) = apply_batch_to_file(&store_path, &deltas) {
+            warn!(error = %error, "could not persist residual temp batch");
+        }
+    }
+
+    #[cfg(test)]
+    fn pending_len(&self) -> usize {
+        match self.state.pending.lock() {
+            Ok(guard) => guard.deltas.len(),
+            Err(poisoned) => poisoned.into_inner().deltas.len(),
+        }
+    }
+}
+
+/// Flush any coalesced residual-temp mutations synchronously before shutdown.
+pub fn flush_residual_temps_sync(cx: &mut App) {
+    let Some(coordinator) = cx.try_global::<AppEventCoordinator>() else {
+        return;
+    };
+    coordinator.residual_temp_flusher.flush_pending();
+}
+
+fn schedule_residual_temp_delta(store_path: LocalPath, delta: ResidualTempDelta, cx: &mut App) {
+    let flusher = match cx.try_global::<AppEventCoordinator>() {
+        Some(coordinator) => coordinator.residual_temp_flusher.clone(),
+        None => {
+            if let Err(error) = apply_batch_to_file(&store_path, &[delta]) {
+                warn!(error = %error, "could not persist residual temp delta");
+            }
+            return;
+        }
+    };
+    if flusher.enqueue(store_path, delta) {
+        let executor = cx.background_executor().clone();
+        cx.background_executor()
+            .spawn(async move {
+                executor.timer(RESIDUAL_TEMP_FLUSH_DEBOUNCE).await;
+                flusher.flush_pending();
+            })
+            .detach();
+    }
+}
+
 /// Owns the sole runtime event consumer for the process.
 ///
 /// Process-wide transfer and persistence events are applied once here.
 /// Window-scoped events are then delivered to each workspace, whose core
 /// stale-event guard decides whether that window owns the referenced tab.
 pub struct AppEventCoordinator {
+    residual_temp_flusher: ResidualTempFlusher,
     _event_drain: Task<()>,
     _local_event_drain: Task<()>,
     _edit_watcher: Option<macsftp_platform::EditWatcher>,
@@ -366,6 +475,7 @@ impl AppEventCoordinator {
         });
 
         Self {
+            residual_temp_flusher: ResidualTempFlusher::default(),
             _event_drain: event_drain,
             _local_event_drain: local_event_drain,
             _edit_watcher: edit_watcher,
@@ -399,21 +509,29 @@ fn dispatch_process_event(event: ProcessEvent, cx: &mut App) -> bool {
             false
         }
         ProcessEvent::ResidualTempCreated(record) => {
-            if let Err(error) = cx.resources_mut().residual_temps.add_and_save(record) {
-                warn!(error = %error, "could not persist residual temp record");
+            let resources = cx.resources_mut();
+            let blocked = resources.residual_temps.initial_error().is_some();
+            let store_path = resources.residual_temps.path().clone();
+            resources.residual_temps.add(record.clone());
+            if !blocked {
+                schedule_residual_temp_delta(store_path, ResidualTempDelta::Add(record), cx);
             }
             false
         }
         ProcessEvent::ResidualTempCleared { transfer_id, path } => {
-            cx.resources_mut()
+            let resources = cx.resources_mut();
+            resources
                 .in_flight_residual_cleanups
                 .remove(&(transfer_id, path.clone()));
-            if let Err(error) = cx
-                .resources_mut()
-                .residual_temps
-                .remove_and_save(transfer_id, &path)
-            {
-                warn!(error = %error, "could not update residual temp store");
+            let blocked = resources.residual_temps.initial_error().is_some();
+            let store_path = resources.residual_temps.path().clone();
+            resources.residual_temps.remove(transfer_id, &path);
+            if !blocked {
+                schedule_residual_temp_delta(
+                    store_path,
+                    ResidualTempDelta::Remove { transfer_id, path },
+                    cx,
+                );
             }
             false
         }
@@ -5194,5 +5312,54 @@ mod reload_tests {
                 );
             });
         }
+    }
+
+    #[test]
+    fn residual_temp_flusher_cancels_same_batch_create_and_clear() {
+        let store_path = LocalPath::new(format!(
+            "{}/macsftp-flusher-cancel-{}.json",
+            std::env::temp_dir().display(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(store_path.as_str());
+        let flusher = super::ResidualTempFlusher::default();
+        let temp_path = "/srv/.ephemeral.txt.macsftp-part-99".to_string();
+        let record = macsftp_core::ResidualTempRecord {
+            connection_key: "example.com:22".to_string(),
+            direction: TransferDirection::Upload,
+            transfer_id: TransferId(99),
+            path: temp_path.clone(),
+            created_at: Timestamp::from_secs_since_epoch(1),
+        };
+
+        assert!(
+            flusher.enqueue(
+                store_path.clone(),
+                super::ResidualTempDelta::Add(record),
+            ),
+            "first add should request a debounced flush"
+        );
+        assert_eq!(flusher.pending_len(), 1);
+        assert!(
+            !flusher.enqueue(
+                store_path.clone(),
+                super::ResidualTempDelta::Remove {
+                    transfer_id: TransferId(99),
+                    path: temp_path,
+                },
+            ),
+            "cancelling remove must not schedule another flush"
+        );
+        assert_eq!(
+            flusher.pending_len(),
+            0,
+            "same-batch create+clear must leave zero pending disk deltas"
+        );
+
+        flusher.flush_pending();
+        assert!(
+            !std::path::Path::new(store_path.as_str()).exists(),
+            "flushing cancelled deltas must not touch disk"
+        );
     }
 }

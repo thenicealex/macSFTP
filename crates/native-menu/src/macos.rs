@@ -2,7 +2,13 @@
 // src/native_menu/macos.rs (Apache-2.0; see ../LICENSE-APACHE).
 // This adapter retains NSView and guards window/focus lifetime.
 
-use std::{cell::Cell, io, path::PathBuf, sync::Mutex};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use block2::RcBlock;
 use gpui_kit::base::input::{NativeMenu, NativeMenuItem};
@@ -14,7 +20,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSView, NSWorkspace,
+    NSImage, NSMenu, NSMenuItem, NSModalResponse, NSModalResponseOK, NSOpenPanel, NSView,
+    NSWorkspace,
 };
 use objc2_foundation::{NSArray, NSPoint, NSSize, NSString, NSURL};
 use objc2_uniform_type_identifiers::{UTType, UTTypeApplication};
@@ -23,6 +30,29 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use super::{PreparedRichMenu, PreparedRichMenuItem, RichMenu};
 
 const MENU_ICON_SIZE_PT: f64 = 16.0;
+const APP_ICON_CACHE_MAX_ENTRIES: usize = 256;
+
+thread_local! {
+    static APP_ICON_CACHE: RefCell<HashMap<PathBuf, Retained<NSImage>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn cached_app_icon(workspace: &NSWorkspace, app_path: &Path) -> Retained<NSImage> {
+    APP_ICON_CACHE.with(|cache| {
+        if let Some(icon) = cache.borrow().get(app_path) {
+            return icon.clone();
+        }
+        let path_ns = NSString::from_str(&app_path.to_string_lossy());
+        let icon = workspace.iconForFile(&path_ns);
+        icon.setSize(NSSize::new(MENU_ICON_SIZE_PT, MENU_ICON_SIZE_PT));
+        let mut map = cache.borrow_mut();
+        if map.len() >= APP_ICON_CACHE_MAX_ENTRIES {
+            map.clear();
+        }
+        map.insert(app_path.to_path_buf(), icon.clone());
+        icon
+    })
+}
 
 struct MenuTargetIvars {
     selected: Cell<isize>,
@@ -254,9 +284,7 @@ fn populate_rich_menu(
                 native_item.setEnabled(enabled);
                 native_item.setTag(tag.unwrap_or(-1));
                 if let Some(app_path) = icon_app_path {
-                    let path_ns = NSString::from_str(&app_path.to_string_lossy());
-                    let icon = workspace.iconForFile(&path_ns);
-                    icon.setSize(NSSize::new(MENU_ICON_SIZE_PT, MENU_ICON_SIZE_PT));
+                    let icon = cached_app_icon(workspace, app_path);
                     native_item.setImage(Some(&icon));
                 }
                 if enabled {
