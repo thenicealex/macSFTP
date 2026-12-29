@@ -421,8 +421,8 @@ mod tests {
     use macsftp_core::{LocalPath, ResidualTempRecord, Timestamp, TransferDirection, TransferId};
 
     use super::{
-        ResidualTempDelta, ResidualTempFile, ResidualTempStore, StorageError,
-        apply_batch_to_file, coalesce_residual_temp_deltas,
+        ResidualTempDelta, ResidualTempFile, ResidualTempStore, StorageError, apply_batch_to_file,
+        coalesce_residual_temp_deltas,
     };
 
     // Unique temp path per call so concurrent tests never clobber each

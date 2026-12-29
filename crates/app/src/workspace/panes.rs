@@ -15,11 +15,10 @@ use tracing::warn;
 use crate::resources::ActiveResources;
 use crate::workspace::helpers::connected_transfer_session;
 use crate::workspace::visible_entries::{
-    QueryMatcher, VisibleCounts, count_visible_local, count_visible_remote,
-    entry_signature_local, entry_signature_remote, first_prefix_match, is_dotfile, is_local_hidden,
-    real_local_index_at, real_remote_index_at, visible_counts_local, visible_counts_remote,
-    visible_local_indices, visible_local_indices_window, visible_remote_indices,
-    visible_remote_indices_window,
+    QueryMatcher, VisibleCounts, count_visible_local, count_visible_remote, entry_signature_local,
+    entry_signature_remote, first_prefix_match, is_dotfile, is_local_hidden, real_local_index_at,
+    real_remote_index_at, visible_counts_local, visible_counts_remote, visible_local_indices,
+    visible_local_indices_window, visible_remote_indices, visible_remote_indices_window,
 };
 use crate::workspace::*;
 
@@ -108,10 +107,17 @@ impl crate::workspace::Workspace {
 
     /// Clear the cached visible counts and index projection for `slot`.
     pub(crate) fn invalidate_visible_cache(&self, slot: PaneSlot) {
-        self.pane_ui(slot).projection_cache.borrow_mut().invalidate();
+        self.pane_ui(slot)
+            .projection_cache
+            .borrow_mut()
+            .invalidate();
     }
 
-    fn projection_cache_key(&self, tab: &PaneTabState, query: &str) -> Option<view_state::ProjectionCacheKey> {
+    fn projection_cache_key(
+        &self,
+        tab: &PaneTabState,
+        query: &str,
+    ) -> Option<view_state::ProjectionCacheKey> {
         let (entries_ptr, entries_len, first_sig, mid_sig, last_sig) = match &tab.target {
             PaneTarget::Empty => return None,
             PaneTarget::Local(local) => {
@@ -969,10 +975,10 @@ impl crate::workspace::Workspace {
             .find_tab(tab_id)
             .and_then(|tab| tab.remote())
             .and_then(|remote| remote.connection_key.as_deref().cloned());
-        if preserve_view
-            && let Some(key) = &cache_key
-        {
-            cx.resources_mut().remote_dir_cache.invalidate_path(key, &path);
+        if preserve_view && let Some(key) = &cache_key {
+            cx.resources_mut()
+                .remote_dir_cache
+                .invalidate_path(key, &path);
         }
         let cached_entries = (!preserve_view)
             .then_some(cache_key)

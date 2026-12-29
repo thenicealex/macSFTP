@@ -1776,7 +1776,12 @@ impl crate::workspace::Workspace {
             launcher_with_recents(
                 None,
                 None,
-                vec![connect_action, tailscale_action, local_action, profiles_action],
+                vec![
+                    connect_action,
+                    tailscale_action,
+                    local_action,
+                    profiles_action,
+                ],
                 window,
                 cx,
             )

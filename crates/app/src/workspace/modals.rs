@@ -1814,78 +1814,79 @@ impl crate::workspace::Workspace {
         let tailscale_trigger_focus = self.connect_form_ui.tailscale_picker_trigger_focus.clone();
         let tailscale_rows_focus = self.connect_form_ui.tailscale_picker_rows_focus.clone();
         let tailscale_trigger_focused = tailscale_trigger_focus.is_focused(window);
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .w(px(96.0))
-                        .flex_none()
-                        .text_role(&theme, theme.typography.label)
-                        .text_color(theme.colors.text_muted)
-                        .child("Tailscale"),
-                )
-                .child(
-                    div()
-                        .id("tailscale-picker-trigger")
-                        .debug_selector(|| "tailscale-picker-trigger".to_string())
-                        .aria_label("Choose a Tailscale device")
-                        .track_focus(&tailscale_trigger_focus)
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .border_1()
-                        .border_color(if tailscale_picker_open || tailscale_trigger_focused {
-                            theme.colors.border_focused
-                        } else {
-                            theme.colors.border
-                        })
-                        .rounded(theme.sizes.input_radius)
-                        .cursor_pointer()
-                        .on_mouse_down(gpui_kit::MouseButton::Left, {
-                            let focus = tailscale_trigger_focus.clone();
-                            move |_, window, cx| {
-                                window.focus(&focus, cx);
+        card =
+            card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex_none()
+                            .text_role(&theme, theme.typography.label)
+                            .text_color(theme.colors.text_muted)
+                            .child("Tailscale"),
+                    )
+                    .child(
+                        div()
+                            .id("tailscale-picker-trigger")
+                            .debug_selector(|| "tailscale-picker-trigger".to_string())
+                            .aria_label("Choose a Tailscale device")
+                            .track_focus(&tailscale_trigger_focus)
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .border_1()
+                            .border_color(if tailscale_picker_open || tailscale_trigger_focused {
+                                theme.colors.border_focused
+                            } else {
+                                theme.colors.border
+                            })
+                            .rounded(theme.sizes.input_radius)
+                            .cursor_pointer()
+                            .on_mouse_down(gpui_kit::MouseButton::Left, {
+                                let focus = tailscale_trigger_focus.clone();
+                                move |_, window, cx| {
+                                    window.focus(&focus, cx);
+                                }
+                            })
+                            .on_click(cx.listener(|workspace, _event, window, cx| {
+                                workspace.toggle_connect_tailscale_picker(window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_role(&theme, theme.typography.body)
+                                    .text_color(theme.colors.text)
+                                    .child("Choose a Tailscale device…"),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_role(&theme, theme.typography.label)
+                                    .text_color(theme.colors.text_muted)
+                                    .child(if tailscale_picker_open { "▴" } else { "▾" }),
+                            ),
+                    )
+                    .child(text_button("connect-reload-tailscale", "Reload").on_click(
+                        cx.listener(|workspace, _event, _window, cx| {
+                            if let Some(form) = &mut workspace.connect_form_ui.form {
+                                form.tailscale_picker_open = true;
+                                form.profile_picker_open = false;
+                                form.ssh_config_picker_open = false;
                             }
-                        })
-                        .on_click(cx.listener(|workspace, _event, window, cx| {
-                            workspace.toggle_connect_tailscale_picker(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_role(&theme, theme.typography.body)
-                                .text_color(theme.colors.text)
-                                .child("Choose a Tailscale device…"),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_role(&theme, theme.typography.label)
-                                .text_color(theme.colors.text_muted)
-                                .child(if tailscale_picker_open { "▴" } else { "▾" }),
-                        ),
-                )
-                .child(text_button("connect-reload-tailscale", "Reload").on_click(
-                    cx.listener(|workspace, _event, _window, cx| {
-                        if let Some(form) = &mut workspace.connect_form_ui.form {
-                            form.tailscale_picker_open = true;
-                            form.profile_picker_open = false;
-                            form.ssh_config_picker_open = false;
-                        }
-                        workspace.load_connect_tailscale_nodes(cx);
-                    }),
-                )),
-        );
+                            workspace.load_connect_tailscale_nodes(cx);
+                        }),
+                    )),
+            );
 
         if tailscale_picker_open {
             let mut tailscale_picker_content = div().flex().flex_col().gap_0();
@@ -1917,52 +1918,54 @@ impl crate::workspace::Workspace {
                         .child("No online Tailscale devices found."),
                 );
             } else {
-                tailscale_picker_content = tailscale_picker_content
-                    .track_focus(&tailscale_rows_focus)
-                    .children(
-                        tailscale_entries.into_iter().enumerate().map(|(index, node)| {
-                            let address = node.address.clone();
-                            let selected = index == tailscale_selected_index;
-                            div()
-                                .id(("tailscale-picker-row", index))
-                                .debug_selector(move || format!("tailscale-picker-row-{index}"))
-                                .px_2()
-                                .py_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .rounded(theme.sizes.button_radius)
-                                .bg(if selected {
-                                    theme.colors.element_selected
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .cursor_pointer()
-                                .hover(|style| style.bg(theme.colors.element_hover))
-                                .on_click(cx.listener(move |workspace, _event, window, cx| {
-                                    workspace.select_connect_tailscale_host(&address, window, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_role(&theme, theme.typography.body)
-                                        .text_color(theme.colors.text)
-                                        .child(node.host_name),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .max_w(px(180.0))
-                                        .truncate()
-                                        .text_role(&theme, theme.typography.secondary)
-                                        .text_color(theme.colors.text_muted)
-                                        .child(node.address),
-                                )
-                        }),
-                    );
+                tailscale_picker_content =
+                    tailscale_picker_content
+                        .track_focus(&tailscale_rows_focus)
+                        .children(tailscale_entries.into_iter().enumerate().map(
+                            |(index, node)| {
+                                let address = node.address.clone();
+                                let selected = index == tailscale_selected_index;
+                                div()
+                                    .id(("tailscale-picker-row", index))
+                                    .debug_selector(move || format!("tailscale-picker-row-{index}"))
+                                    .px_2()
+                                    .py_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .rounded(theme.sizes.button_radius)
+                                    .bg(if selected {
+                                        theme.colors.element_selected
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme.colors.element_hover))
+                                    .on_click(cx.listener(move |workspace, _event, window, cx| {
+                                        workspace
+                                            .select_connect_tailscale_host(&address, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_role(&theme, theme.typography.body)
+                                            .text_color(theme.colors.text)
+                                            .child(node.host_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .max_w(px(180.0))
+                                            .truncate()
+                                            .text_role(&theme, theme.typography.secondary)
+                                            .text_color(theme.colors.text_muted)
+                                            .child(node.address),
+                                    )
+                            },
+                        ));
             }
             let tailscale_picker_panel = div()
                 .id("tailscale-picker-panel")
@@ -2641,7 +2644,8 @@ impl crate::workspace::Workspace {
         let has_dest_details =
             prompt.destination_size.is_some() || prompt.destination_modified_at.is_some();
         let mut meta_parts = vec![format!("Already in {dest_dir}")];
-        if !has_dest_details && (prompt.source_size.is_some() || prompt.source_modified_at.is_some())
+        if !has_dest_details
+            && (prompt.source_size.is_some() || prompt.source_modified_at.is_some())
         {
             meta_parts.push(comparison.incoming_line.clone());
         }
@@ -2796,11 +2800,7 @@ impl crate::workspace::Workspace {
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .text_color(theme.colors.text_muted)
-                                        .child("Existing"),
-                                )
+                                .child(div().text_color(theme.colors.text_muted).child("Existing"))
                                 .child(
                                     div()
                                         .text_color(theme.colors.text)

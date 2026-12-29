@@ -714,9 +714,8 @@ impl crate::workspace::Workspace {
             }
             Err(error) => {
                 warn!(?profile_id, %error, "could not load saved profile credential");
-                self.status_message = Some(
-                    "Your saved sign-in details couldn’t be read. Enter them again.".into(),
-                );
+                self.status_message =
+                    Some("Your saved sign-in details couldn’t be read. Enter them again.".into());
             }
         }
         cx.notify();
@@ -843,7 +842,12 @@ impl crate::workspace::Workspace {
             .connect_form_ui
             .form
             .as_ref()
-            .and_then(|form| form.tailscale.entries.iter().find(|node| node.address == address))
+            .and_then(|form| {
+                form.tailscale
+                    .entries
+                    .iter()
+                    .find(|node| node.address == address)
+            })
             .cloned();
         let Some(node) = node else {
             return;

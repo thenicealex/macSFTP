@@ -47,7 +47,11 @@ fn empty_fingerprint() -> FileFingerprint {
     }
 }
 
-fn metadata_matches_cached(cached: FileFingerprint, len: u64, modified: Option<SystemTime>) -> bool {
+fn metadata_matches_cached(
+    cached: FileFingerprint,
+    len: u64,
+    modified: Option<SystemTime>,
+) -> bool {
     if cached.len != len {
         return false;
     }

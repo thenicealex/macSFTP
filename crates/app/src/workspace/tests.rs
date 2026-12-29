@@ -13453,9 +13453,7 @@ fn tailscale_picker_is_top_overlay_and_escape_keeps_connect_form(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn tailscale_picker_keyboard_selects_node_without_submitting_connect(
-    cx: &mut TestAppContext,
-) {
+fn tailscale_picker_keyboard_selects_node_without_submitting_connect(cx: &mut TestAppContext) {
     let (workspace, mut cx, channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.open_connect_form(window, cx);
@@ -13522,9 +13520,7 @@ fn tailscale_picker_keyboard_selects_node_without_submitting_connect(
 }
 
 #[gpui_kit::test]
-fn tailscale_picker_restores_focus_when_stacked_overlay_closes(
-    cx: &mut TestAppContext,
-) {
+fn tailscale_picker_restores_focus_when_stacked_overlay_closes(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.open_connect_form(window, cx);

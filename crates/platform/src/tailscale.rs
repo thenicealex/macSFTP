@@ -257,14 +257,8 @@ pub fn parse_tailscale_status(json: &str) -> Result<Vec<TailscaleNode>, Tailscal
     }
 
     nodes.sort_by(|left, right| {
-        (
-            left.host_name.to_lowercase(),
-            left.address.as_str(),
-        )
-            .cmp(&(
-                right.host_name.to_lowercase(),
-                right.address.as_str(),
-            ))
+        (left.host_name.to_lowercase(), left.address.as_str())
+            .cmp(&(right.host_name.to_lowercase(), right.address.as_str()))
     });
     Ok(nodes)
 }
@@ -272,8 +266,7 @@ pub fn parse_tailscale_status(json: &str) -> Result<Vec<TailscaleNode>, Tailscal
 #[cfg(test)]
 mod tests {
     use super::{
-        CommandAttemptError, parse_tailscale_status, run_command_with_timeout,
-        run_tailscale_status,
+        CommandAttemptError, parse_tailscale_status, run_command_with_timeout, run_tailscale_status,
     };
     use macsftp_core::{TailscaleLoadError, TailscaleNode};
     use std::time::{Duration, Instant};

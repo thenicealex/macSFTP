@@ -163,7 +163,9 @@ impl crate::workspace::Workspace {
                         })
                     });
                     if !still_connected {
-                        cx.resources_mut().remote_dir_cache.invalidate_connection(&key);
+                        cx.resources_mut()
+                            .remote_dir_cache
+                            .invalidate_connection(&key);
                     }
                 }
                 let had_modal = self.drain_expired_modals();

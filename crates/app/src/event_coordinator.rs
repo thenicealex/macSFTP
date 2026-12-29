@@ -492,7 +492,8 @@ impl AppEventCoordinator {
         };
 
         let local_dir_drain = cx.spawn(async move |cx| {
-            let mut changed_paths = std::collections::HashSet::with_capacity(EVENT_BATCH_DRAIN_LIMIT);
+            let mut changed_paths =
+                std::collections::HashSet::with_capacity(EVENT_BATCH_DRAIN_LIMIT);
             while let Some(path) = local_dir_rx.recv().await {
                 changed_paths.insert(path);
                 while changed_paths.len() < EVENT_BATCH_DRAIN_LIMIT {
@@ -5436,10 +5437,7 @@ mod reload_tests {
         };
 
         assert!(
-            flusher.enqueue(
-                store_path.clone(),
-                super::ResidualTempDelta::Add(record),
-            ),
+            flusher.enqueue(store_path.clone(), super::ResidualTempDelta::Add(record),),
             "first add should request a debounced flush"
         );
         assert_eq!(flusher.pending_len(), 1);
@@ -5590,17 +5588,13 @@ mod reload_tests {
 
         let watched_path = LocalPath::new(watched_dir.to_string_lossy());
         let other_path = LocalPath::new(other_dir.to_string_lossy());
-        let initial_entry = macsftp_core::EntryPath::Local(LocalPath::new(
-            initial_file.to_string_lossy(),
-        ));
+        let initial_entry =
+            macsftp_core::EntryPath::Local(LocalPath::new(initial_file.to_string_lossy()));
 
         let (workspace, _channels) = connected_window(cx);
         workspace
             .update(cx, |workspace, window, cx| {
-                let tab_id = workspace
-                    .left_tab()
-                    .expect("left active tab")
-                    .id;
+                let tab_id = workspace.left_tab().expect("left active tab").id;
                 workspace.switch_tab_to_local(tab_id, watched_path.clone(), window, cx);
             })
             .expect("set watched local tab");

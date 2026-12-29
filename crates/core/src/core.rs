@@ -9356,9 +9356,7 @@ mod tests {
             .filter(|j| {
                 matches!(
                     j.state,
-                    TransferState::Running { .. }
-                        | TransferState::Planning
-                        | TransferState::Queued
+                    TransferState::Running { .. } | TransferState::Planning | TransferState::Queued
                 )
             })
             .count();

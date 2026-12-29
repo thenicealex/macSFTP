@@ -47,11 +47,12 @@ fn load_connection_settings_from(
         .ok_or(ProfileMutationError::ProfileNotFound(profile_id))?;
     let auth = match &profile.auth {
         AuthMethod::Password { secret_ref } => {
-            let password = keychain
-                .load(secret_ref)?
-                .ok_or(ProfileMutationError::CredentialRequired(
-                    AuthMethodKind::Password,
-                ))?;
+            let password =
+                keychain
+                    .load(secret_ref)?
+                    .ok_or(ProfileMutationError::CredentialRequired(
+                        AuthMethodKind::Password,
+                    ))?;
             AuthCredential::Password { password }
         }
         AuthMethod::PrivateKey {
@@ -868,12 +869,7 @@ impl ProfileStore {
         &self,
         profile_id: ProfileId,
     ) -> Result<ConnectionSettings, ProfileMutationError> {
-        load_connection_settings_from(
-            &self.profiles,
-            &self.keychain,
-            profile_id,
-            &mut Vec::new(),
-        )
+        load_connection_settings_from(&self.profiles, &self.keychain, profile_id, &mut Vec::new())
     }
 
     pub fn has_saved_secret(&self, profile_id: ProfileId) -> Result<bool, ProfileMutationError> {

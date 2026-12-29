@@ -3438,19 +3438,19 @@ async fn remote_relay_transfer(
     )
     .await
     {
-            Ok(method) => method,
-            Err(error) => {
-                cleanup_remote_temp_raw(
-                    dest_raw,
-                    &temporary_destination,
-                    event_tx,
-                    job.id,
-                    Some(job.id),
-                )
-                .await;
-                return Err(error);
-            }
-        };
+        Ok(method) => method,
+        Err(error) => {
+            cleanup_remote_temp_raw(
+                dest_raw,
+                &temporary_destination,
+                event_tx,
+                job.id,
+                Some(job.id),
+            )
+            .await;
+            return Err(error);
+        }
+    };
     match commit_method {
         RemoteCommitMethod::Hardlink => {
             cleanup_remote_temp_raw(
@@ -4468,26 +4468,26 @@ async fn local_copy_transfer(
         0
     };
     #[cfg(target_os = "macos")]
-    let cow_completed = if start_offset == 0 && resume_checkpoint.is_none() && !cancel.is_cancelled()
-    {
-        matches!(
-            try_apfs_cow_local_copy(
-                source,
-                &source_metadata,
-                &temporary_destination,
-                destination,
-                part_mode,
-                event_tx,
-                job,
-                bytes_total,
-                cancel,
+    let cow_completed =
+        if start_offset == 0 && resume_checkpoint.is_none() && !cancel.is_cancelled() {
+            matches!(
+                try_apfs_cow_local_copy(
+                    source,
+                    &source_metadata,
+                    &temporary_destination,
+                    destination,
+                    part_mode,
+                    event_tx,
+                    job,
+                    bytes_total,
+                    cancel,
+                )
+                .await?,
+                Some(true)
             )
-            .await?,
-            Some(true)
-        )
-    } else {
-        false
-    };
+        } else {
+            false
+        };
     #[cfg(not(target_os = "macos"))]
     let cow_completed = false;
 
