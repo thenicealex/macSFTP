@@ -11534,10 +11534,13 @@ fn drag_payload_expands_to_the_selection_when_the_row_is_selected(cx: &mut TestA
         PaneSlot::Left,
         FsSide::Local,
         dragged.clone(),
-        &selected,
+        true,
+        selected.len(),
     );
+    assert_eq!(payload.item_count, selected.len());
     assert_eq!(
-        payload.paths, selected,
+        payload.resolve_paths(&selected),
+        selected,
         "dragging a selected row carries the whole selection"
     );
     assert_eq!(payload.path, dragged, "the payload keeps the grabbed row");
@@ -11549,9 +11552,11 @@ fn drag_payload_expands_to_the_selection_when_the_row_is_selected(cx: &mut TestA
         PaneSlot::Left,
         FsSide::Local,
         unselected.clone(),
-        &selected,
+        false,
+        selected.len(),
     );
-    assert_eq!(lone.paths, vec![unselected]);
+    assert_eq!(lone.item_count, 1);
+    assert_eq!(lone.resolve_paths(&selected), vec![unselected]);
     let _ = std::fs::remove_dir_all(&fixture);
 }
 
@@ -11564,9 +11569,11 @@ fn drag_payload_with_an_empty_selection_carries_just_the_row(cx: &mut TestAppCon
         PaneSlot::Left,
         FsSide::Local,
         row.clone(),
-        &[],
+        false,
+        0,
     );
-    assert_eq!(payload.paths, vec![row]);
+    assert_eq!(payload.item_count, 1);
+    assert_eq!(payload.resolve_paths(&[]), vec![row]);
     let _ = std::fs::remove_dir_all(&fixture);
 }
 
@@ -11600,10 +11607,11 @@ fn dropping_a_multi_selection_uploads_every_selected_file(cx: &mut TestAppContex
         PaneSlot::Left,
         FsSide::Local,
         selected[0].clone(),
-        &selected,
+        true,
+        selected.len(),
     );
     workspace.update(&mut cx, |workspace, cx| {
-        workspace.begin_upload(payload.local_sources(), cx);
+        workspace.begin_upload(payload.local_sources(&selected), cx);
     });
 
     let command = channels
@@ -15873,9 +15881,10 @@ fn local_to_local_copy_entries_palette_refresh_and_no_quarantine(cx: &mut TestAp
             PaneSlot::Left,
             FsSide::Local,
             EntryPath::Local(LocalPath::new(src_script.display().to_string())),
-            &[],
+            false,
+            0,
         );
-        workspace.begin_local_copy_between(left_id, right_id, payload.local_sources(), cx);
+        workspace.begin_local_copy_between(left_id, right_id, payload.local_sources(&[]), cx);
     });
     let start_cmd = match channels.command_rx.try_recv() {
         Ok(AppCommand::StartTransfer(cmd)) => cmd,
@@ -16098,9 +16107,15 @@ fn remote_to_remote_transfer_entries_palette_and_destination_scoped_refresh(
             PaneSlot::Left,
             FsSide::Remote,
             selected[0].clone(),
-            &selected,
+            true,
+            selected.len(),
         );
-        workspace.begin_remote_transfer_between(left_id, right_id, payload.remote_sources(), cx);
+        workspace.begin_remote_transfer_between(
+            left_id,
+            right_id,
+            payload.remote_sources(&selected),
+            cx,
+        );
     });
     let mut emitted = Vec::new();
     while let Ok(AppCommand::StartTransfer(cmd)) = channels.command_rx.try_recv() {

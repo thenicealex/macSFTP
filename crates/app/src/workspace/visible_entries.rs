@@ -5,7 +5,29 @@
 //! filter query, and type-select prefix matching never mutate the underlying
 //! snapshot.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use macsftp_core::{LocalEntry, RemoteEntry};
+
+/// Fast content signature for a single local entry used in projection cache keys.
+pub(crate) fn entry_signature_local(entry: &LocalEntry) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    entry.name.hash(&mut hasher);
+    entry.size.hash(&mut hasher);
+    entry.modified_at.map(|ts| ts.0).hash(&mut hasher);
+    entry.is_hidden.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Fast content signature for a single remote entry used in projection cache keys.
+pub(crate) fn entry_signature_remote(entry: &RemoteEntry) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    entry.name.hash(&mut hasher);
+    entry.size.hash(&mut hasher);
+    entry.modified_at.map(|ts| ts.0).hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Dotfile rule for macSFTP: basename starts with `.`.
 pub(crate) fn is_dotfile(name: &str) -> bool {
