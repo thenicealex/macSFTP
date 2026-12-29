@@ -128,8 +128,7 @@ input:focus-visible {
 }
 
 .brand img {
-  border-radius: 8px;
-  box-shadow: 0 2px 8px rgba(13, 16, 22, 0.14);
+  display: block;
 }
 
 .nav-links {
