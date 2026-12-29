@@ -3164,6 +3164,8 @@ fn new_transfer_conflict_resets_apply_to_all(cx: &mut TestAppContext) {
         destination: TransferEndpoint::Remote(RemotePath::new("/srv/existing.txt")),
         source_size: None,
         source_modified_at: None,
+        destination_size: None,
+        destination_modified_at: None,
     };
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.modal_inputs.conflict_apply_to_all = true;
@@ -3183,6 +3185,8 @@ fn custom_conflict_rename_validates_and_sends_plan_scoped_decision(cx: &mut Test
         destination: TransferEndpoint::Remote(RemotePath::new("/srv/existing.txt")),
         source_size: Some(11),
         source_modified_at: Some(macsftp_core::Timestamp::from_secs_since_epoch(42)),
+        destination_size: None,
+        destination_modified_at: None,
     };
     workspace.update_in(&mut cx, |workspace, window, cx| {
         cx.apply_transfer_event(
@@ -3250,6 +3254,8 @@ fn full_command_channel_keeps_transfer_conflict_modal(cx: &mut TestAppContext) {
         destination: TransferEndpoint::Remote(RemotePath::new("/srv/existing.txt")),
         source_size: Some(11),
         source_modified_at: None,
+        destination_size: None,
+        destination_modified_at: None,
     };
     workspace.update_in(&mut cx, |workspace, window, cx| {
         cx.apply_transfer_event(
@@ -4014,6 +4020,7 @@ fn open_recent_with_profile_and_keychain_connects(cx: &mut TestAppContext) {
         workspace.connect_form_ui.form = None;
         workspace.open_recent_connection(recent_id, window, cx);
     });
+    cx.run_until_parked();
 
     let command = channels
         .command_rx
@@ -7882,6 +7889,7 @@ fn connect_picker_select_profile_prefills_form(cx: &mut TestAppContext) {
         form.profile_picker_filter.set_value("work");
         workspace.select_connect_profile(saved_id, cx);
     });
+    cx.run_until_parked();
 
     workspace.read_with(&cx, |workspace, _| {
         let form = workspace
@@ -8070,7 +8078,7 @@ fn editing_target_on_profile_form_clears_saved_password_and_detaches_profile(
     use gpui_kit::EntityInputHandler as _;
     let (workspace, mut cx, channels) = init_workspace(cx);
 
-    let host_input = workspace.update_in(&mut cx, |workspace, window, cx| {
+    workspace.update_in(&mut cx, |workspace, window, cx| {
         let work = macsftp_core::ConnectionProfile::new(
             ProfileId(1),
             "Work",
@@ -8095,7 +8103,9 @@ fn editing_target_on_profile_form_clears_saved_password_and_detaches_profile(
         workspace.open_connect_form(window, cx);
         workspace.select_connect_profile(ProfileId(1), cx);
         workspace.prepare_connect_inputs(window, cx);
-
+    });
+    cx.run_until_parked();
+    let host_input = workspace.update_in(&mut cx, |workspace, _window, _cx| {
         let form = workspace.connect_form_ui.form.as_ref().expect("form");
         assert_eq!(form.source_profile_id, Some(ProfileId(1)));
         assert_eq!(form.password.value(), "work-super-secret");
@@ -13655,6 +13665,8 @@ fn dismissing_top_modal_keeps_focus_on_next_queued_modal(cx: &mut TestAppContext
         destination: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
         source_size: Some(10),
         source_modified_at: None,
+        destination_size: None,
+        destination_modified_at: None,
     };
     let host_key_prompt = HostKeyPrompt {
         request_id: TrustRequestId(20),
@@ -16578,6 +16590,8 @@ fn overlay_precedence_matches_visual_z_order_for_modals_above_settings_and_conne
         destination: TransferEndpoint::Remote(RemotePath::new("/srv/a.txt")),
         source_size: Some(10),
         source_modified_at: None,
+        destination_size: None,
+        destination_modified_at: None,
     };
     workspace.update_in(&mut cx, |workspace, window, cx| {
         workspace.surface = WorkspaceSurface::Settings;

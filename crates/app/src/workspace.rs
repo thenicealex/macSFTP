@@ -1768,22 +1768,11 @@ impl Workspace {
         if let Some(profile_id) = entry.profile_id.map(ProfileId)
             && cx.resources().profiles.find_profile(profile_id).is_some()
         {
-            // Seed target_tab_id before use_profile so auto-connect targets this exact tab.
+            // Seed target_tab_id before loading credentials so auto-connect targets this exact tab.
             let mut seed = connect_form::ConnectForm::empty();
             seed.target_tab_id = Some(target_tab_id);
             self.connect_form_ui.form = Some(seed);
-            self.use_profile(profile_id, cx);
-            if self
-                .connect_form_ui
-                .form
-                .as_ref()
-                .is_some_and(|form| form.can_auto_connect())
-            {
-                self.submit_connect_form(window, cx);
-                return;
-            }
-            window.focus(&self.connect_form_ui.focus, cx);
-            cx.notify();
+            self.use_profile_and_auto_connect(profile_id, window, cx);
             return;
         }
 

@@ -155,6 +155,17 @@ impl crate::workspace::Workspace {
                     }
                     tab.disconnect(scoped.payload.reason);
                 }
+                if let Some(key) = disconnected_key {
+                    let still_connected = self.state.all_tabs().any(|tab| {
+                        tab.remote().is_some_and(|remote| {
+                            matches!(remote.connection, ConnectionState::Connected { .. })
+                                && remote.connection_key.as_deref() == Some(&key)
+                        })
+                    });
+                    if !still_connected {
+                        cx.resources_mut().remote_dir_cache.invalidate_connection(&key);
+                    }
+                }
                 let had_modal = self.drain_expired_modals();
                 if had_modal {
                     self.restore_focus_after_modal(window, cx);
@@ -224,6 +235,12 @@ impl crate::workspace::Workspace {
                     }
                 }
                 if let Some((connection_key, raw_entries)) = fanout {
+                    cx.resources_mut().remote_dir_cache.insert(
+                        connection_key.clone(),
+                        loaded_path.clone(),
+                        raw_entries.clone(),
+                        std::time::Instant::now(),
+                    );
                     self.fanout_remote_dir_loaded(
                         tab_id,
                         &connection_key,

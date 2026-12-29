@@ -744,6 +744,8 @@ proptest! {
                             destination: TransferEndpoint::Remote(RemotePath::new("/srv/a")),
                             source_size: Some(10),
                             source_modified_at: Some(Timestamp::from_secs_since_epoch(100)),
+                            destination_size: None,
+                            destination_modified_at: None,
                         },
                     ));
                 }
@@ -1034,6 +1036,8 @@ fn inv_transfer_store_plan_cancelled_clears_pending_conflicts() {
             destination: TransferEndpoint::Remote(RemotePath::new("/srv/a")),
             source_size: Some(10),
             source_modified_at: Some(now),
+            destination_size: None,
+            destination_modified_at: None,
         }),
         now,
     );

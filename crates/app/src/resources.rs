@@ -45,6 +45,8 @@ pub struct AppResources {
     pub compare_sessions: CompareSessionStore,
     /// Active remote Quick Look preview downloads shared across windows.
     pub preview_sessions: PreviewSessionStore,
+    /// Bounded LRU cache of remote directory listings for instant back/up navigation.
+    pub remote_dir_cache: crate::remote_dir_cache::RemoteDirCache,
     /// Per-process namespace for remote-edit temp paths. `EditSessionId`
     /// restarts at one on every launch, so using it alone would reuse the same
     /// document URL while an external editor may still remember the previous
@@ -114,6 +116,7 @@ impl AppResources {
             edit_sessions: RemoteEditLifecycle::new(edits_dir, edit_run_id.clone()),
             compare_sessions: CompareSessionStore::new(comparisons_dir, edit_run_id.clone()),
             preview_sessions: PreviewSessionStore::new(previews_dir, edit_run_id.clone()),
+            remote_dir_cache: crate::remote_dir_cache::RemoteDirCache::default(),
             edit_run_id,
             next_tab_id: Arc::new(AtomicU64::new(1)),
             next_session_id: Arc::new(AtomicU64::new(0)),
@@ -198,6 +201,7 @@ pub trait ActiveTransfers {
     fn mark_transfer_cancelling(&mut self, transfer_id: TransferId) -> bool;
     fn mark_transfer_retrying(&mut self, transfer_id: TransferId) -> bool;
     fn remove_transfer_conflict(&mut self, request_id: macsftp_core::ConflictRequestId) -> bool;
+    fn compact_completed_plan(&mut self, plan_id: macsftp_core::TransferPlanId) -> bool;
     fn clear_terminal_transfers(&mut self) -> bool;
     #[cfg(test)]
     fn observe_transfer_rate(
@@ -284,6 +288,12 @@ impl ActiveTransfers for App {
             self.refresh_windows();
         }
         changed
+    }
+
+    fn compact_completed_plan(&mut self, plan_id: macsftp_core::TransferPlanId) -> bool {
+        self.global_mut::<SharedTransfers>()
+            .store
+            .compact_completed_plan(plan_id)
     }
 
     fn clear_terminal_transfers(&mut self) -> bool {

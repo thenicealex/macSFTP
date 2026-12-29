@@ -10,6 +10,117 @@ use crate::file_lock::FileLock;
 use crate::keychain::{KeychainError, KeychainStore};
 use crate::profile_file::{PhasedSaveError, ProfilesFile, StorageError, TransactionPhase};
 
+/// Thread-safe snapshot loader for resolving saved-profile Keychain secrets
+/// off the GPUI main thread without holding a borrow on `ProfileStore`.
+#[derive(Clone)]
+pub struct ProfileCredentialLoader {
+    profiles: ProfilesFile,
+    keychain: KeychainStore,
+}
+
+impl ProfileCredentialLoader {
+    pub fn load_connection_settings(
+        &self,
+        profile_id: ProfileId,
+    ) -> Result<ConnectionSettings, ProfileMutationError> {
+        load_connection_settings_from(&self.profiles, &self.keychain, profile_id, &mut Vec::new())
+    }
+}
+
+fn load_connection_settings_from(
+    profiles: &ProfilesFile,
+    keychain: &KeychainStore,
+    profile_id: ProfileId,
+    visited: &mut Vec<ProfileId>,
+) -> Result<ConnectionSettings, ProfileMutationError> {
+    if visited.contains(&profile_id) {
+        return Err(ProfileMutationError::InvalidRoute {
+            profile_id,
+            message: "jump-host cycle detected",
+        });
+    }
+    visited.push(profile_id);
+    let profile = profiles
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .ok_or(ProfileMutationError::ProfileNotFound(profile_id))?;
+    let auth = match &profile.auth {
+        AuthMethod::Password { secret_ref } => {
+            let password = keychain
+                .load(secret_ref)?
+                .ok_or(ProfileMutationError::CredentialRequired(
+                    AuthMethodKind::Password,
+                ))?;
+            AuthCredential::Password { password }
+        }
+        AuthMethod::PrivateKey {
+            key_path,
+            passphrase_ref,
+            ..
+        } => {
+            let passphrase = match passphrase_ref {
+                Some(secret_ref) => Some(keychain.load(secret_ref)?.ok_or(
+                    ProfileMutationError::CredentialRequired(AuthMethodKind::PrivateKey),
+                )?),
+                None => None,
+            };
+            AuthCredential::PrivateKey {
+                key_path: key_path.as_str().to_string(),
+                passphrase,
+            }
+        }
+        AuthMethod::KeyboardInteractive => AuthCredential::KeyboardInteractive,
+        AuthMethod::SshAgent { socket_path } => AuthCredential::SshAgent {
+            socket_path: socket_path.as_ref().map(|path| path.as_str().to_string()),
+        },
+    };
+    let route = match &profile.route {
+        ConnectionRoute::Direct => ResolvedConnectionRoute::Direct,
+        ConnectionRoute::ProxyCommand { command } => {
+            if command.trim().is_empty() {
+                return Err(ProfileMutationError::InvalidRoute {
+                    profile_id,
+                    message: "ProxyCommand is empty",
+                });
+            }
+            ResolvedConnectionRoute::ProxyCommand {
+                command: command.clone(),
+            }
+        }
+        ConnectionRoute::JumpHost {
+            profile_id: jump_id,
+        } => {
+            let jump_profile = profiles
+                .profiles
+                .iter()
+                .find(|profile| profile.id == *jump_id)
+                .ok_or(ProfileMutationError::InvalidRoute {
+                    profile_id,
+                    message: "jump-host profile was not found",
+                })?;
+            if !matches!(&jump_profile.route, ConnectionRoute::Direct) {
+                return Err(ProfileMutationError::InvalidRoute {
+                    profile_id,
+                    message: "jump-host profiles must use a direct route",
+                });
+            }
+            let jump = load_connection_settings_from(profiles, keychain, *jump_id, visited)?;
+            ResolvedConnectionRoute::JumpHost {
+                settings: Box::new(jump),
+            }
+        }
+    };
+    visited.pop();
+    Ok(ConnectionSettings {
+        host: profile.host.clone(),
+        port: profile.port,
+        username: profile.username.clone(),
+        auth,
+        route,
+    })
+}
+
 /// Disk-backed profile store that keeps its validated in-memory state,
 /// Keychain credentials, and `profiles.json` synchronized on every write.
 pub struct ProfileStore {
@@ -746,98 +857,23 @@ impl ProfileStore {
         })
     }
 
+    pub fn credential_loader(&self) -> ProfileCredentialLoader {
+        ProfileCredentialLoader {
+            profiles: self.profiles.clone(),
+            keychain: self.keychain.clone_handle(),
+        }
+    }
+
     pub fn load_connection_settings(
         &self,
         profile_id: ProfileId,
     ) -> Result<ConnectionSettings, ProfileMutationError> {
-        self.load_connection_settings_inner(profile_id, &mut Vec::new())
-    }
-
-    fn load_connection_settings_inner(
-        &self,
-        profile_id: ProfileId,
-        visited: &mut Vec<ProfileId>,
-    ) -> Result<ConnectionSettings, ProfileMutationError> {
-        if visited.contains(&profile_id) {
-            return Err(ProfileMutationError::InvalidRoute {
-                profile_id,
-                message: "jump-host cycle detected",
-            });
-        }
-        visited.push(profile_id);
-        let profile = self
-            .find_profile(profile_id)
-            .ok_or(ProfileMutationError::ProfileNotFound(profile_id))?;
-        let auth = match &profile.auth {
-            AuthMethod::Password { secret_ref } => {
-                let password = self.keychain.load(secret_ref)?.ok_or(
-                    ProfileMutationError::CredentialRequired(AuthMethodKind::Password),
-                )?;
-                AuthCredential::Password { password }
-            }
-            AuthMethod::PrivateKey {
-                key_path,
-                passphrase_ref,
-                ..
-            } => {
-                let passphrase = match passphrase_ref {
-                    Some(secret_ref) => Some(self.keychain.load(secret_ref)?.ok_or(
-                        ProfileMutationError::CredentialRequired(AuthMethodKind::PrivateKey),
-                    )?),
-                    None => None,
-                };
-                AuthCredential::PrivateKey {
-                    key_path: key_path.as_str().to_string(),
-                    passphrase,
-                }
-            }
-            AuthMethod::KeyboardInteractive => AuthCredential::KeyboardInteractive,
-            AuthMethod::SshAgent { socket_path } => AuthCredential::SshAgent {
-                socket_path: socket_path.as_ref().map(|path| path.as_str().to_string()),
-            },
-        };
-        let route = match &profile.route {
-            ConnectionRoute::Direct => ResolvedConnectionRoute::Direct,
-            ConnectionRoute::ProxyCommand { command } => {
-                if command.trim().is_empty() {
-                    return Err(ProfileMutationError::InvalidRoute {
-                        profile_id,
-                        message: "ProxyCommand is empty",
-                    });
-                }
-                ResolvedConnectionRoute::ProxyCommand {
-                    command: command.clone(),
-                }
-            }
-            ConnectionRoute::JumpHost {
-                profile_id: jump_id,
-            } => {
-                let jump_profile =
-                    self.find_profile(*jump_id)
-                        .ok_or(ProfileMutationError::InvalidRoute {
-                            profile_id,
-                            message: "jump-host profile was not found",
-                        })?;
-                if !matches!(&jump_profile.route, ConnectionRoute::Direct) {
-                    return Err(ProfileMutationError::InvalidRoute {
-                        profile_id,
-                        message: "jump-host profiles must use a direct route",
-                    });
-                }
-                let jump = self.load_connection_settings_inner(*jump_id, visited)?;
-                ResolvedConnectionRoute::JumpHost {
-                    settings: Box::new(jump),
-                }
-            }
-        };
-        visited.pop();
-        Ok(ConnectionSettings {
-            host: profile.host.clone(),
-            port: profile.port,
-            username: profile.username.clone(),
-            auth,
-            route,
-        })
+        load_connection_settings_from(
+            &self.profiles,
+            &self.keychain,
+            profile_id,
+            &mut Vec::new(),
+        )
     }
 
     pub fn has_saved_secret(&self, profile_id: ProfileId) -> Result<bool, ProfileMutationError> {

@@ -19,8 +19,8 @@ pub use profile_file::StorageError;
 
 mod profiles;
 pub use profiles::{
-    PrivateKeyPassphraseUpdate, ProfileAuthUpdate, ProfileDeleteOutcome, ProfileMutationError,
-    ProfileSaveOutcome, ProfileSaveRequest, ProfileStore,
+    PrivateKeyPassphraseUpdate, ProfileAuthUpdate, ProfileCredentialLoader, ProfileDeleteOutcome,
+    ProfileMutationError, ProfileSaveOutcome, ProfileSaveRequest, ProfileStore,
 };
 
 /// Recent successful connections (current architecture §11): `recents.json`.

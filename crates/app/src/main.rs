@@ -6,6 +6,7 @@ mod event_coordinator;
 mod m7_regression;
 mod palette_commands;
 mod rate_sampler;
+mod remote_dir_cache;
 mod resources;
 mod session_coordinator;
 mod workspace;

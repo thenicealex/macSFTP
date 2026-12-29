@@ -515,9 +515,10 @@ fn command_match_score(
     needle_ascii: Option<&str>,
     needle_unicode: Option<&[char]>,
 ) -> Option<i32> {
+    let title = command.title.trim_end_matches('…');
     let title_score = match (needle_ascii, needle_unicode) {
-        (Some(needle), _) => fuzzy_score_str(command.title, Some(needle), None),
-        (None, Some(needle)) => fuzzy_score_str(command.title, None, Some(needle)),
+        (Some(needle), _) => fuzzy_score_str(title, Some(needle), None),
+        (None, Some(needle)) => fuzzy_score_str(title, None, Some(needle)),
         (None, None) => None,
     };
 

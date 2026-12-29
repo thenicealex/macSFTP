@@ -125,18 +125,22 @@ impl RemoteDirCache {
         }
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    #[cfg(test)]
     pub fn total_entries(&self) -> usize {
         self.total_entries
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.entries.clear();
         self.lru_order.clear();

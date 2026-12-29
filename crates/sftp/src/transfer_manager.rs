@@ -4472,11 +4472,24 @@ mod tests {
                     .expect("local copy must report its part file")
                     .expect("event channel must stay open");
             if let AppEvent::ResidualTempCreated(record) = event {
-                break std::fs::metadata(&record.path)
-                    .expect("part file must exist while copying")
-                    .permissions()
-                    .mode()
-                    & 0o777;
+                // `ResidualTempCreated` is emitted eagerly before the copy
+                // creates the temp file, and on APFS CoW cloning can also
+                // commit the file before this task wakes up.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let meta = loop {
+                    if let Ok(meta) = std::fs::metadata(&record.path) {
+                        break meta;
+                    }
+                    if let Ok(meta) = std::fs::metadata(&destination) {
+                        break meta;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "part file or committed destination must appear"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                };
+                break meta.permissions().mode() & 0o777;
             }
         };
         let events = collect_until_terminal(&event_rx, 1).await;

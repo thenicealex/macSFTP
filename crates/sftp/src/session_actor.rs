@@ -758,7 +758,21 @@ async fn set_remote_permissions_recursive(
             if name == "." || name == ".." {
                 continue;
             }
-            match entry.file_type() {
+            let file_type = if entry.file_type() == SftpFileType::Other
+                && entry.metadata().permissions.is_none()
+            {
+                let child = current.join(&name);
+                match sftp.symlink_metadata(child.as_str()).await {
+                    Ok(meta) => meta.file_type(),
+                    Err(error) => {
+                        in_flight.abort_all();
+                        return Err(remote_fs_error("Permissions couldn’t be updated.", &error));
+                    }
+                }
+            } else {
+                entry.file_type()
+            };
+            match file_type {
                 SftpFileType::Symlink => continue,
                 SftpFileType::Dir => {
                     stack.push(current.join(&name));

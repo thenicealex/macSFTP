@@ -2198,6 +2198,9 @@ impl crate::workspace::Workspace {
                 let Some(source_tab) = workspace.state.find_tab(payload.source_tab_id) else {
                     return;
                 };
+                if source_tab.fs_side() != Some(payload.source_side) {
+                    return;
+                }
                 let Some(target_tab) = workspace.active_tab(slot) else {
                     return;
                 };

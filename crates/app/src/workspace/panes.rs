@@ -963,15 +963,43 @@ impl crate::workspace::Workspace {
         ) {
             return false;
         }
+        let cache_key = self
+            .state
+            .find_tab(tab_id)
+            .and_then(|tab| tab.remote())
+            .and_then(|remote| remote.connection_key.as_deref().cloned());
+        if preserve_view
+            && let Some(key) = &cache_key
+        {
+            cx.resources_mut().remote_dir_cache.invalidate_path(key, &path);
+        }
+        let cached_entries = (!preserve_view)
+            .then_some(cache_key)
+            .flatten()
+            .and_then(|key| {
+                cx.resources_mut()
+                    .remote_dir_cache
+                    .get(&key, &path, Instant::now())
+                    .map(|(entries, _is_stale)| entries.to_vec())
+            });
+        let active_slot = self.state.slot_of_active_tab(tab_id);
         if let Some(tab) = self.state.find_tab_mut(tab_id) {
+            let sort = tab.sort.clone();
             if let Some(remote) = tab.remote_mut() {
                 remote.pane.path = Some(path);
                 remote.pane.is_refreshing = true;
                 remote.pane.error = None;
+                if let Some(mut entries) = cached_entries {
+                    macsftp_core::sort_entries(&mut entries, &sort);
+                    remote.pane.entries = entries;
+                }
             }
             if !preserve_view {
                 tab.selection.selected_paths.clear();
             }
+        }
+        if let Some(slot) = active_slot {
+            self.invalidate_visible_cache(slot);
         }
         cx.notify();
         true
@@ -1014,6 +1042,11 @@ impl crate::workspace::Workspace {
             }
             PaneTarget::Remote(remote) => {
                 if let Some(path) = remote.pane.path.clone() {
+                    if let Some(key) = remote.connection_key.as_deref().cloned() {
+                        cx.resources_mut()
+                            .remote_dir_cache
+                            .invalidate_path(&key, &path);
+                    }
                     self.request_remote_directory(tab_id, path, cx);
                 }
             }

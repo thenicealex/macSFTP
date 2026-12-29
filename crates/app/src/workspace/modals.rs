@@ -2632,10 +2632,17 @@ impl crate::workspace::Workspace {
             format!("{head}…{tail}")
         };
 
-        let comparison =
-            conflict_comparison_summary(prompt.source_size, prompt.source_modified_at, None, None);
+        let comparison = conflict_comparison_summary(
+            prompt.source_size,
+            prompt.source_modified_at,
+            prompt.destination_size,
+            prompt.destination_modified_at,
+        );
+        let has_dest_details =
+            prompt.destination_size.is_some() || prompt.destination_modified_at.is_some();
         let mut meta_parts = vec![format!("Already in {dest_dir}")];
-        if prompt.source_size.is_some() || prompt.source_modified_at.is_some() {
+        if !has_dest_details && (prompt.source_size.is_some() || prompt.source_modified_at.is_some())
+        {
             meta_parts.push(comparison.incoming_line.clone());
         }
         let subtitle = meta_parts.join(" · ");
@@ -2770,6 +2777,73 @@ impl crate::workspace::Workspace {
                     .tooltip(macsftp_ui::text_tooltip(tooltip_detail))
                     .child(subtitle),
             )
+            .when(has_dest_details, |card| {
+                card.child(
+                    div()
+                        .mt(px(10.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(theme.colors.surface)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .text_role(&theme, theme.typography.secondary)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_color(theme.colors.text_muted)
+                                        .child("Existing"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.colors.text)
+                                        .truncate()
+                                        .child(comparison.existing_line.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_color(theme.colors.text_muted)
+                                        .child("Incoming")
+                                        .when_some(comparison.incoming_badge, |row, badge| {
+                                            let badge_color = match badge {
+                                                "Newer" => theme.colors.success,
+                                                "Older" => theme.colors.warning,
+                                                _ => theme.colors.text_muted,
+                                            };
+                                            row.child(
+                                                div()
+                                                    .text_color(badge_color)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(badge),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(theme.colors.text)
+                                        .truncate()
+                                        .child(comparison.incoming_line.clone()),
+                                ),
+                        ),
+                )
+            })
             .when(show_apply_to_all, |card| {
                 card.child(
                     Button::new("conflict-apply-all")

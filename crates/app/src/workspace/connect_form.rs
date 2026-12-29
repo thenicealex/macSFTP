@@ -81,8 +81,10 @@ pub(crate) struct ConnectForm {
     /// Whether the password field currently shows characters instead of
     /// bullets. Deliberately per-form: a fresh form always starts masked.
     pub(crate) show_password: bool,
-    /// Same toggle for the key passphrase field.
+    /// Whether the key passphrase field currently shows characters.
     pub(crate) show_passphrase: bool,
+    /// Generation counter guarding async Keychain credential prefill.
+    pub(crate) credential_load_generation: u64,
 }
 
 impl Deref for ConnectForm {
@@ -117,6 +119,7 @@ impl ConnectForm {
             tailscale: crate::workspace::view_state::TailscalePickerState::default(),
             show_password: false,
             show_passphrase: false,
+            credential_load_generation: 0,
         }
     }
 
@@ -558,14 +561,85 @@ impl crate::workspace::Workspace {
         }
     }
 
-    /// Prefill the form from a saved profile, including the secret read
-    /// back from the Keychain (architecture §11). If the secret is missing or the
-    /// Keychain is unavailable, the form still opens with metadata filled
-    /// and the user re-enters the secret — saving is never blocked.
+    /// Prefill the form from a saved profile immediately, then read any
+    /// Keychain secret on the background executor so the GPUI main thread
+    /// never blocks on `SecItemCopyMatching` (architecture §11).
     pub(crate) fn use_profile(&mut self, profile_id: ProfileId, cx: &mut Context<Self>) {
-        let Some(profile) = cx.resources().profiles.find_profile(profile_id).cloned() else {
+        let Some((target_tab_id, load_gen)) = self.prepare_profile_form(profile_id, cx) else {
             return;
         };
+        let loader = cx.resources().profiles.credential_loader();
+        let load_task = cx
+            .background_executor()
+            .spawn(async move { loader.load_connection_settings(profile_id) });
+        cx.spawn(async move |workspace, cx| {
+            let result = load_task.await;
+            if let Err(error) = workspace.update(cx, |workspace, cx| {
+                workspace.apply_profile_credentials_result(
+                    profile_id,
+                    target_tab_id,
+                    load_gen,
+                    result,
+                    cx,
+                );
+            }) {
+                warn!(%error, "workspace closed before profile credential load completed");
+            }
+        })
+        .detach();
+    }
+
+    /// Prefill a saved profile for a recent connection and auto-connect once
+    /// Keychain credentials finish loading on the background executor.
+    pub(crate) fn use_profile_and_auto_connect(
+        &mut self,
+        profile_id: ProfileId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((target_tab_id, load_gen)) = self.prepare_profile_form(profile_id, cx) else {
+            return;
+        };
+        let loader = cx.resources().profiles.credential_loader();
+        let load_task = cx
+            .background_executor()
+            .spawn(async move { loader.load_connection_settings(profile_id) });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = load_task.await;
+            if let Err(error) = workspace.update_in(cx, |workspace, window, cx| {
+                if !workspace.apply_profile_credentials_result(
+                    profile_id,
+                    target_tab_id,
+                    load_gen,
+                    result,
+                    cx,
+                ) {
+                    return;
+                }
+                if workspace
+                    .connect_form_ui
+                    .form
+                    .as_ref()
+                    .is_some_and(|form| form.can_auto_connect())
+                {
+                    workspace.submit_connect_form(window, cx);
+                } else {
+                    window.focus(&workspace.connect_form_ui.focus, cx);
+                    cx.notify();
+                }
+            }) {
+                warn!(%error, "workspace closed before recent profile credential load completed");
+            }
+        })
+        .detach();
+    }
+
+    fn prepare_profile_form(
+        &mut self,
+        profile_id: ProfileId,
+        cx: &mut Context<Self>,
+    ) -> Option<(Option<TabId>, u64)> {
+        let profile = cx.resources().profiles.find_profile(profile_id).cloned()?;
         let target_tab_id = self
             .connect_form_ui
             .form
@@ -574,21 +648,57 @@ impl crate::workspace::Workspace {
             .or_else(|| self.state.pane(self.state.focused_slot).active_tab_id());
         let mut form = ConnectForm::from_profile(&profile);
         form.target_tab_id = target_tab_id;
-        match cx.resources().profiles.load_connection_settings(profile_id) {
+        // Bump generation across re-selections so stale async reads never land.
+        static NEXT_CREDENTIAL_LOAD_GEN: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let load_gen = NEXT_CREDENTIAL_LOAD_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        form.credential_load_generation = load_gen;
+        // from_profile starts from empty() which already closes the picker;
+        // set explicitly so callers that mutate flags before assignment stay correct.
+        form.profile_picker_open = false;
+        self.connect_form_ui.form = Some(form);
+        cx.notify();
+        Some((target_tab_id, load_gen))
+    }
+
+    fn apply_profile_credentials_result(
+        &mut self,
+        profile_id: ProfileId,
+        target_tab_id: Option<TabId>,
+        load_gen: u64,
+        result: Result<ConnectionSettings, ProfileMutationError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(form) = self.connect_form_ui.form.as_mut() else {
+            return false;
+        };
+        if form.target_tab_id != target_tab_id
+            || form.source_profile_id != Some(profile_id)
+            || form.credential_load_generation != load_gen
+        {
+            return false;
+        }
+        match result {
             Ok(settings) => {
                 form.route = settings.route.clone();
                 match &settings.auth {
                     AuthCredential::Password { password } => {
-                        form.password.set_value(password.clone())
+                        if form.password.value().is_empty() {
+                            form.password.set_value(password.clone());
+                        }
                     }
                     AuthCredential::PrivateKey { passphrase, .. } => {
-                        if let Some(passphrase) = passphrase {
+                        if let Some(passphrase) = passphrase
+                            && form.passphrase.value().is_empty()
+                        {
                             form.passphrase.set_value(passphrase.clone());
                         }
                     }
                     AuthCredential::KeyboardInteractive => {}
                     AuthCredential::SshAgent { socket_path } => {
-                        if let Some(socket_path) = socket_path {
+                        if let Some(socket_path) = socket_path
+                            && form.agent_socket.value().is_empty()
+                        {
                             form.agent_socket.set_value(socket_path.clone());
                         }
                     }
@@ -604,15 +714,13 @@ impl crate::workspace::Workspace {
             }
             Err(error) => {
                 warn!(?profile_id, %error, "could not load saved profile credential");
-                self.status_message =
-                    Some("Your saved sign-in details couldn’t be read. Enter them again.".into());
+                self.status_message = Some(
+                    "Your saved sign-in details couldn’t be read. Enter them again.".into(),
+                );
             }
         }
-        // from_profile starts from empty() which already closes the picker;
-        // set explicitly so callers that mutate flags before assignment stay correct.
-        form.profile_picker_open = false;
-        self.connect_form_ui.form = Some(form);
         cx.notify();
+        true
     }
 
     /// Apply a profile from the Connect picker: prefill via `use_profile`,

@@ -635,6 +635,11 @@ fn dispatch_transfer_event(event: &TransferEvent, cx: &mut App) {
     reload_panes_for_finished_plan(event, cx);
     notify_for_transfer_event(event, cx);
     quarantine_completed_download(event, cx);
+    // Compact only after every post-hook has inspected child jobs and their
+    // parent directories (critical for pane reloads and download quarantine).
+    if let Some(plan_id) = cx.transfers().just_finished_plan {
+        cx.compact_completed_plan(plan_id);
+    }
 }
 
 fn is_internal_temp_endpoint(endpoint: &TransferEndpoint, cx: &App) -> bool {
@@ -1292,6 +1297,8 @@ fn conflict_prompt(conflict: ConflictRequest) -> TransferConflictPrompt {
         destination: conflict.destination,
         source_size: conflict.source_size,
         source_modified_at: conflict.source_modified_at,
+        destination_size: conflict.destination_size,
+        destination_modified_at: conflict.destination_modified_at,
     }
 }
 
@@ -2686,6 +2693,8 @@ mod tests {
                 destination: child_job.destination,
                 source_size: Some(4),
                 source_modified_at: Some(now),
+                destination_size: None,
+                destination_modified_at: None,
             }),
         ];
         cx.update(|cx| {
@@ -5168,6 +5177,8 @@ mod reload_tests {
                         destination: TransferEndpoint::Remote(RemotePath::new("/srv/secret/a.txt")),
                         source_size: Some(10),
                         source_modified_at: None,
+                        destination_size: None,
+                        destination_modified_at: None,
                     }),
                     cx,
                 );
@@ -5266,6 +5277,8 @@ mod reload_tests {
                         destination: TransferEndpoint::Remote(RemotePath::new("/srv/a")),
                         source_size: Some(1),
                         source_modified_at: None,
+                        destination_size: None,
+                        destination_modified_at: None,
                     }),
                     cx,
                 );
@@ -5301,6 +5314,8 @@ mod reload_tests {
                         destination: TransferEndpoint::Remote(RemotePath::new("/srv/a")),
                         source_size: Some(1),
                         source_modified_at: None,
+                        destination_size: None,
+                        destination_modified_at: None,
                     }),
                     cx,
                 );
@@ -5361,5 +5376,105 @@ mod reload_tests {
             !std::path::Path::new(store_path.as_str()).exists(),
             "flushing cancelled deltas must not touch disk"
         );
+    }
+
+    #[gpui_kit::test]
+    fn dispatch_transfer_event_compacts_large_clean_plan_after_post_hooks(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        install_globals(cx, "compact-after-hooks");
+        let plan_id = TransferPlanId(800);
+        let root_id = TransferId(800);
+        let child_count = macsftp_core::COMPACT_PLAN_CHILD_THRESHOLD;
+        let now = Timestamp::from_secs_since_epoch(10);
+        let dest_dir = std::env::temp_dir().join(format!(
+            "macsftp-compact-hook-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let root_job = TransferJob {
+            id: root_id,
+            direction: TransferDirection::Download,
+            source: TransferEndpoint::Remote(RemotePath::new("/srv/bundle")),
+            destination: TransferEndpoint::Local(LocalPath::new(dest_dir.to_string_lossy())),
+            state: TransferState::Planning,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::OverwriteAll,
+            warnings: Vec::new(),
+            created_at: now,
+        };
+        let children: Vec<TransferJob> = (1..=child_count)
+            .map(|offset| TransferJob {
+                id: TransferId(800 + offset as u64),
+                direction: TransferDirection::Download,
+                source: TransferEndpoint::Remote(RemotePath::new(format!(
+                    "/srv/bundle/sub/file-{offset}.txt"
+                ))),
+                destination: TransferEndpoint::Local(LocalPath::new(
+                    dest_dir
+                        .join("sub")
+                        .join(format!("file-{offset}.txt"))
+                        .to_string_lossy(),
+                )),
+                state: TransferState::Queued,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::OverwriteAll,
+                warnings: Vec::new(),
+                created_at: now,
+            })
+            .collect();
+
+        cx.update(|cx| {
+            dispatch_event(
+                AppEvent::TransferPlanStarted(Box::new(TransferPlanSnapshot {
+                    plan: TransferPlan {
+                        id: plan_id,
+                        root_job_id: root_id,
+                        remote_connection_key: None,
+                        source_root: root_job.source.clone(),
+                        destination_root: root_job.destination.clone(),
+                        state: TransferPlanState::Planning,
+                        planned_count: child_count,
+                        total_bytes: Some((child_count as u64) * 16),
+                        child_jobs: Vec::new(),
+                        conflict_policy: ConflictPolicy::OverwriteAll,
+                    },
+                    root_job,
+                })),
+                cx,
+            );
+            dispatch_event(
+                AppEvent::TransferPlanProgress(macsftp_core::TransferPlanProgress {
+                    plan_id,
+                    planned_count: child_count,
+                    total_bytes: Some((child_count as u64) * 16),
+                    child_jobs: children,
+                }),
+                cx,
+            );
+            dispatch_event(AppEvent::TransferPlanCompleted { plan_id }, cx);
+            for offset in 1..=child_count {
+                dispatch_event(
+                    AppEvent::TransferCompleted {
+                        transfer_id: TransferId(800 + offset as u64),
+                    },
+                    cx,
+                );
+            }
+
+            let store = cx.transfers();
+            let plan = store.find_plan(plan_id).expect("plan remains as summary");
+            assert_eq!(plan.state, TransferPlanState::Completed);
+            assert_eq!(plan.planned_count, child_count);
+            assert!(
+                plan.child_jobs.is_empty(),
+                "clean completed plan must compact after post-hooks run"
+            );
+            assert_eq!(store.jobs.len(), 1);
+            assert_eq!(store.jobs[0].id, root_id);
+        });
     }
 }

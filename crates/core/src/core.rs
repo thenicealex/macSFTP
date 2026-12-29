@@ -1619,7 +1619,8 @@ impl TransferStore {
                     prompt.destination.clone(),
                     now,
                 )
-                .with_source_details(prompt.source_size, prompt.source_modified_at);
+                .with_source_details(prompt.source_size, prompt.source_modified_at)
+                .with_destination_details(prompt.destination_size, prompt.destination_modified_at);
                 waiting | self.upsert_conflict(conflict)
             }
             TransferEvent::Progress(progress) => {
@@ -2285,13 +2286,9 @@ impl TransferStore {
         } else {
             (TransferPlanState::Completed, TransferState::Completed)
         };
-        let completed = plan_state == TransferPlanState::Completed;
         self.plans[plan_index].state = plan_state;
         if let Some(root_index) = self.find_job_index(root_job_id) {
             self.jobs[root_index].state = root_state;
-        }
-        if completed {
-            self.compact_completed_plan(plan_id);
         }
         self.just_finished_plan = Some(plan_id);
         true
@@ -2300,10 +2297,14 @@ impl TransferStore {
     /// Compact a clean completed multi-file plan down to its root summary job.
     ///
     /// Only compacts when the plan is `Completed`, has at least
-    /// [`COMPACT_PLAN_CHILD_THRESHOLD`] child jobs, and every child finished as
-    /// `Completed`/`Skipped` with no warnings. The plan retains `planned_count`
-    /// and `total_bytes`, while the root job remains in `self.jobs` marked
-    /// `Completed`.
+    /// [`COMPACT_PLAN_CHILD_THRESHOLD`] child jobs, its root job is still in
+    /// `self.jobs`, and every child finished as `Completed`/`Skipped` with no
+    /// warnings. The plan retains `planned_count` and `total_bytes`, while the
+    /// root job remains in `self.jobs` marked `Completed`.
+    ///
+    /// Callers (e.g. `AppEventCoordinator::dispatch_transfer_event`) must
+    /// invoke this only AFTER post-hooks such as pane reloads and download
+    /// quarantine have finished inspecting the child jobs.
     pub fn compact_completed_plan(&mut self, plan_id: TransferPlanId) -> bool {
         let Some(plan_index) = self.plans.iter().position(|plan| plan.id == plan_id) else {
             return false;
@@ -2312,6 +2313,10 @@ impl TransferStore {
             return false;
         }
         if self.plans[plan_index].child_jobs.len() < COMPACT_PLAN_CHILD_THRESHOLD {
+            return false;
+        }
+        let root_job_id = self.plans[plan_index].root_job_id;
+        if self.find_job_index(root_job_id).is_none() {
             return false;
         }
         let range = self.child_jobs_slice_range(plan_index);
@@ -4150,6 +4155,9 @@ pub struct TransferConflictPrompt {
     /// metadata must not prevent a user from resolving the conflict.
     pub source_size: Option<u64>,
     pub source_modified_at: Option<Timestamp>,
+    /// Best-effort existing destination details captured during conflict detection.
+    pub destination_size: Option<u64>,
+    pub destination_modified_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4161,6 +4169,8 @@ pub struct ConflictRequest {
     pub destination: TransferEndpoint,
     pub source_size: Option<u64>,
     pub source_modified_at: Option<Timestamp>,
+    pub destination_size: Option<u64>,
+    pub destination_modified_at: Option<Timestamp>,
     pub detected_at: Timestamp,
 }
 
@@ -4181,6 +4191,8 @@ impl ConflictRequest {
             destination,
             source_size: None,
             source_modified_at: None,
+            destination_size: None,
+            destination_modified_at: None,
             detected_at,
         }
     }
@@ -4195,6 +4207,16 @@ impl ConflictRequest {
         self
     }
 
+    pub fn with_destination_details(
+        mut self,
+        destination_size: Option<u64>,
+        destination_modified_at: Option<Timestamp>,
+    ) -> Self {
+        self.destination_size = destination_size;
+        self.destination_modified_at = destination_modified_at;
+        self
+    }
+
     pub fn prompt(&self) -> TransferConflictPrompt {
         TransferConflictPrompt {
             request_id: self.id,
@@ -4204,6 +4226,8 @@ impl ConflictRequest {
             destination: self.destination.clone(),
             source_size: self.source_size,
             source_modified_at: self.source_modified_at,
+            destination_size: self.destination_size,
+            destination_modified_at: self.destination_modified_at,
         }
     }
 }
@@ -5622,6 +5646,8 @@ mod tests {
             destination: child_job.destination.clone(),
             source_size: Some(4),
             source_modified_at: Some(now),
+            destination_size: None,
+            destination_modified_at: None,
         });
 
         let mut store = super::TransferStore::default();
@@ -8493,6 +8519,8 @@ mod tests {
                         destination: job.destination.clone(),
                         source_size: Some(100),
                         source_modified_at: Some(now),
+                        destination_size: None,
+                        destination_modified_at: None,
                     }),
                     now,
                 ),
@@ -8808,6 +8836,8 @@ mod tests {
                 destination: running_job.destination.clone(),
                 source_size: Some(100),
                 source_modified_at: Some(now),
+                destination_size: None,
+                destination_modified_at: None,
             }),
             now,
         ));
@@ -9419,6 +9449,10 @@ mod tests {
             );
         }
 
+        // Compaction must NOT run inside apply_event so post-hooks can still
+        // inspect child jobs and their parent directories.
+        assert_eq!(store.jobs.len(), 101);
+        assert!(store.compact_completed_plan(plan_id));
         let plan = store.find_plan(plan_id).expect("plan must remain");
         assert_eq!(plan.state, TransferPlanState::Completed);
         assert_eq!(plan.planned_count, 100);

@@ -1425,9 +1425,11 @@ async fn resolve_transfer_conflict(
     {
         return Ok(());
     }
-    if !destination_exists(sessions.destination, job).await? {
+    let Some((destination_size, destination_modified_at)) =
+        destination_metadata(sessions.destination, job).await?
+    else {
         return Ok(());
-    }
+    };
     if directories_can_merge(sessions, job).await? {
         return Ok(());
     }
@@ -1480,6 +1482,8 @@ async fn resolve_transfer_conflict(
                     destination: job.destination.clone(),
                     source_size,
                     source_modified_at,
+                    destination_size,
+                    destination_modified_at,
                 }))
                 .await
                 .map_err(|_| {

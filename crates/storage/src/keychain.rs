@@ -191,6 +191,7 @@ impl KeychainBackend for RecordingMemoryKeychain {
 
 /// Owned handle to the credential store. Construct with `new_os()` in the
 /// app and `new_memory()` in tests.
+#[derive(Clone)]
 pub(crate) struct KeychainStore {
     backend: Arc<dyn KeychainBackend>,
 }
@@ -210,7 +211,6 @@ impl KeychainStore {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn clone_handle(&self) -> Self {
         Self {
             backend: Arc::clone(&self.backend),
