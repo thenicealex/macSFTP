@@ -31,18 +31,20 @@ pub(crate) const TRAFFIC_LIGHT_RESERVE: f32 = 80.0;
 
 /// Payload for a row drag inside a file pane.
 ///
-/// A drag carries the whole pane selection, not just the row under the pointer:
-/// dragging one file out of a multi-selection is supposed to move all of them,
-/// and the opposite pane already accepts several sources. `path` is the row the
-/// gesture started on, kept so a single-row drag can name itself in the drag
-/// preview. `source_tab_id` and `source_slot` identify the origin so same-slot
-/// drops are no-ops and cross-pane drops validate live endpoints.
+/// Holds only lightweight metadata captured at drag start so building rows
+/// inside `uniform_list` never clones the pane's selection vector or runs a
+/// linear membership scan. At drop time the source tab's current selection is
+/// resolved lazily via [`Self::resolve_paths`]. `path` is the row the gesture
+/// started on (for single-row previews and unselected drags), and
+/// `source_tab_id` / `source_slot` identify the origin so same-slot drops are
+/// no-ops and cross-pane drops validate live endpoints.
 #[derive(Clone, Debug)]
 pub(crate) struct DragPayload {
     pub(crate) source_tab_id: TabId,
     pub(crate) source_slot: PaneSlot,
+    pub(crate) source_side: FsSide,
     pub(crate) path: EntryPath,
-    pub(crate) paths: Vec<EntryPath>,
+    pub(crate) item_count: usize,
 }
 
 impl DragPayload {
@@ -56,14 +58,31 @@ impl DragPayload {
         source_slot: PaneSlot,
         source_side: FsSide,
         path: EntryPath,
-        selection: &[EntryPath],
+        is_selected: bool,
+        selected_len: usize,
     ) -> Self {
-        let paths = if selection.contains(&path) && !selection.is_empty() {
+        let item_count = if is_selected && selected_len > 0 {
+            selected_len
+        } else {
+            1
+        };
+        Self {
+            source_tab_id,
+            source_slot,
+            source_side,
+            path,
+            item_count,
+        }
+    }
+
+    /// Resolve the dragged entry paths lazily from the source tab's selection.
+    pub(crate) fn resolve_paths(&self, selection: &[EntryPath]) -> Vec<EntryPath> {
+        if selection.contains(&self.path) && !selection.is_empty() {
             selection
                 .iter()
                 .filter(|candidate| {
                     matches!(
-                        (source_side, candidate),
+                        (self.source_side, candidate),
                         (FsSide::Local, EntryPath::Local(_))
                             | (FsSide::Remote, EntryPath::Remote(_))
                     )
@@ -71,33 +90,27 @@ impl DragPayload {
                 .cloned()
                 .collect()
         } else {
-            vec![path.clone()]
-        };
-        Self {
-            source_tab_id,
-            source_slot,
-            path,
-            paths,
+            vec![self.path.clone()]
         }
     }
 
-    /// The local paths a drop on a remote pane uploads.
-    pub(crate) fn local_sources(&self) -> Vec<LocalPath> {
-        self.paths
-            .iter()
+    /// The local paths a drop on a remote (or local) pane transfers.
+    pub(crate) fn local_sources(&self, selection: &[EntryPath]) -> Vec<LocalPath> {
+        self.resolve_paths(selection)
+            .into_iter()
             .filter_map(|path| match path {
-                EntryPath::Local(local) => Some(local.clone()),
+                EntryPath::Local(local) => Some(local),
                 EntryPath::Remote(_) => None,
             })
             .collect()
     }
 
-    /// The remote paths a drop on a local pane downloads.
-    pub(crate) fn remote_sources(&self) -> Vec<RemotePath> {
-        self.paths
-            .iter()
+    /// The remote paths a drop on a local (or remote) pane transfers.
+    pub(crate) fn remote_sources(&self, selection: &[EntryPath]) -> Vec<RemotePath> {
+        self.resolve_paths(selection)
+            .into_iter()
             .filter_map(|path| match path {
-                EntryPath::Remote(remote) => Some(remote.clone()),
+                EntryPath::Remote(remote) => Some(remote),
                 EntryPath::Local(_) => None,
             })
             .collect()
@@ -262,53 +275,37 @@ impl crate::workspace::Workspace {
             };
 
         let transfer_pill = if !self.transfer_drawer.open {
-            let mut active_count = 0usize;
-            let mut paused_count = 0usize;
-            let mut queued_count = 0usize;
-            let mut failed_count = 0usize;
-            let mut running = Vec::new();
-            for job in cx.transfers().visible_jobs() {
-                match &job.state {
-                    TransferState::Running {
+            let summary = cx.transfers().summary_counts();
+            let speed_bps = if summary.active > 0 {
+                let mut running = Vec::new();
+                cx.transfers().for_each_visible_job(|job| {
+                    if let TransferState::Running {
                         bytes_done,
                         bytes_total,
                         ..
-                    } => {
+                    } = &job.state
+                    {
                         running.push((job.id, *bytes_done, *bytes_total));
-                        active_count += 1;
                     }
-                    TransferState::Planning
-                    | TransferState::Cancelling
-                    | TransferState::WaitingForConflictDecision { .. } => {
-                        active_count += 1;
-                    }
-                    TransferState::Paused { .. } => {
-                        paused_count += 1;
-                    }
-                    TransferState::Queued => {
-                        queued_count += 1;
-                    }
-                    TransferState::Failed { .. } => {
-                        failed_count += 1;
-                    }
-                    TransferState::Completed | TransferState::Skipped => {}
+                });
+                if running.is_empty() {
+                    None
+                } else {
+                    cx.rates()
+                        .aggregate(&running, std::time::Instant::now())
+                        .speed_bps
                 }
-            }
-            let speed_bps = if running.is_empty() {
-                None
             } else {
-                cx.rates()
-                    .aggregate(&running, std::time::Instant::now())
-                    .speed_bps
+                None
             };
             let limit_badge = format_bandwidth_limit_badge(
                 cx.resources().config.config().transfer_bandwidth_limits,
             );
             window_chrome_transfer_pill(
-                active_count,
-                paused_count,
-                queued_count,
-                failed_count,
+                summary.active,
+                summary.paused,
+                summary.queued,
+                summary.failed,
                 speed_bps,
                 limit_badge,
             )
@@ -1952,6 +1949,46 @@ impl crate::workspace::Workspace {
                         workspace_view.visible_indices_window(slot, visible_range.clone())
                     };
 
+                    let mut dirty_edit_paths: HashSet<&str> = HashSet::new();
+                    let mut other_tab_edit_paths: HashSet<&str> = HashSet::new();
+                    if let PaneTarget::Remote(remote) = &tab.target {
+                        let edit_sessions = &cx.resources().edit_sessions;
+                        if edit_sessions.sessions().next().is_some() {
+                            let connection_key = remote.connection_key.as_deref();
+                            let mut active_by_io: std::collections::HashMap<&str, TabId> =
+                                std::collections::HashMap::new();
+                            let mut active_by_remote: std::collections::HashMap<&str, TabId> =
+                                std::collections::HashMap::new();
+                            for session in edit_sessions.sessions() {
+                                if session.tab_id == tab_id && session.local_modified {
+                                    dirty_edit_paths.insert(session.remote_path.as_str());
+                                    dirty_edit_paths.insert(session.io_path.as_str());
+                                }
+                                if connection_key.is_some_and(|key| &session.connection_key == key)
+                                {
+                                    active_by_io.insert(session.io_path.as_str(), session.tab_id);
+                                    active_by_remote
+                                        .insert(session.remote_path.as_str(), session.tab_id);
+                                }
+                            }
+                            for (path, owner_tab_id) in active_by_remote {
+                                if !active_by_io.contains_key(path)
+                                    && owner_tab_id != tab_id
+                                    && workspace_view.is_tab_alive_anywhere(owner_tab_id, cx)
+                                {
+                                    other_tab_edit_paths.insert(path);
+                                }
+                            }
+                            for (path, owner_tab_id) in active_by_io {
+                                if owner_tab_id != tab_id
+                                    && workspace_view.is_tab_alive_anywhere(owner_tab_id, cx)
+                                {
+                                    other_tab_edit_paths.insert(path);
+                                }
+                            }
+                        }
+                    }
+
                     visible_range
                         .enumerate()
                         .filter_map(|(offset, visible_index)| {
@@ -1960,50 +1997,31 @@ impl crate::workspace::Workspace {
                             } else {
                                 *real_indices.get(offset)?
                             };
-                            let (model, drag_item) = match &tab.target {
+                            let (model, drag_item, is_selected) = match &tab.target {
                                 PaneTarget::Empty => return None,
                                 PaneTarget::Local(local) => {
                                     let entry = local.entries.get(real_index)?;
+                                    let is_selected = selected_set.contains(entry.path.as_str());
                                     (
                                         FileRowModel {
                                             name: entry.name.clone().into(),
                                             kind: entry.kind,
                                             is_hidden: entry.is_hidden
                                                 || entry.name.starts_with('.'),
-                                            selected: selected_set.contains(entry.path.as_str()),
+                                            selected: is_selected,
                                             size_label: format_size_label(entry.kind, entry.size),
                                             modified_label: format_timestamp(entry.modified_at),
                                         },
                                         EntryPath::Local(entry.path.clone()),
+                                        is_selected,
                                     )
                                 }
                                 PaneTarget::Remote(remote) => {
                                     let entry = remote.pane.entries.get(real_index)?;
-                                    let is_dirty =
-                                        cx.resources().edit_sessions.sessions().any(|session| {
-                                            session.tab_id == tab_id
-                                                && (session.remote_path == entry.path
-                                                    || session.io_path == entry.path)
-                                                && session.local_modified
-                                        });
+                                    let is_selected = selected_set.contains(entry.path.as_str());
+                                    let is_dirty = dirty_edit_paths.contains(entry.path.as_str());
                                     let is_editing_in_other_tab = !is_dirty
-                                        && remote.connection_key.as_deref().is_some_and(
-                                            |connection_key| {
-                                                cx.resources()
-                                                    .edit_sessions
-                                                    .find_active_for_connection_remote_path(
-                                                        connection_key,
-                                                        &entry.path,
-                                                    )
-                                                    .is_some_and(|session| {
-                                                        session.tab_id != tab_id
-                                                            && workspace_view.is_tab_alive_anywhere(
-                                                                session.tab_id,
-                                                                cx,
-                                                            )
-                                                    })
-                                            },
-                                        );
+                                        && other_tab_edit_paths.contains(entry.path.as_str());
                                     let display_name = if is_dirty {
                                         format!("● {}", entry.name)
                                     } else if is_editing_in_other_tab {
@@ -2016,11 +2034,12 @@ impl crate::workspace::Workspace {
                                             name: display_name.into(),
                                             kind: entry.kind,
                                             is_hidden: entry.name.starts_with('.'),
-                                            selected: selected_set.contains(entry.path.as_str()),
+                                            selected: is_selected,
                                             size_label: format_size_label(entry.kind, entry.size),
                                             modified_label: format_timestamp(entry.modified_at),
                                         },
                                         EntryPath::Remote(entry.path.clone()),
+                                        is_selected,
                                     )
                                 }
                             };
@@ -2062,12 +2081,13 @@ impl crate::workspace::Workspace {
                                             tab_id,
                                             slot,
                                             source_side,
-                                            drag_item.clone(),
-                                            selected_paths,
+                                            drag_item,
+                                            is_selected,
+                                            selected_paths.len(),
                                         ),
                                         |value: &DragPayload, _position, _window, cx| {
-                                            let label = if value.paths.len() > 1 {
-                                                format!("{} items", value.paths.len())
+                                            let label = if value.item_count > 1 {
+                                                format!("{} items", value.item_count)
                                             } else {
                                                 match &value.path {
                                                     EntryPath::Local(path) => {
@@ -2183,9 +2203,10 @@ impl crate::workspace::Workspace {
                 };
                 let source_tab_id = source_tab.id;
                 let target_tab_id = target_tab.id;
+                let selection = &source_tab.selection.selected_paths;
                 match (source_tab.fs_side(), target_tab.fs_side()) {
                     (Some(FsSide::Local), Some(FsSide::Remote)) => {
-                        let sources = payload.local_sources();
+                        let sources = payload.local_sources(selection);
                         if !sources.is_empty() {
                             workspace.begin_upload_between(
                                 source_tab_id,
@@ -2196,7 +2217,7 @@ impl crate::workspace::Workspace {
                         }
                     }
                     (Some(FsSide::Remote), Some(FsSide::Local)) => {
-                        let sources = payload.remote_sources();
+                        let sources = payload.remote_sources(selection);
                         if !sources.is_empty() {
                             workspace.begin_download_between(
                                 source_tab_id,
@@ -2207,7 +2228,7 @@ impl crate::workspace::Workspace {
                         }
                     }
                     (Some(FsSide::Local), Some(FsSide::Local)) => {
-                        let sources = payload.local_sources();
+                        let sources = payload.local_sources(selection);
                         if !sources.is_empty() {
                             workspace.begin_local_copy_between(
                                 source_tab_id,
@@ -2218,7 +2239,7 @@ impl crate::workspace::Workspace {
                         }
                     }
                     (Some(FsSide::Remote), Some(FsSide::Remote)) => {
-                        let sources = payload.remote_sources();
+                        let sources = payload.remote_sources(selection);
                         if !sources.is_empty() {
                             workspace.begin_remote_transfer_between(
                                 source_tab_id,

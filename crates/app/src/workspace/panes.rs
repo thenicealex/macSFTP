@@ -15,10 +15,11 @@ use tracing::warn;
 use crate::resources::ActiveResources;
 use crate::workspace::helpers::connected_transfer_session;
 use crate::workspace::visible_entries::{
-    QueryMatcher, VisibleCounts, count_visible_local, count_visible_remote, first_prefix_match,
-    is_dotfile, is_local_hidden, real_local_index_at, real_remote_index_at, visible_counts_local,
-    visible_counts_remote, visible_local_indices, visible_local_indices_window,
-    visible_remote_indices, visible_remote_indices_window,
+    QueryMatcher, VisibleCounts, count_visible_local, count_visible_remote,
+    entry_signature_local, entry_signature_remote, first_prefix_match, is_dotfile, is_local_hidden,
+    real_local_index_at, real_remote_index_at, visible_counts_local, visible_counts_remote,
+    visible_local_indices, visible_local_indices_window, visible_remote_indices,
+    visible_remote_indices_window,
 };
 use crate::workspace::*;
 
@@ -105,6 +106,54 @@ impl crate::workspace::Workspace {
         }
     }
 
+    /// Clear the cached visible counts and index projection for `slot`.
+    pub(crate) fn invalidate_visible_cache(&self, slot: PaneSlot) {
+        self.pane_ui(slot).projection_cache.borrow_mut().invalidate();
+    }
+
+    fn projection_cache_key(&self, tab: &PaneTabState, query: &str) -> Option<view_state::ProjectionCacheKey> {
+        let (entries_ptr, entries_len, first_sig, mid_sig, last_sig) = match &tab.target {
+            PaneTarget::Empty => return None,
+            PaneTarget::Local(local) => {
+                let len = local.entries.len();
+                if len <= view_state::PROJECTION_CACHE_MIN_ENTRIES {
+                    return None;
+                }
+                (
+                    local.entries.as_ptr() as usize,
+                    len,
+                    entry_signature_local(&local.entries[0]),
+                    entry_signature_local(&local.entries[len / 2]),
+                    entry_signature_local(&local.entries[len - 1]),
+                )
+            }
+            PaneTarget::Remote(remote) => {
+                let len = remote.pane.entries.len();
+                if len <= view_state::PROJECTION_CACHE_MIN_ENTRIES {
+                    return None;
+                }
+                (
+                    remote.pane.entries.as_ptr() as usize,
+                    len,
+                    entry_signature_remote(&remote.pane.entries[0]),
+                    entry_signature_remote(&remote.pane.entries[len / 2]),
+                    entry_signature_remote(&remote.pane.entries[len - 1]),
+                )
+            }
+        };
+        Some(view_state::ProjectionCacheKey {
+            tab_id: tab.id,
+            entries_ptr,
+            entries_len,
+            first_sig,
+            mid_sig,
+            last_sig,
+            show_hidden: tab.show_hidden,
+            query: query.to_string(),
+            sort: tab.sort.clone(),
+        })
+    }
+
     /// Both per-frame list counts from a single pass over the listing.
     /// `render_pane` uses this instead of calling `entry_count()` and
     /// `count_after_hidden()` separately (two full scans).
@@ -114,13 +163,38 @@ impl crate::workspace::Workspace {
         };
         let show_hidden = tab.show_hidden;
         let query = self.filter_query(slot);
-        match &tab.target {
+        if show_hidden && query.is_empty() {
+            let len = match &tab.target {
+                PaneTarget::Empty => 0,
+                PaneTarget::Local(local) => local.entries.len(),
+                PaneTarget::Remote(remote) => remote.pane.entries.len(),
+            };
+            return VisibleCounts {
+                with_query: len,
+                after_hidden: len,
+            };
+        }
+        let cache_key = self.projection_cache_key(tab, query);
+        if let Some(key) = cache_key.as_ref() {
+            let cache = self.pane_ui(slot).projection_cache.borrow();
+            if cache.key.as_ref() == Some(key) {
+                return cache.counts;
+            }
+        }
+        let counts = match &tab.target {
             PaneTarget::Empty => VisibleCounts::default(),
             PaneTarget::Local(local) => visible_counts_local(&local.entries, show_hidden, query),
             PaneTarget::Remote(remote) => {
                 visible_counts_remote(&remote.pane.entries, show_hidden, query)
             }
+        };
+        if let Some(key) = cache_key {
+            let mut cache = self.pane_ui(slot).projection_cache.borrow_mut();
+            cache.key = Some(key);
+            cache.counts = counts;
+            cache.visible_indices = None;
         }
+        counts
     }
 
     /// Real indices for just the rows `uniform_list` is about to paint.
@@ -136,6 +210,45 @@ impl crate::workspace::Workspace {
         };
         let show_hidden = tab.show_hidden;
         let query = self.filter_query(slot);
+        if let Some(key) = self.projection_cache_key(tab, query) {
+            if let Some(indices) = {
+                let cache = self.pane_ui(slot).projection_cache.borrow();
+                if cache.key.as_ref() == Some(&key) {
+                    cache.visible_indices.as_ref().map(|all| {
+                        let start = window.start.min(all.len());
+                        let end = window.end.min(all.len());
+                        all[start..end].to_vec()
+                    })
+                } else {
+                    None
+                }
+            } {
+                return indices;
+            }
+            let cache_matches = {
+                let cache = self.pane_ui(slot).projection_cache.borrow();
+                cache.key.as_ref() == Some(&key)
+            };
+            if cache_matches {
+                let all = match &tab.target {
+                    PaneTarget::Empty => Vec::new(),
+                    PaneTarget::Local(local) => {
+                        visible_local_indices(&local.entries, show_hidden, query)
+                    }
+                    PaneTarget::Remote(remote) => {
+                        visible_remote_indices(&remote.pane.entries, show_hidden, query)
+                    }
+                };
+                let start = window.start.min(all.len());
+                let end = window.end.min(all.len());
+                let slice = all[start..end].to_vec();
+                let mut cache = self.pane_ui(slot).projection_cache.borrow_mut();
+                if cache.key.as_ref() == Some(&key) {
+                    cache.visible_indices = Some(all);
+                }
+                return slice;
+            }
+        }
         match &tab.target {
             PaneTarget::Empty => Vec::new(),
             PaneTarget::Local(local) => {
@@ -599,6 +712,7 @@ impl crate::workspace::Workspace {
     pub(crate) fn toggle_hidden_files_for(&mut self, slot: PaneSlot, cx: &mut Context<Self>) {
         if let Some(tab) = self.active_tab_mut(slot) {
             tab.show_hidden = !tab.show_hidden;
+            self.invalidate_visible_cache(slot);
             cx.notify();
         }
     }
@@ -703,13 +817,9 @@ impl crate::workspace::Workspace {
                 match result {
                     Ok(mut entries) => {
                         macsftp_core::sort_entries(&mut entries, &sort);
-                        let valid_paths: std::collections::HashSet<LocalPath> =
-                            entries.iter().map(|entry| entry.path.clone()).collect();
-                        if let Some(local) = tab.local_mut() {
-                            local.entries = entries;
-                            local.error = None;
-                        }
-                        if preserve_view {
+                        if preserve_view && !tab.selection.selected_paths.is_empty() {
+                            let valid_paths: std::collections::HashSet<&LocalPath> =
+                                entries.iter().map(|entry| &entry.path).collect();
                             tab.selection
                                 .selected_paths
                                 .retain(|selected| match selected {
@@ -718,6 +828,10 @@ impl crate::workspace::Workspace {
                                     }
                                     EntryPath::Remote(_) => false,
                                 });
+                        }
+                        if let Some(local) = tab.local_mut() {
+                            local.entries = entries;
+                            local.error = None;
                         }
                         if is_active
                             && !preserve_view
@@ -749,10 +863,11 @@ impl crate::workspace::Workspace {
                         );
                     }
                 }
-                if let Some(slot) = active_slot
-                    && !preserve_view
-                {
-                    workspace.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
+                if let Some(slot) = active_slot {
+                    workspace.invalidate_visible_cache(slot);
+                    if !preserve_view {
+                        workspace.pane_ui_mut(slot).scroll = UniformListScrollHandle::new();
+                    }
                 }
                 if !preserve_view {
                     workspace.apply_pending_reveal(tab_id, cx);
@@ -786,6 +901,7 @@ impl crate::workspace::Workspace {
                 macsftp_core::sort_entries(&mut remote.pane.entries, &sort)
             }
         }
+        self.invalidate_visible_cache(slot);
         cx.notify();
     }
 

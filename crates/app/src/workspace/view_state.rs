@@ -143,6 +143,46 @@ impl TypeSelect {
     }
 }
 
+/// Minimum entry count before [`VisibleProjectionCache`] caches counts and
+/// filtered index vectors. Smaller listings compute directly in microseconds.
+pub(crate) const PROJECTION_CACHE_MIN_ENTRIES: usize = 256;
+
+/// Key identifying the listing snapshot and projection inputs stored in
+/// [`VisibleProjectionCache`].
+///
+/// Checking `entries_ptr`, `entries_len`, and first/mid/last entry signatures
+/// guards against replacements or mutations outside `panes.rs` (for example,
+/// `RemoteDirLoaded` in `event_handling.rs`) without requiring external
+/// revision bumps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectionCacheKey {
+    pub(crate) tab_id: macsftp_core::TabId,
+    pub(crate) entries_ptr: usize,
+    pub(crate) entries_len: usize,
+    pub(crate) first_sig: u64,
+    pub(crate) mid_sig: u64,
+    pub(crate) last_sig: u64,
+    pub(crate) show_hidden: bool,
+    pub(crate) query: String,
+    pub(crate) sort: macsftp_core::FileSort,
+}
+
+/// Per-pane cached visible counts and filtered index projection, wrapped in
+/// `RefCell` on [`PaneUi`] so `&self` render paths can reuse work across frames.
+#[derive(Debug, Default)]
+pub(crate) struct VisibleProjectionCache {
+    pub(crate) key: Option<ProjectionCacheKey>,
+    pub(crate) counts: crate::workspace::visible_entries::VisibleCounts,
+    pub(crate) visible_indices: Option<Vec<usize>>,
+}
+
+impl VisibleProjectionCache {
+    pub(crate) fn invalidate(&mut self) {
+        self.key = None;
+        self.visible_indices = None;
+    }
+}
+
 /// Filter, type-select, scrolling, and selection-anchor state for one pane slot.
 #[derive(Default)]
 pub(crate) struct PaneUi {
@@ -153,6 +193,7 @@ pub(crate) struct PaneUi {
     pub(crate) empty_scroll: gpui_kit::ScrollHandle,
     pub(crate) empty_scrollbar: ScrollbarState,
     pub(crate) selection_anchor: Option<macsftp_core::EntryPath>,
+    pub(crate) projection_cache: std::cell::RefCell<VisibleProjectionCache>,
 }
 
 impl PaneUi {
@@ -165,6 +206,7 @@ impl PaneUi {
             empty_scroll: gpui_kit::ScrollHandle::new(),
             empty_scrollbar: ScrollbarState::new(),
             selection_anchor: None,
+            projection_cache: std::cell::RefCell::new(VisibleProjectionCache::default()),
         }
     }
 }

@@ -103,10 +103,10 @@ impl crate::workspace::Workspace {
         let mut pausable_total = 0usize;
         let mut has_retryable_failed = false;
 
-        let visible_jobs = cx.transfers().visible_jobs();
-        let total_visible_jobs = visible_jobs.len();
+        let mut total_visible_jobs = 0usize;
 
-        for job in visible_jobs {
+        cx.transfers().for_each_visible_job(|job| {
+            total_visible_jobs += 1;
             match &job.state {
                 TransferState::Running {
                     bytes_done,
@@ -163,7 +163,7 @@ impl crate::workspace::Workspace {
                     }
                 }
             }
-        }
+        });
 
         let now = std::time::Instant::now();
         let agg = cx.rates().aggregate(&running, now);
@@ -845,23 +845,9 @@ impl crate::workspace::Workspace {
 
         let selected_count = self.focused_selection_count();
 
-        let jobs = cx.transfers().visible_jobs();
-        let active_count = jobs
-            .iter()
-            .filter(|job| {
-                matches!(
-                    job.state,
-                    TransferState::Running { .. }
-                        | TransferState::Planning
-                        | TransferState::Cancelling
-                        | TransferState::WaitingForConflictDecision { .. }
-                )
-            })
-            .count();
-        let failed_count = jobs
-            .iter()
-            .filter(|job| matches!(job.state, TransferState::Failed { .. }))
-            .count();
+        let summary = cx.transfers().summary_counts();
+        let active_count = summary.active;
+        let failed_count = summary.failed;
         let selected_edit = self.selected_edit_session(cx);
         let sibling_editing = selected_edit.is_none() && self.selected_sibling_edit_session(cx);
 

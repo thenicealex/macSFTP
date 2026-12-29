@@ -1333,6 +1333,30 @@ fn plan_has_child(plan: &TransferPlan, transfer_id: TransferId) -> bool {
     plan.child_jobs.contains(&transfer_id)
 }
 
+/// Minimum child-job count before a clean completed plan is compacted down to
+/// its root summary job. Keeping smaller plans expanded preserves per-file
+/// inspection and existing small-plan tests.
+pub const COMPACT_PLAN_CHILD_THRESHOLD: usize = 64;
+
+/// Zero-allocation summary counts across visible transfer jobs for the drawer
+/// header, status bar, and window chrome pill.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransferSummaryCounts {
+    /// `Running | Planning | Cancelling | WaitingForConflictDecision`.
+    pub active: usize,
+    /// `Paused`.
+    pub paused: usize,
+    /// `Queued`.
+    pub queued: usize,
+    /// `Completed | Skipped`.
+    pub completed: usize,
+    /// `Failed`.
+    pub failed: usize,
+    pub has_retryable_failed: bool,
+    /// `Running | Planning | Queued`.
+    pub pausable: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TransferStore {
     pub plans: Vec<TransferPlan>,
@@ -2261,20 +2285,80 @@ impl TransferStore {
         } else {
             (TransferPlanState::Completed, TransferState::Completed)
         };
+        let completed = plan_state == TransferPlanState::Completed;
         self.plans[plan_index].state = plan_state;
         if let Some(root_index) = self.find_job_index(root_job_id) {
             self.jobs[root_index].state = root_state;
+        }
+        if completed {
+            self.compact_completed_plan(plan_id);
         }
         self.just_finished_plan = Some(plan_id);
         true
     }
 
-    /// Project the jobs that belong in the Transfer Drawer:
-    /// - single-file plans show their root job;
-    /// - multi-file plans show the root job while `Planning` / `Cancelled`
-    ///   (or `Failed` before children reach terminal states), and switch to
-    ///   child jobs once execution begins.
-    pub fn visible_jobs(&self) -> Vec<&TransferJob> {
+    /// Compact a clean completed multi-file plan down to its root summary job.
+    ///
+    /// Only compacts when the plan is `Completed`, has at least
+    /// [`COMPACT_PLAN_CHILD_THRESHOLD`] child jobs, and every child finished as
+    /// `Completed`/`Skipped` with no warnings. The plan retains `planned_count`
+    /// and `total_bytes`, while the root job remains in `self.jobs` marked
+    /// `Completed`.
+    pub fn compact_completed_plan(&mut self, plan_id: TransferPlanId) -> bool {
+        let Some(plan_index) = self.plans.iter().position(|plan| plan.id == plan_id) else {
+            return false;
+        };
+        if self.plans[plan_index].state != TransferPlanState::Completed {
+            return false;
+        }
+        if self.plans[plan_index].child_jobs.len() < COMPACT_PLAN_CHILD_THRESHOLD {
+            return false;
+        }
+        let range = self.child_jobs_slice_range(plan_index);
+        let all_clean = if let Some(range) = &range {
+            self.jobs[range.clone()].iter().all(|job| {
+                matches!(job.state, TransferState::Completed | TransferState::Skipped)
+                    && job.warnings.is_empty()
+            })
+        } else {
+            self.plans[plan_index].child_jobs.iter().all(|child_id| {
+                self.find_job(*child_id).is_some_and(|job| {
+                    matches!(job.state, TransferState::Completed | TransferState::Skipped)
+                        && job.warnings.is_empty()
+                })
+            })
+        };
+        if !all_clean {
+            return false;
+        }
+
+        let root_job_id = self.plans[plan_index].root_job_id;
+        if let Some(range) = range {
+            let root_inside_range = self.jobs[range.clone()]
+                .iter()
+                .any(|job| job.id == root_job_id);
+            if !root_inside_range {
+                self.jobs.drain(range);
+            } else {
+                let matcher = IdMatcher::new(&self.plans[plan_index].child_jobs);
+                self.jobs
+                    .retain(|job| job.id == root_job_id || !matcher.contains(job.id));
+            }
+        } else {
+            let matcher = IdMatcher::new(&self.plans[plan_index].child_jobs);
+            self.jobs
+                .retain(|job| job.id == root_job_id || !matcher.contains(job.id));
+        }
+        self.plans[plan_index].child_jobs.clear();
+        self.plans[plan_index].child_jobs.shrink_to_fit();
+        true
+    }
+
+    /// Iterate the jobs that belong in the Transfer Drawer without allocating
+    /// a `Vec<&TransferJob>` for the result.
+    ///
+    /// Keeps the exact same visibility rules as [`Self::visible_jobs`].
+    pub fn for_each_visible_job<'a>(&'a self, mut visit: impl FnMut(&'a TransferJob)) {
         // One membership structure for the whole projection. The previous
         // implementation built one `IdMatcher` per plan, probed every matcher
         // for every job (O(jobs x plans)), and rebuilt a HashSet per plan on
@@ -2332,7 +2416,10 @@ impl TransferStore {
                 .map(|&plan_idx| self.plans[plan_idx].child_jobs.len())
                 .sum::<usize>();
         if hidden_len == 0 {
-            return self.jobs.iter().collect();
+            for job in &self.jobs {
+                visit(job);
+            }
+            return;
         }
 
         // Materialise the union of hidden roots + hidden children exactly once.
@@ -2346,11 +2433,12 @@ impl TransferStore {
         // root) is cheaper to scan linearly than to hash every job.
         const LINEAR_HIDDEN_LIMIT: usize = 8;
         if hidden_len <= LINEAR_HIDDEN_LIMIT {
-            return self
-                .jobs
-                .iter()
-                .filter(|job| !hidden_ids.contains(&job.id))
-                .collect();
+            for job in &self.jobs {
+                if !hidden_ids.contains(&job.id) {
+                    visit(job);
+                }
+            }
+            return;
         }
 
         // Otherwise build ONE membership structure: an O(1) range check when
@@ -2365,10 +2453,54 @@ impl TransferStore {
             _ => IdMatcher::Set(hidden_ids.iter().copied().collect()),
         };
 
-        self.jobs
-            .iter()
-            .filter(|job| !hidden.contains(job.id))
-            .collect()
+        for job in &self.jobs {
+            if !hidden.contains(job.id) {
+                visit(job);
+            }
+        }
+    }
+
+    /// Project the jobs that belong in the Transfer Drawer:
+    /// - single-file plans show their root job;
+    /// - multi-file plans show the root job while `Planning` / `Cancelled`
+    ///   (or `Failed` before children reach terminal states), and switch to
+    ///   child jobs once execution begins.
+    pub fn visible_jobs(&self) -> Vec<&TransferJob> {
+        let mut jobs = Vec::new();
+        self.for_each_visible_job(|job| jobs.push(job));
+        jobs
+    }
+
+    /// Compute drawer/chrome summary counts across visible jobs without
+    /// allocating a `Vec<&TransferJob>`.
+    pub fn summary_counts(&self) -> TransferSummaryCounts {
+        let mut counts = TransferSummaryCounts::default();
+        self.for_each_visible_job(|job| match &job.state {
+            TransferState::Running { .. } | TransferState::Planning => {
+                counts.active += 1;
+                counts.pausable += 1;
+            }
+            TransferState::Cancelling | TransferState::WaitingForConflictDecision { .. } => {
+                counts.active += 1;
+            }
+            TransferState::Paused { .. } => {
+                counts.paused += 1;
+            }
+            TransferState::Queued => {
+                counts.queued += 1;
+                counts.pausable += 1;
+            }
+            TransferState::Completed | TransferState::Skipped => {
+                counts.completed += 1;
+            }
+            TransferState::Failed { .. } => {
+                counts.failed += 1;
+                if job.is_retryable() {
+                    counts.has_retryable_failed = true;
+                }
+            }
+        });
+        counts
     }
 
     pub fn cancellable_visible_job_ids(&self) -> Vec<TransferId> {
@@ -9063,5 +9195,312 @@ mod tests {
         // A duplicate PlanCompleted on an already-completed empty plan is a no-op.
         assert!(!store.apply_event(&TransferEvent::PlanCompleted { plan_id }, now));
         assert_eq!(store.just_finished_plan, None);
+    }
+
+    #[test]
+    fn summary_counts_match_visible_jobs_across_mixed_states() {
+        use super::{ErrorCode, TransferSummaryCounts, UserFacingError};
+
+        let now = Timestamp::from_secs_since_epoch(1);
+        let mut store = TransferStore::default();
+        let err = UserFacingError::new(ErrorCode::Unknown, "fail", "detail");
+        let states = [
+            TransferState::Planning,
+            TransferState::Running {
+                bytes_done: 10,
+                bytes_total: Some(100),
+                started_at: now,
+            },
+            TransferState::Cancelling,
+            TransferState::WaitingForConflictDecision {
+                plan_id: TransferPlanId(1),
+                request_id: ConflictRequestId(1),
+            },
+            TransferState::Paused {
+                bytes_done: 5,
+                bytes_total: Some(100),
+            },
+            TransferState::Queued,
+            TransferState::Completed,
+            TransferState::Skipped,
+            TransferState::Failed {
+                retryable: false,
+                error: err.clone(),
+            },
+            TransferState::Failed {
+                retryable: true,
+                error: err,
+            },
+        ];
+
+        for (index, state) in states.into_iter().enumerate() {
+            let id = TransferId(index as u64 + 1);
+            store.jobs.push(TransferJob {
+                id,
+                direction: TransferDirection::Upload,
+                source: TransferEndpoint::Local(LocalPath::new(format!("/tmp/s{index}"))),
+                destination: TransferEndpoint::Remote(RemotePath::new(format!("/srv/d{index}"))),
+                state,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::Ask,
+                warnings: Vec::new(),
+                created_at: now,
+            });
+        }
+
+        // Add a multi-file plan whose root must be hidden once execution starts.
+        let plan_id = TransferPlanId(99);
+        let root_id = TransferId(100);
+        let child_id = TransferId(101);
+        store.plans.push(TransferPlan {
+            id: plan_id,
+            root_job_id: root_id,
+            remote_connection_key: None,
+            source_root: TransferEndpoint::Local(LocalPath::new("/tmp/dir")),
+            destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/dir")),
+            state: TransferPlanState::Queued,
+            planned_count: 1,
+            total_bytes: Some(10),
+            child_jobs: vec![child_id],
+            conflict_policy: ConflictPolicy::Ask,
+        });
+        for (id, state) in [
+            (root_id, TransferState::Planning),
+            (child_id, TransferState::Queued),
+        ] {
+            store.jobs.push(TransferJob {
+                id,
+                direction: TransferDirection::Upload,
+                source: TransferEndpoint::Local(LocalPath::new(format!("/tmp/p{}", id.0))),
+                destination: TransferEndpoint::Remote(RemotePath::new(format!("/srv/p{}", id.0))),
+                state,
+                metadata_policy: MetadataPolicy::default(),
+                conflict_policy: ConflictPolicy::Ask,
+                warnings: Vec::new(),
+                created_at: now,
+            });
+        }
+
+        let summary = store.summary_counts();
+        let visible = store.visible_jobs();
+        let expected_active = visible
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.state,
+                    TransferState::Running { .. }
+                        | TransferState::Planning
+                        | TransferState::Cancelling
+                        | TransferState::WaitingForConflictDecision { .. }
+                )
+            })
+            .count();
+        let expected_paused = visible
+            .iter()
+            .filter(|j| matches!(j.state, TransferState::Paused { .. }))
+            .count();
+        let expected_queued = visible
+            .iter()
+            .filter(|j| matches!(j.state, TransferState::Queued))
+            .count();
+        let expected_completed = visible
+            .iter()
+            .filter(|j| matches!(j.state, TransferState::Completed | TransferState::Skipped))
+            .count();
+        let expected_failed = visible
+            .iter()
+            .filter(|j| matches!(j.state, TransferState::Failed { .. }))
+            .count();
+        let expected_pausable = visible
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.state,
+                    TransferState::Running { .. }
+                        | TransferState::Planning
+                        | TransferState::Queued
+                )
+            })
+            .count();
+        let expected_retryable = visible
+            .iter()
+            .any(|j| matches!(j.state, TransferState::Failed { .. }) && j.is_retryable());
+
+        assert_eq!(
+            summary,
+            TransferSummaryCounts {
+                active: expected_active,
+                paused: expected_paused,
+                queued: expected_queued,
+                completed: expected_completed,
+                failed: expected_failed,
+                has_retryable_failed: expected_retryable,
+                pausable: expected_pausable,
+            }
+        );
+        assert_eq!(summary.active, 4);
+        assert_eq!(summary.paused, 1);
+        assert_eq!(summary.queued, 2);
+        assert_eq!(summary.completed, 2);
+        assert_eq!(summary.failed, 2);
+        assert!(summary.has_retryable_failed);
+        assert_eq!(summary.pausable, 4);
+    }
+
+    fn make_plan_with_children(
+        plan_id: TransferPlanId,
+        base_id: u64,
+        child_count: usize,
+        now: Timestamp,
+    ) -> TransferStore {
+        let mut store = TransferStore::default();
+        let root_id = TransferId(base_id);
+        let root_job = TransferJob {
+            id: root_id,
+            direction: TransferDirection::Upload,
+            source: TransferEndpoint::Local(LocalPath::new("/tmp/dir")),
+            destination: TransferEndpoint::Remote(RemotePath::new("/srv/dir")),
+            state: TransferState::Planning,
+            metadata_policy: MetadataPolicy::default(),
+            conflict_policy: ConflictPolicy::Ask,
+            warnings: Vec::new(),
+            created_at: now,
+        };
+        store.apply_event(
+            &TransferEvent::PlanStarted(Box::new(super::TransferPlanSnapshot {
+                plan: TransferPlan {
+                    id: plan_id,
+                    root_job_id: root_id,
+                    remote_connection_key: None,
+                    source_root: root_job.source.clone(),
+                    destination_root: root_job.destination.clone(),
+                    state: TransferPlanState::Planning,
+                    planned_count: 0,
+                    total_bytes: Some(0),
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::Ask,
+                },
+                root_job: root_job.clone(),
+            })),
+            now,
+        );
+        let batch: Vec<_> = (1..=child_count as u64)
+            .map(|offset| TransferJob {
+                id: TransferId(base_id + offset),
+                state: TransferState::Queued,
+                ..root_job.clone()
+            })
+            .collect();
+        store.apply_event(
+            &TransferEvent::PlanProgress(super::TransferPlanProgress {
+                plan_id,
+                child_jobs: batch,
+                planned_count: child_count,
+                total_bytes: Some(child_count as u64 * 1024),
+            }),
+            now,
+        );
+        store.apply_event(&TransferEvent::PlanCompleted { plan_id }, now);
+        store
+    }
+
+    #[test]
+    fn compact_completed_plan_compacts_large_clean_plan_and_keeps_summary() {
+        let now = Timestamp::from_secs_since_epoch(1);
+        let plan_id = TransferPlanId(1);
+        let mut store = make_plan_with_children(plan_id, 1, 100, now);
+
+        for id in 2..=101 {
+            store.apply_event(
+                &TransferEvent::Completed {
+                    transfer_id: TransferId(id),
+                },
+                now,
+            );
+        }
+
+        let plan = store.find_plan(plan_id).expect("plan must remain");
+        assert_eq!(plan.state, TransferPlanState::Completed);
+        assert_eq!(plan.planned_count, 100);
+        assert_eq!(plan.total_bytes, Some(100 * 1024));
+        assert!(plan.child_jobs.is_empty(), "clean 100-child plan compacts");
+        assert_eq!(store.jobs.len(), 1, "only root summary job remains");
+        assert_eq!(store.jobs[0].id, TransferId(1));
+        assert_eq!(store.jobs[0].state, TransferState::Completed);
+        assert!(!store.compact_completed_plan(plan_id));
+    }
+
+    #[test]
+    fn compact_completed_plan_skips_small_warned_or_failed_plans() {
+        use super::{ErrorCode, TransferFailure, TransferWarning, UserFacingError};
+
+        let now = Timestamp::from_secs_since_epoch(1);
+
+        // 1. Small plan (< COMPACT_PLAN_CHILD_THRESHOLD) stays expanded.
+        let small_id = TransferPlanId(2);
+        let mut small = make_plan_with_children(small_id, 1, 10, now);
+        for id in 2..=11 {
+            small.apply_event(
+                &TransferEvent::Completed {
+                    transfer_id: TransferId(id),
+                },
+                now,
+            );
+        }
+        assert_eq!(small.plans[0].child_jobs.len(), 10);
+        assert_eq!(small.jobs.len(), 11);
+        assert!(!small.compact_completed_plan(small_id));
+
+        // 2. Large plan with a warning on a child stays expanded.
+        let warned_id = TransferPlanId(3);
+        let mut warned = make_plan_with_children(warned_id, 1, 80, now);
+        warned
+            .find_job_mut(TransferId(42))
+            .expect("child 42 exists")
+            .warnings
+            .push(TransferWarning::new(
+                TransferId(42),
+                ErrorCode::Unknown,
+                "chmod denied",
+            ));
+        for id in 2..=81 {
+            warned.apply_event(
+                &TransferEvent::Completed {
+                    transfer_id: TransferId(id),
+                },
+                now,
+            );
+        }
+        assert_eq!(warned.plans[0].child_jobs.len(), 80);
+        assert_eq!(warned.jobs.len(), 81);
+        assert!(!warned.compact_completed_plan(warned_id));
+
+        // 3. Large plan with a failed child stays expanded.
+        let failed_id = TransferPlanId(4);
+        let mut failed = make_plan_with_children(failed_id, 1, 80, now);
+        failed.apply_event(
+            &TransferEvent::Failed(TransferFailure {
+                transfer_id: TransferId(50),
+                error: UserFacingError::new(ErrorCode::Unknown, "boom", "detail"),
+            }),
+            now,
+        );
+        for id in 2..=81 {
+            if id != 50 {
+                failed.apply_event(
+                    &TransferEvent::Completed {
+                        transfer_id: TransferId(id),
+                    },
+                    now,
+                );
+            }
+        }
+        assert!(matches!(
+            failed.plans[0].state,
+            TransferPlanState::Failed { .. }
+        ));
+        assert_eq!(failed.plans[0].child_jobs.len(), 80);
+        assert_eq!(failed.jobs.len(), 81);
+        assert!(!failed.compact_completed_plan(failed_id));
     }
 }
