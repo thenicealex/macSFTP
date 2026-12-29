@@ -73,7 +73,7 @@ pub struct RemoteSessionActor {
     shared_connection: std::sync::Arc<crate::pool::SharedConnection>,
     // Declared before `_browsing_guard` so the SFTP session channel drops
     // before the browsing channel count is decremented.
-    sftp: russh_sftp::client::SftpSession,
+    sftp: Arc<russh_sftp::client::SftpSession>,
     _browsing_guard: crate::pool::BrowsingChannelGuard,
     event_tx: flume::Sender<AppEvent>,
 }
@@ -153,7 +153,7 @@ impl RemoteSessionActor {
             session_id,
             session_epoch,
             shared_connection,
-            sftp,
+            sftp: Arc::new(sftp),
             _browsing_guard: browsing_guard,
             event_tx,
         }
@@ -569,7 +569,7 @@ fn read_directory_error(error: &SftpError) -> UserFacingError {
 }
 
 async fn execute_remote_fs_op(
-    sftp: &SftpSession,
+    sftp: &Arc<SftpSession>,
     op: &FsOp,
     cancel: &CancellationToken,
     connection_lost: &CancellationToken,
@@ -704,71 +704,148 @@ async fn set_remote_permissions_single(
 }
 
 /// Iterative recursive chmod on a remote directory. Skips symbolic links so
-/// permission updates never escape the directory tree, and applies directory
+/// permission updates never escape the directory tree, uses `entry.file_type()`
+/// from `read_dir` instead of re-calling `symlink_metadata` per child, applies
+/// file permissions concurrently in bounded batches, and applies directory
 /// permissions in post-order so tightening directory bits does not block
 /// reading its own descendants.
 async fn set_remote_permissions_recursive(
-    sftp: &SftpSession,
+    sftp: &Arc<SftpSession>,
     root: &RemotePath,
     bits: u32,
     cancel: &CancellationToken,
     connection_lost: &CancellationToken,
 ) -> Result<(), UserFacingError> {
+    const MAX_CONCURRENT_CHMOD: usize = 16;
+
     validate_remote_chmod_path(root)?;
+    let cancelled_error = || {
+        UserFacingError::new(
+            ErrorCode::Cancelled,
+            "Permissions update cancelled.",
+            "The connection closed before permissions finished updating.",
+        )
+    };
+    if cancel.is_cancelled() || connection_lost.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let root_meta = sftp
+        .symlink_metadata(root.as_str())
+        .await
+        .map_err(|error| remote_fs_error("Permissions couldn’t be updated.", &error))?;
+    match root_meta.file_type() {
+        SftpFileType::Symlink => return Ok(()),
+        SftpFileType::Dir => {}
+        _ => return set_remote_permissions_single(sftp, root, bits).await,
+    }
+
     let mut stack = vec![root.clone()];
     let mut post_order_dirs = Vec::new();
+    let mut in_flight: tokio::task::JoinSet<Result<(), UserFacingError>> =
+        tokio::task::JoinSet::new();
 
     while let Some(current) = stack.pop() {
         if cancel.is_cancelled() || connection_lost.is_cancelled() {
-            return Err(UserFacingError::new(
-                ErrorCode::Cancelled,
-                "Permissions update cancelled.",
-                "The connection closed before permissions finished updating.",
-            ));
+            in_flight.abort_all();
+            return Err(cancelled_error());
         }
-        let meta = sftp
-            .symlink_metadata(current.as_str())
+        let read_dir = sftp
+            .read_dir(current.as_str())
             .await
-            .map_err(|error| remote_fs_error("Permissions couldn’t be updated.", &error))?;
-        match meta.file_type() {
-            SftpFileType::Symlink => continue,
-            SftpFileType::Dir => {
-                let read_dir = sftp
-                    .read_dir(current.as_str())
-                    .await
-                    .map_err(|error| remote_fs_error("Folder Couldn’t Be Read", &error))?;
-                for entry in read_dir {
-                    let name = entry.file_name();
-                    if name == "." || name == ".." {
-                        continue;
-                    }
-                    if entry.file_type() == SftpFileType::Symlink {
-                        continue;
-                    }
+            .map_err(|error| remote_fs_error("Folder Couldn’t Be Read", &error))?;
+        for entry in read_dir {
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            match entry.file_type() {
+                SftpFileType::Symlink => continue,
+                SftpFileType::Dir => {
                     stack.push(current.join(&name));
                 }
-                post_order_dirs.push(current);
+                _ => {
+                    while in_flight.len() >= MAX_CONCURRENT_CHMOD {
+                        let next = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                in_flight.abort_all();
+                                return Err(cancelled_error());
+                            }
+                            _ = connection_lost.cancelled() => {
+                                in_flight.abort_all();
+                                return Err(cancelled_error());
+                            }
+                            res = in_flight.join_next() => res,
+                        };
+                        match next {
+                            Some(Ok(Ok(()))) => {}
+                            Some(Ok(Err(error))) => {
+                                in_flight.abort_all();
+                                return Err(error);
+                            }
+                            Some(Err(join_error)) => {
+                                in_flight.abort_all();
+                                warn!(error = %join_error, "remote chmod worker task failed");
+                                return Err(UserFacingError::new(
+                                    ErrorCode::Unknown,
+                                    "Permissions couldn’t be updated.",
+                                    "A permission update worker stopped unexpectedly.",
+                                ));
+                            }
+                            None => break,
+                        }
+                    }
+                    let child = current.join(&name);
+                    let sftp_clone = Arc::clone(sftp);
+                    in_flight.spawn(async move {
+                        set_remote_permissions_single(&sftp_clone, &child, bits).await
+                    });
+                }
             }
-            _ => {
-                set_remote_permissions_single(sftp, &current, bits).await?;
+        }
+        post_order_dirs.push(current);
+    }
+
+    while let Some(next) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            in_flight.abort_all();
+            return Err(cancelled_error());
+        }
+        _ = connection_lost.cancelled() => {
+            in_flight.abort_all();
+            return Err(cancelled_error());
+        }
+        res = in_flight.join_next() => res,
+    } {
+        match next {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                in_flight.abort_all();
+                return Err(error);
+            }
+            Err(join_error) => {
+                in_flight.abort_all();
+                warn!(error = %join_error, "remote chmod worker task failed");
+                return Err(UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "Permissions couldn’t be updated.",
+                    "A permission update worker stopped unexpectedly.",
+                ));
             }
         }
     }
 
     for dir in post_order_dirs.into_iter().rev() {
         if cancel.is_cancelled() || connection_lost.is_cancelled() {
-            return Err(UserFacingError::new(
-                ErrorCode::Cancelled,
-                "Permissions update cancelled.",
-                "The connection closed before permissions finished updating.",
-            ));
+            return Err(cancelled_error());
         }
         set_remote_permissions_single(sftp, &dir, bits).await?;
     }
     Ok(())
 }
 
-/// Iterative BFS recursive directory search on an independent SFTP channel.
+/// Bounded-concurrency BFS recursive directory search on an independent SFTP channel.
 /// Skips symbolic-link directories so search never loops or escapes the tree.
 async fn run_remote_directory_search(
     sftp: SftpSession,
@@ -779,6 +856,7 @@ async fn run_remote_directory_search(
     connection_lost: CancellationToken,
 ) {
     const BATCH_FLUSH_SIZE: usize = 25;
+    const MAX_CONCURRENT_SEARCH_DIRS: usize = 8;
 
     let raw_root = command.root.as_str();
     if raw_root.is_empty() || raw_root.contains('\0') || raw_root.chars().any(is_bidi_or_control) {
@@ -798,34 +876,79 @@ async fn run_remote_directory_search(
         return;
     }
 
+    let sftp = Arc::new(sftp);
     let mut queue = std::collections::VecDeque::new();
     queue.push_back((command.root.clone(), 0usize));
+    let mut in_flight: tokio::task::JoinSet<_> = tokio::task::JoinSet::new();
     let mut batch: Vec<macsftp_core::RemoteSearchHit> = Vec::with_capacity(BATCH_FLUSH_SIZE);
     let mut scanned_dirs = 0usize;
     let mut skipped_dirs = 0usize;
     let mut matched_count = 0usize;
     let mut truncated = false;
 
-    while let Some((dir_path, depth)) = queue.pop_front() {
+    while !queue.is_empty() || !in_flight.is_empty() {
         if cancel.is_cancelled() || connection_lost.is_cancelled() {
+            in_flight.abort_all();
             return;
         }
-        if matched_count >= command.max_results || scanned_dirs >= command.max_dirs {
+        if matched_count >= command.max_results {
             truncated = true;
+            in_flight.abort_all();
             break;
         }
 
-        let read_result = tokio::select! {
+        while in_flight.len() < MAX_CONCURRENT_SEARCH_DIRS && !queue.is_empty() {
+            if scanned_dirs + in_flight.len() >= command.max_dirs {
+                break;
+            }
+            let Some((dir_path, depth)) = queue.pop_front() else {
+                break;
+            };
+            let sftp_clone = Arc::clone(&sftp);
+            in_flight.spawn(async move {
+                let result = sftp_clone.read_dir(dir_path.as_str()).await;
+                (dir_path, depth, result)
+            });
+        }
+
+        if in_flight.is_empty() {
+            if !queue.is_empty() {
+                truncated = true;
+            }
+            break;
+        }
+
+        let next_result = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return,
-            _ = connection_lost.cancelled() => return,
-            result = sftp.read_dir(dir_path.as_str()) => result,
+            _ = cancel.cancelled() => {
+                in_flight.abort_all();
+                return;
+            }
+            _ = connection_lost.cancelled() => {
+                in_flight.abort_all();
+                return;
+            }
+            res = in_flight.join_next() => res,
+        };
+
+        let Some(join_result) = next_result else {
+            break;
+        };
+
+        let (dir_path, depth, read_result) = match join_result {
+            Ok(payload) => payload,
+            Err(join_error) => {
+                warn!(error = %join_error, "remote search worker task failed");
+                skipped_dirs += 1;
+                continue;
+            }
         };
 
         let entries = match read_result {
             Ok(read_dir) => read_dir,
             Err(error) => {
                 if depth == 0 {
+                    in_flight.abort_all();
                     let _ = event_tx
                         .send_async(AppEvent::RemoteSearchFailed(RemoteScoped::new(
                             scope,
@@ -946,11 +1069,14 @@ fn require_remote_path<'a>(
     })
 }
 
-/// Depth-first recursive delete. Fail-fast on the first SFTP error.
+/// Iterative post-order recursive delete with bounded concurrent file removals.
+/// Fail-fast on the first SFTP error (aborting remaining in-flight deletes).
 async fn remove_remote_dir_recursive(
-    sftp: &SftpSession,
+    sftp: &Arc<SftpSession>,
     path: &RemotePath,
 ) -> Result<(), UserFacingError> {
+    const MAX_CONCURRENT_REMOVES: usize = 16;
+
     let trimmed = path.as_str().trim_matches('/');
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return Err(UserFacingError::new(
@@ -959,27 +1085,85 @@ async fn remove_remote_dir_recursive(
             "The root directory cannot be deleted.",
         ));
     }
-    let read_dir = sftp
-        .read_dir(path.as_str())
-        .await
-        .map_err(|error| remote_fs_error("Folder Couldn’t Be Read", &error))?;
-    for entry in read_dir {
-        let name = entry.file_name();
-        if name == "." || name == ".." {
-            continue;
+
+    let mut stack = vec![path.clone()];
+    let mut post_order_dirs = Vec::new();
+    let mut in_flight: tokio::task::JoinSet<Result<(), UserFacingError>> =
+        tokio::task::JoinSet::new();
+
+    while let Some(current_dir) = stack.pop() {
+        let read_dir = match sftp.read_dir(current_dir.as_str()).await {
+            Ok(read_dir) => read_dir,
+            Err(error) => {
+                in_flight.abort_all();
+                return Err(remote_fs_error("Folder Couldn’t Be Read", &error));
+            }
+        };
+        for entry in read_dir {
+            let name = entry.file_name();
+            if name == "." || name == ".." {
+                continue;
+            }
+            let child = current_dir.join(&name);
+            if entry.file_type() == SftpFileType::Dir {
+                stack.push(child);
+            } else {
+                while in_flight.len() >= MAX_CONCURRENT_REMOVES {
+                    match in_flight.join_next().await {
+                        Some(Ok(Ok(()))) => {}
+                        Some(Ok(Err(error))) => {
+                            in_flight.abort_all();
+                            return Err(error);
+                        }
+                        Some(Err(join_error)) => {
+                            in_flight.abort_all();
+                            warn!(error = %join_error, "remote remove worker task failed");
+                            return Err(UserFacingError::new(
+                                ErrorCode::Unknown,
+                                "The item couldn’t be deleted.",
+                                "A delete worker stopped unexpectedly.",
+                            ));
+                        }
+                        None => break,
+                    }
+                }
+                let sftp_clone = Arc::clone(sftp);
+                in_flight.spawn(async move {
+                    sftp_clone
+                        .remove_file(child.as_str())
+                        .await
+                        .map_err(|error| remote_fs_error("The item couldn’t be deleted.", &error))
+                });
+            }
         }
-        let child = path.join(&name);
-        if entry.file_type() == SftpFileType::Dir {
-            Box::pin(remove_remote_dir_recursive(sftp, &child)).await?;
-        } else {
-            sftp.remove_file(child.as_str())
-                .await
-                .map_err(|error| remote_fs_error("The item couldn’t be deleted.", &error))?;
+        post_order_dirs.push(current_dir);
+    }
+
+    while let Some(next) = in_flight.join_next().await {
+        match next {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                in_flight.abort_all();
+                return Err(error);
+            }
+            Err(join_error) => {
+                in_flight.abort_all();
+                warn!(error = %join_error, "remote remove worker task failed");
+                return Err(UserFacingError::new(
+                    ErrorCode::Unknown,
+                    "The item couldn’t be deleted.",
+                    "A delete worker stopped unexpectedly.",
+                ));
+            }
         }
     }
-    sftp.remove_dir(path.as_str())
-        .await
-        .map_err(|error| remote_fs_error("The folder couldn’t be deleted.", &error))
+
+    for dir in post_order_dirs.into_iter().rev() {
+        sftp.remove_dir(dir.as_str())
+            .await
+            .map_err(|error| remote_fs_error("The folder couldn’t be deleted.", &error))?;
+    }
+    Ok(())
 }
 
 fn remote_fs_error(title: &str, error: &SftpError) -> UserFacingError {
