@@ -30,7 +30,7 @@ test("server-renders the macSFTP showcase", async () => {
   const html = await response.text();
   assert.match(html, /<title>macSFTP — Your files, across the wire<\/title>/i);
   assert.match(html, /A focused SFTP client for macOS/);
-  assert.match(html, /THE WORKSPACE/);
+  assert.match(html, /Interactive macSFTP workspace preview/);
   assert.match(html, /Build from source/);
   assert.match(html, /⇧⌘ P/);
   assert.doesNotMatch(html, /starter|loading skeleton|codex-preview/i);
