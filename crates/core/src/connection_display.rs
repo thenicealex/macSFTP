@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::ConnectionRoute;
@@ -11,15 +12,41 @@ pub fn connection_route_label(route: &ConnectionRoute) -> &'static str {
     }
 }
 
-/// Saved profiles store the host, not the picker that filled it.
-/// Tailscale is inferred from the addresses that picker writes: MagicDNS
-/// `*.ts.net`, CGNAT IPv4 `100.64.0.0/10`, or Tailscale IPv6 `fd7a:115c:a1e0::/48`.
-pub fn host_transport_label(host: &str) -> &'static str {
-    if host_looks_like_tailscale(host) {
-        "Tailscale"
-    } else {
-        "SSH"
+/// Every name and address that reaches a device on the local tailnet.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TailnetHosts(HashSet<String>);
+
+impl TailnetHosts {
+    pub fn insert(&mut self, host: &str) {
+        let host = normalize_host(host);
+        if !host.is_empty() {
+            self.0.insert(host);
+        }
     }
+
+    pub fn contains(&self, host: &str) -> bool {
+        self.0.contains(&normalize_host(host))
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    let host = host.trim().trim_end_matches('.');
+    match host.parse::<IpAddr>() {
+        Ok(address) => address.to_string(),
+        Err(_) => host.to_ascii_lowercase(),
+    }
+}
+
+/// Saved profiles store the host, not the picker that filled it.
+/// Membership in the local tailnet decides when it is known. Otherwise
+/// Tailscale is inferred from the address: MagicDNS `*.ts.net`, CGNAT IPv4
+/// `100.64.0.0/10`, or Tailscale IPv6 `fd7a:115c:a1e0::/48`.
+pub fn host_transport_label(host: &str, tailnet: Option<&TailnetHosts>) -> &'static str {
+    let is_tailscale = match tailnet {
+        Some(tailnet) => tailnet.contains(host),
+        None => host_looks_like_tailscale(host),
+    };
+    if is_tailscale { "Tailscale" } else { "SSH" }
 }
 
 pub fn host_looks_like_tailscale(host: &str) -> bool {
@@ -82,7 +109,30 @@ mod tests {
         assert!(!host_looks_like_tailscale("prod.example.com"));
         assert!(!host_looks_like_tailscale("ts.net"));
         assert!(!host_looks_like_tailscale("notts.net"));
-        assert_eq!(host_transport_label("staging.example.com"), "SSH");
-        assert_eq!(host_transport_label("box.example.ts.net"), "Tailscale");
+        assert_eq!(host_transport_label("staging.example.com", None), "SSH");
+        assert_eq!(
+            host_transport_label("box.example.ts.net", None),
+            "Tailscale"
+        );
+    }
+
+    #[test]
+    fn known_tailnet_membership_decides_the_transport_label() {
+        let mut tailnet = TailnetHosts::default();
+        for host in [
+            "rex",
+            "rex.example.ts.net.",
+            "100.100.1.2",
+            "fd7a:115c:a1e0::1",
+        ] {
+            tailnet.insert(host);
+        }
+        let label = |host| host_transport_label(host, Some(&tailnet));
+        assert_eq!(label("rex"), "Tailscale");
+        assert_eq!(label("REX.example.ts.net"), "Tailscale");
+        assert_eq!(label("100.100.1.2"), "Tailscale");
+        assert_eq!(label("fd7a:115c:a1e0:0:0:0:0:1"), "Tailscale");
+        assert_eq!(label("100.64.9.9"), "SSH");
+        assert_eq!(label("nas"), "SSH");
     }
 }

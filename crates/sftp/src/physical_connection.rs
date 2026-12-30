@@ -1,6 +1,6 @@
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -146,6 +146,8 @@ pub struct ClientHandler {
     /// closes or reconnects, so prompt waits abort with `LeaderCancelled`
     /// even if cancellation happened before prompt registration.
     pub leader_cancel: CancellationToken,
+    /// Set once the key exchange completes with a Tailscale SSH server.
+    pub tailscale_ssh: Arc<AtomicBool>,
 }
 
 impl ClientHandler {
@@ -468,6 +470,19 @@ impl client::Handler for ClientHandler {
                 }
             }
         }
+    }
+
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        _names: &russh::Names,
+        session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.tailscale_ssh.store(
+            is_tailscale_ssh_id(session.remote_sshid()),
+            Ordering::Relaxed,
+        );
+        Ok(())
     }
 
     async fn disconnected(
@@ -1232,6 +1247,64 @@ async fn authenticate_ssh_agent(
     }
 }
 
+/// Tailscale SSH identifies itself as `SSH-2.0-Tailscale` (older releases
+/// append `_<version>`). The host key is already verified when this is read,
+/// and a forged value can only stop credentials from being sent.
+fn is_tailscale_ssh_id(remote_sshid: &[u8]) -> bool {
+    remote_sshid
+        .strip_prefix(b"SSH-2.0-Tailscale")
+        .is_some_and(|rest| matches!(rest.first(), None | Some(b'_' | b' ')))
+}
+
+/// Tailscale SSH authorizes by tailnet identity through the `none` method
+/// and has no keyboard-interactive support.
+async fn authenticate_tailscale_ssh(
+    handle: &mut client::Handle<ClientHandler>,
+    settings: &ConnectionSettings,
+    handshake_timeout: Duration,
+    attempt_deadline: Option<&AttemptDeadline>,
+) -> Result<client::AuthResult, ConnectFailure> {
+    let map_error = |error| match error {
+        HandshakePhaseError::Failed(error) => {
+            ConnectFailure::Connection(connection_error(&settings.host, settings.port, &error))
+        }
+        HandshakePhaseError::TimedOut(phase) => {
+            let mut error = handshake_timeout_error(phase);
+            error.message = "Tailscale SSH didn’t finish signing in. If this server requires an extra browser check, complete it from Terminal with ssh, then try again.".to_string();
+            ConnectFailure::Connection(error)
+        }
+    };
+    // The static peer budget only covers the configured method.
+    if let Some(deadline) = attempt_deadline {
+        deadline.extend(handshake_timeout * 2);
+    }
+    let result = bounded_handshake(
+        handshake_timeout,
+        "Tailscale SSH authentication",
+        handle.authenticate_none(settings.username.clone()),
+    )
+    .await
+    .map_err(map_error)?;
+    match result {
+        // A `user+password` username makes Tailscale ask for any password
+        // after accepting `none`; the real secret is never needed.
+        client::AuthResult::Failure {
+            remaining_methods,
+            partial_success: true,
+        } if remaining_methods.contains(&russh::MethodKind::Password) => bounded_handshake(
+            handshake_timeout,
+            "Tailscale SSH authentication",
+            handle.authenticate_password(
+                settings.username.clone(),
+                zeroize::Zeroizing::new(String::new()),
+            ),
+        )
+        .await
+        .map_err(map_error),
+        result => Ok(result),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn authenticate(
     handle: &mut client::Handle<ClientHandler>,
@@ -1243,8 +1316,10 @@ async fn authenticate(
     handshake_timeout: Duration,
     attempt_deadline: Option<&AttemptDeadline>,
     leader_cancel: &CancellationToken,
+    tailscale_ssh: bool,
 ) -> Result<(), ConnectFailure> {
     let method = match &settings.auth {
+        _ if tailscale_ssh => "tailscale_ssh",
         AuthCredential::Password { .. } => "password",
         AuthCredential::PrivateKey { .. } => "private_key",
         AuthCredential::KeyboardInteractive => "keyboard_interactive",
@@ -1263,6 +1338,10 @@ async fn authenticate(
     );
 
     let auth_result = match &settings.auth {
+        _ if tailscale_ssh => {
+            authenticate_tailscale_ssh(handle, settings, handshake_timeout, attempt_deadline)
+                .await?
+        }
         AuthCredential::Password { password } => bounded_handshake(
             handshake_timeout,
             "password authentication",
@@ -1402,11 +1481,12 @@ async fn authenticate(
             Ok(())
         }
         russh::client::AuthResult::Failure { .. } => {
-            let reason = UserFacingError::new(
-                ErrorCode::AuthFailed,
-                "Sign-In Failed",
-                "The server rejected your sign-in details.",
-            );
+            let message = if tailscale_ssh {
+                "Tailscale SSH denied access. Check the username and your tailnet’s SSH policy."
+            } else {
+                "The server rejected your sign-in details."
+            };
+            let reason = UserFacingError::new(ErrorCode::AuthFailed, "Sign-In Failed", message);
             warn!(
                 target: "macsftp_sftp::connection",
                 host = settings.host.as_str(),
@@ -1625,7 +1705,9 @@ where
         disconnect_cause,
         trust_prompt_started: Arc::new(Notify::new()),
         leader_cancel: leader_cancel.clone(),
+        tailscale_ssh: Arc::new(AtomicBool::new(false)),
     };
+    let tailscale_ssh = Arc::clone(&handler.tailscale_ssh);
     let trust_prompt_started = Arc::clone(&handler.trust_prompt_started);
 
     info!(
@@ -1708,6 +1790,7 @@ where
         handshake_timeout,
         Some(&attempt_deadline),
         &leader_cancel,
+        tailscale_ssh.load(Ordering::Relaxed),
     )
     .await?;
 
@@ -2374,7 +2457,229 @@ mod tests {
             disconnect_cause: Arc::new(Mutex::new(None)),
             trust_prompt_started: Arc::new(tokio::sync::Notify::new()),
             leader_cancel: CancellationToken::new(),
+            tailscale_ssh: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum FakeAuthPolicy {
+        AcceptNone,
+        DenyNone,
+        /// Tailscale's `user+password` workaround: `none` partially succeeds
+        /// and any password completes sign-in.
+        NoneThenAnyPassword,
+        PasswordOnly,
+    }
+
+    struct FakeAuthServer {
+        policy: FakeAuthPolicy,
+        attempts: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl FakeAuthServer {
+        fn record(&self, method: &'static str) {
+            self.attempts
+                .lock()
+                .expect("attempt log lock should not be poisoned")
+                .push(method);
+        }
+    }
+
+    impl russh::server::Handler for FakeAuthServer {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _user: &str) -> Result<russh::server::Auth, Self::Error> {
+            use russh::server::Auth;
+            self.record("none");
+            Ok(match self.policy {
+                FakeAuthPolicy::AcceptNone => Auth::Accept,
+                FakeAuthPolicy::DenyNone => Auth::Reject {
+                    proceed_with_methods: Some(russh::MethodSet::empty()),
+                    partial_success: true,
+                },
+                FakeAuthPolicy::NoneThenAnyPassword => Auth::Reject {
+                    proceed_with_methods: Some((&[russh::MethodKind::Password][..]).into()),
+                    partial_success: true,
+                },
+                FakeAuthPolicy::PasswordOnly => Auth::reject(),
+            })
+        }
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            self.record("password");
+            Ok(match self.policy {
+                FakeAuthPolicy::DenyNone => russh::server::Auth::reject(),
+                _ => russh::server::Auth::Accept,
+            })
+        }
+    }
+
+    async fn connect_to_fake_auth_server(
+        label: &str,
+        server_id: &'static str,
+        policy: FakeAuthPolicy,
+        auth: AuthCredential,
+    ) -> (Result<(), super::ConnectFailure>, Vec<&'static str>) {
+        let host_key = russh::keys::PrivateKey::from(
+            russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7u8; 32]),
+        );
+        let known_hosts_path = std::env::temp_dir().join(format!(
+            "macsftp-tailscale-auth-{label}-{}",
+            std::process::id()
+        ));
+        let mut known_hosts = crate::known_hosts::KnownHostsStore::empty();
+        known_hosts
+            .add_trusted("127.0.0.1", 22, host_key.public_key(), &known_hosts_path)
+            .expect("fake server host key should be trusted");
+
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let mut config = russh::server::Config::default();
+        config.server_id = russh::SshId::Standard(server_id.into());
+        config.keys = vec![host_key];
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let config = Arc::new(config);
+        let server = FakeAuthServer {
+            policy,
+            attempts: attempts.clone(),
+        };
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let session = russh::server::run_stream(config, server_stream, server)
+                .await
+                .expect("fake server handshake should succeed");
+            if let Err(error) = session.await {
+                eprintln!("fake server session ended: {error}");
+            }
+        });
+
+        let settings = ConnectionSettings {
+            host: "127.0.0.1".to_string(),
+            port: 22,
+            username: "tester".to_string(),
+            auth,
+            route: ResolvedConnectionRoute::Direct,
+        };
+        let mut trust_config = HostTrustConfig::new(known_hosts_path.clone(), None);
+        trust_config.handshake_timeout = Duration::from_secs(10);
+        let result = super::establish_on_stream(
+            client_stream,
+            &settings,
+            &RemoteEventScope::new(TabId(1), SessionId(1), 1),
+            TrustRequestId(1),
+            Arc::new(Mutex::new(known_hosts)),
+            Arc::new(trust_config),
+            Arc::new(TrustRegistry::new()),
+            Arc::new(crate::keyboard_interactive::KeyboardInteractiveRegistry::new()),
+            Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            flume::bounded(8).0,
+            CancellationToken::new(),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AttemptDeadline::new(
+                std::time::Instant::now() + Duration::from_secs(60),
+            )),
+            CancellationToken::new(),
+        )
+        .await
+        .map(drop);
+        server_task.abort();
+        std::fs::remove_file(&known_hosts_path).expect("temporary known_hosts should be removed");
+        let attempts = attempts
+            .lock()
+            .expect("attempt log lock should not be poisoned")
+            .clone();
+        (result, attempts)
+    }
+
+    fn fake_password() -> AuthCredential {
+        AuthCredential::Password {
+            password: "unused".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn tailscale_ssh_signs_in_without_sending_credentials() {
+        for (label, auth) in [
+            ("password", fake_password()),
+            ("interactive", AuthCredential::KeyboardInteractive),
+            (
+                "agent",
+                AuthCredential::SshAgent {
+                    socket_path: Some("/nonexistent/macsftp-agent.sock".to_string()),
+                },
+            ),
+            (
+                "key",
+                AuthCredential::PrivateKey {
+                    key_path: "/nonexistent/macsftp-key".into(),
+                    passphrase: None,
+                },
+            ),
+        ] {
+            let (result, attempts) = connect_to_fake_auth_server(
+                label,
+                "SSH-2.0-Tailscale",
+                FakeAuthPolicy::AcceptNone,
+                auth,
+            )
+            .await;
+            assert!(result.is_ok(), "{label}: {result:?}");
+            assert_eq!(attempts, vec!["none"], "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tailscale_ssh_denial_is_an_auth_failure() {
+        let (result, attempts) = connect_to_fake_auth_server(
+            "denied",
+            "SSH-2.0-Tailscale",
+            FakeAuthPolicy::DenyNone,
+            fake_password(),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(super::ConnectFailure::AuthFailed(_))),
+            "{result:?}"
+        );
+        assert_eq!(attempts, vec!["none"]);
+    }
+
+    #[tokio::test]
+    async fn tailscale_ssh_completes_forced_password_step() {
+        let (result, attempts) = connect_to_fake_auth_server(
+            "forced",
+            "SSH-2.0-Tailscale",
+            FakeAuthPolicy::NoneThenAnyPassword,
+            AuthCredential::KeyboardInteractive,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(attempts, vec!["none", "password"]);
+    }
+
+    #[test]
+    fn tailscale_ssh_id_matches_only_tailscale() {
+        assert!(super::is_tailscale_ssh_id(b"SSH-2.0-Tailscale"));
+        assert!(super::is_tailscale_ssh_id(b"SSH-2.0-Tailscale_1.40.0"));
+        assert!(!super::is_tailscale_ssh_id(b"SSH-2.0-Tailscaleish"));
+        assert!(!super::is_tailscale_ssh_id(b"SSH-2.0-OpenSSH_9.9"));
+    }
+
+    #[tokio::test]
+    async fn ordinary_server_skips_none_authentication() {
+        let (result, attempts) = connect_to_fake_auth_server(
+            "ordinary",
+            "SSH-2.0-OpenSSH_9.9",
+            FakeAuthPolicy::PasswordOnly,
+            fake_password(),
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(attempts, vec!["password"]);
     }
 
     #[tokio::test]

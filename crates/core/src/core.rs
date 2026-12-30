@@ -5148,6 +5148,9 @@ pub enum TailscaleLoadError {
     NotInstalled,
     CommandFailed,
     InvalidResponse,
+    NotRunning,
+    NeedsLogin,
+    NeedsApproval,
 }
 
 impl std::fmt::Display for TailscaleLoadError {
@@ -5156,6 +5159,15 @@ impl std::fmt::Display for TailscaleLoadError {
             Self::NotInstalled => formatter.write_str("Tailscale is not installed or not on PATH"),
             Self::CommandFailed => formatter.write_str("Could not read Tailscale status"),
             Self::InvalidResponse => formatter.write_str("Could not parse Tailscale status"),
+            Self::NotRunning => {
+                formatter.write_str("Tailscale is not connected. Turn it on, then reload.")
+            }
+            Self::NeedsLogin => {
+                formatter.write_str("Tailscale is signed out. Sign in, then reload.")
+            }
+            Self::NeedsApproval => {
+                formatter.write_str("This Mac is waiting for approval by your tailnet admin.")
+            }
         }
     }
 }

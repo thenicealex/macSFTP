@@ -30,6 +30,7 @@ macSFTP 仍处于预发布阶段。它可以构建未签名的应用包供本地
 - 已保存的连接配置，以及不会进入配置列表的临时连接
 - 按需从 `~/.ssh/config` 一键预填连接表单或导入为已保存配置
 - 密码、多轮 keyboard-interactive、SSH agent 和私钥认证
+- Tailscale 设备发现，连接 Tailscale SSH 服务器时使用 tailnet 身份登录
 - 支持 Ed25519、ECDSA 与 RSA-SHA2 客户端密钥；RSA 直接签名使用 AWS-LC
 - 已保存配置的单跳 jump host，以及显式配置的 OpenSSH 风格 `ProxyCommand`
 - 兼容 OpenSSH 的 host key 校验，支持 `known_hosts` 子集

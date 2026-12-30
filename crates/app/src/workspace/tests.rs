@@ -2188,6 +2188,69 @@ fn settings_servers_compact_opens_detail_and_returns_to_list(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn settings_servers_reopening_the_same_editor_keeps_unsaved_edits(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let profile = |id: u64, host: &str| {
+            macsftp_core::ConnectionProfile::new(
+                ProfileId(id),
+                format!("Server {id}"),
+                host,
+                "alex",
+                AuthMethod::KeyboardInteractive,
+            )
+        };
+        save_profile_fixture(cx, profile(1, "one.example.com"));
+        save_profile_fixture(cx, profile(2, "two.example.com"));
+        workspace.surface = WorkspaceSurface::Settings;
+        workspace.set_settings_section(SettingsSection::Profiles, cx);
+        let host = |workspace: &Workspace| {
+            workspace
+                .settings
+                .profile_editor
+                .as_ref()
+                .expect("editor is open")
+                .host
+                .value()
+                .to_string()
+        };
+
+        // An untouched editor still picks up changes saved elsewhere.
+        save_profile_fixture(cx, profile(1, "changed.example.com"));
+        workspace.select_profile_in_settings(ProfileId(1), cx);
+        assert_eq!(host(workspace), "changed.example.com");
+
+        workspace
+            .settings
+            .profile_editor
+            .as_mut()
+            .expect("editor is open")
+            .host = InputState::with_value("draft.example.com");
+        workspace.close_servers_detail(cx);
+        workspace.select_profile_in_settings(ProfileId(1), cx);
+        assert!(workspace.settings.servers_detail_open);
+        assert_eq!(host(workspace), "draft.example.com");
+
+        workspace.close_servers_detail(cx);
+        workspace.select_profile_in_settings(ProfileId(2), cx);
+        assert_eq!(host(workspace), "two.example.com");
+
+        workspace.close_servers_detail(cx);
+        workspace.start_new_profile(cx);
+        workspace
+            .settings
+            .profile_editor
+            .as_mut()
+            .expect("editor is open")
+            .host = InputState::with_value("new.example.com");
+        workspace.close_servers_detail(cx);
+        workspace.start_new_profile(cx);
+        assert!(workspace.settings.servers_detail_open);
+        assert_eq!(host(workspace), "new.example.com");
+    });
+}
+
+#[gpui_kit::test]
 fn settings_profile_list_overflow_uses_custom_scrollbar(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
 
@@ -13481,6 +13544,137 @@ fn connect_form_prefills_from_tailscale_node(cx: &mut TestAppContext) {
             form.route,
             macsftp_core::ResolvedConnectionRoute::Direct
         ));
+    });
+}
+
+#[gpui_kit::test]
+fn tailscale_picker_reload_keeps_a_valid_selection(cx: &mut TestAppContext) {
+    let node = |address: &str| macsftp_core::TailscaleNode {
+        host_name: address.to_string(),
+        address: address.to_string(),
+    };
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_mut()
+            .expect("connect form opens");
+        let state = &mut form.tailscale;
+        state.apply_load_result(Ok(vec![node("a"), node("b"), node("c")]));
+        state.selected_index = 2;
+        state.apply_load_result(Ok(vec![node("c"), node("d")]));
+        assert_eq!(state.selected_index, 0, "selection follows the device");
+        state.selected_index = 1;
+        state.apply_load_result(Ok(vec![node("e")]));
+        assert_eq!(
+            state.selected_index, 0,
+            "a vanished device resets selection"
+        );
+        workspace.toggle_connect_tailscale_picker(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter enter");
+    cx.run_until_parked();
+    workspace.read_with(&cx, |workspace, _| {
+        let form = workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form remains open");
+        assert_eq!(form.host.value(), "e");
+    });
+}
+
+#[gpui_kit::test]
+fn settings_servers_label_tailscale_by_tailnet_membership(cx: &mut TestAppContext) {
+    use crate::workspace::profiles::{profile_list_label, set_tailnet_hosts_loader};
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    set_tailnet_hosts_loader(Some(|| {
+        let mut hosts = macsftp_core::TailnetHosts::default();
+        hosts.insert("rex");
+        Ok(hosts)
+    }));
+    let profile = |host: &str| {
+        macsftp_core::ConnectionProfile::new(
+            ProfileId(1),
+            "Box",
+            host,
+            "alex",
+            AuthMethod::KeyboardInteractive,
+        )
+    };
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.surface = WorkspaceSurface::Settings;
+        workspace.set_settings_section(SettingsSection::Profiles, cx);
+    });
+    cx.run_until_parked();
+    set_tailnet_hosts_loader(None);
+    workspace.read_with(&cx, |workspace, _| {
+        let tailnet = workspace.settings.tailnet.hosts.as_ref();
+        assert!(
+            tailnet.is_some(),
+            "opening Servers loads tailnet membership"
+        );
+        assert!(profile_list_label(&profile("rex"), tailnet).ends_with("Tailscale"));
+        assert!(profile_list_label(&profile("100.64.9.9"), tailnet).ends_with("SSH"));
+    });
+
+    set_tailnet_hosts_loader(Some(|| {
+        Err(macsftp_core::TailscaleLoadError::CommandFailed)
+    }));
+    workspace.update(&mut cx, |workspace, cx| workspace.refresh_tailnet_hosts(cx));
+    cx.run_until_parked();
+    set_tailnet_hosts_loader(None);
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(!workspace.settings.tailnet.loading);
+        let tailnet = workspace.settings.tailnet.hosts.as_ref();
+        assert!(
+            tailnet.is_some_and(|hosts| hosts.contains("rex")),
+            "a failed refresh keeps the last known tailnet"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn tailscale_picker_ignores_a_load_from_a_closed_form(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let generation = |workspace: &Workspace| {
+            workspace
+                .connect_form_ui
+                .form
+                .as_ref()
+                .expect("connect form opens")
+                .tailscale
+                .load_generation
+        };
+        workspace.open_connect_form(window, cx);
+        workspace.load_connect_tailscale_nodes(cx);
+        let stale = generation(workspace);
+        workspace.close_connect_form(window, cx);
+        workspace.open_connect_form(window, cx);
+        workspace.load_connect_tailscale_nodes(cx);
+        let current = generation(workspace);
+
+        let nodes = vec![macsftp_core::TailscaleNode {
+            host_name: "rex".to_string(),
+            address: "rex.example.ts.net".to_string(),
+        }];
+        workspace.apply_connect_tailscale_result(current, Ok(nodes.clone()));
+        workspace.apply_connect_tailscale_result(
+            stale,
+            Err(macsftp_core::TailscaleLoadError::CommandFailed),
+        );
+        let state = &workspace
+            .connect_form_ui
+            .form
+            .as_ref()
+            .expect("connect form remains open")
+            .tailscale;
+        assert_eq!(state.entries, nodes);
+        assert!(state.error.is_none());
     });
 }
 

@@ -125,6 +125,7 @@ AND event.session_epoch == tab.session_epoch
 - Private key：Ed25519/ECDSA 由 ssh-key/russh 路径处理，RSA-SHA2 私钥签名使用 AWS-LC；
 - Keyboard-interactive：支持多轮 prompt，每轮 request 绑定 tab/session/epoch，回答跨 runtime channel 后仍需清零（channel 消息用 `Zeroizing<Vec<String>>` 包装，认证写缓冲同样在 flush 后 zeroize）；
 - SSH agent：支持默认 `SSH_AUTH_SOCK` 或显式 socket，遍历普通 key 和 certificate，单次认证最多尝试 `MAX_AGENT_AUTH_KEYS`（8）个 key，该常量同时驱动连接池 peer deadline 预算，避免超预算误判 stale；agent comment、key blob、签名输入输出禁止记录。
+- Tailscale SSH：host key 校验通过且服务器标识为 `SSH-2.0-Tailscale` 时，改用 SSH `none` 认证，由 tailnet 身份授权，不读取也不发送表单里的凭据；用户名带 `+password` 后缀时按 Tailscale 的约定补发空密码。普通 SSH 服务器不尝试 `none`，避免多一次往返和改变既有认证行为。这一步的耗时在发生时动态延长 peer deadline。check mode 的浏览器确认链接不展示，超时后提示用户先在终端用 `ssh` 完成确认。
 
 route 支持 Direct、单跳 saved-profile JumpHost（jump profile 自身必须 Direct）和 ProxyCommand。ProxyCommand 通过 `/bin/sh -c` 执行用户显式配置的命令，并安全替换 `%h`、`%p`、`%r`、`%%`；它是明确的代码执行能力，UI 必须显示风险提示，日志不能记录完整命令。
 
@@ -359,8 +360,9 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - General 与 Editor 表单左对齐到侧栏，最大宽度 620pt，多出来的宽度留在右侧；不随窗口居中拉伸。
 - Editor 页只保留 Default Editor 输入和 File Associations 列表，不放说明段落，规则行不使用箭头。`editor_rules` 默认仍为空。
 - Profile 列表使用卡片：名称是主层级，`username@host` 是可截断的次层级，port 独立显示；卡片右侧同时标出 route（Direct、Jump Host、ProxyCommand）和通道（SSH 或 Tailscale）。选中、hover 和焦点不能改变卡片高度或挤压地址文本。
-- 已保存 Profile 不记录当初是否从 Tailscale 设备列表填入。通道按 host 推断：`*.ts.net`、`100.64.0.0/10` 或 `fd7a:115c:a1e0::/48` 显示 Tailscale，其余显示 SSH。
-- Servers 列表顶栏同一行放置筛选、添加和 `Import SSH Config…`。窗口窄于 820pt 时先显示列表，打开服务器、新建或导入后再显示编辑页，并用 Back to Servers 返回；更宽时列表和编辑页并排，列表宽 460pt，以便顶栏放下筛选、添加和 Import SSH Config…。
+- 已保存 Profile 不记录当初是否从 Tailscale 设备列表填入。打开 Settings → Servers 或 Connect 的 Profile 列表时，`platform` 在后台读取本机 tailnet 的全部设备（含离线设备）；host 命中其中的 IP、完整域名或 MagicDNS 短名时显示 Tailscale，否则显示 SSH。首次读不到 tailnet（未安装、未连接）时退回按地址推断：`*.ts.net`、`100.64.0.0/10` 或 `fd7a:115c:a1e0::/48` 显示 Tailscale；之后的刷新失败则沿用上一次读到的设备。
+- Connect 的 Tailscale 设备列表由 `platform` 在后台执行 `tailscale status --json` 得到，并设置 `TAILSCALE_BE_CLI=1`，使 App 包内的二进制在 Finder 启动环境下也以 CLI 运行。某个候选 CLI 不可用时继续尝试下一个。每次加载带独立代次，已关闭表单的迟到结果被忽略。只列在线设备，排除 `ShareeNode`（含 Funnel ingress）和 Mullvad 出口节点；MagicDNS 关闭时填入 IP。未连接、未登录、等待审批分别映射为独立错误。选择设备只预填内存草稿，解除 Profile 关联、清空 secret 并把路由重置为 Direct。
+- Servers 列表顶栏同一行放置筛选、添加和 `Import SSH Config…`。窗口窄于 820pt 时先显示列表，打开服务器、新建或导入后再显示编辑页，并用 Back to Servers 返回；返回后重新打开同一台服务器或再次点 Add Server 会恢复未保存的草稿，未修改的草稿则重新读取；更宽时列表和编辑页并排，列表宽 460pt，以便顶栏放下筛选、添加和 Import SSH Config…。
 - Profile editor 明确显示认证与 route 字段；密码和 passphrase 输入遮罩，保存失败不得清空用户仍可修正的草稿。
 - About 是非阻塞浮层，只显示图标、应用名、从构建元数据派生的版本、简短说明和复制版本信息操作，不含设置功能或营销内容。
 

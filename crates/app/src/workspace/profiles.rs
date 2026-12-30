@@ -93,6 +93,8 @@ pub(crate) struct ProfileEditorState {
     pub(crate) inputs: std::collections::HashMap<ProfileEditorField, PlainInput>,
     pub is_new: bool,
     pub profile_id: Option<ProfileId>,
+    /// The saved profile this draft started from.
+    saved: Option<ConnectionProfile>,
     pub name: InputState,
     pub fields: ConnectionFields,
     pub passphrase_policy: PassphrasePolicy,
@@ -125,6 +127,7 @@ impl ProfileEditorState {
             inputs: std::collections::HashMap::new(),
             is_new: true,
             profile_id: None,
+            saved: None,
             name: InputState::new(),
             fields: ConnectionFields::empty(),
             passphrase_policy: PassphrasePolicy::Remember,
@@ -152,6 +155,7 @@ impl ProfileEditorState {
         let mut editor = Self::blank();
         editor.is_new = false;
         editor.profile_id = Some(profile.id);
+        editor.saved = Some(profile.clone());
         editor.name = InputState::with_value(profile.name.clone());
         editor.fields.prefill_from_profile(profile);
         editor.secret_present_hint = secret_present;
@@ -182,6 +186,33 @@ impl ProfileEditorState {
             }
         }
         editor
+    }
+
+    fn has_unsaved_edits(&self) -> bool {
+        let original = match &self.saved {
+            Some(profile) => Self::from_profile(profile, self.secret_present_hint),
+            None => Self::blank(),
+        };
+        let text = |editor: &Self| {
+            [
+                &editor.name,
+                &editor.fields.host,
+                &editor.fields.port,
+                &editor.fields.username,
+                &editor.fields.key_path,
+                &editor.fields.agent_socket,
+                &editor.proxy_command,
+                &editor.default_remote_path,
+            ]
+            .map(|input| input.value().to_string())
+        };
+        !self.password.value().is_empty()
+            || !self.passphrase.value().is_empty()
+            || self.auth_method != original.auth_method
+            || self.passphrase_policy != original.passphrase_policy
+            || self.route_kind != original.route_kind
+            || self.jump_profile_id != original.jump_profile_id
+            || text(self) != text(&original)
     }
 
     pub(crate) fn field_order(&self) -> &'static [ProfileEditorField] {
@@ -339,8 +370,38 @@ pub(crate) fn profile_matches_filter(profile: &ConnectionProfile, query: &str) -
         || profile.username.to_lowercase().contains(&q)
 }
 
+type TailnetHostsLoader =
+    fn() -> Result<macsftp_core::TailnetHosts, macsftp_core::TailscaleLoadError>;
+
+#[cfg(test)]
+thread_local! {
+    static TAILNET_HOSTS_LOADER: std::cell::Cell<Option<TailnetHostsLoader>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_tailnet_hosts_loader(loader: Option<TailnetHostsLoader>) {
+    TAILNET_HOSTS_LOADER.with(|cell| cell.set(loader));
+}
+
+/// Tests never consult the developer's own tailnet.
+#[cfg(test)]
+fn tailnet_hosts_loader() -> TailnetHostsLoader {
+    TAILNET_HOSTS_LOADER
+        .with(|loader| loader.get())
+        .unwrap_or(|| Err(macsftp_core::TailscaleLoadError::NotInstalled))
+}
+
+#[cfg(not(test))]
+fn tailnet_hosts_loader() -> TailnetHostsLoader {
+    macsftp_platform::load_tailnet_hosts
+}
+
 /// One-line label for the settings profile list.
-pub(crate) fn profile_list_label(profile: &ConnectionProfile) -> String {
+pub(crate) fn profile_list_label(
+    profile: &ConnectionProfile,
+    tailnet: Option<&macsftp_core::TailnetHosts>,
+) -> String {
     format!(
         "{} · {}@{}:{} · {} · {}",
         profile.name,
@@ -348,7 +409,7 @@ pub(crate) fn profile_list_label(profile: &ConnectionProfile) -> String {
         profile.host,
         profile.port,
         macsftp_core::connection_route_label(&profile.route),
-        macsftp_core::host_transport_label(&profile.host)
+        macsftp_core::host_transport_label(&profile.host, tailnet)
     )
 }
 
@@ -467,6 +528,35 @@ impl crate::workspace::Workspace {
         }
     }
 
+    /// Refresh tailnet membership in the background so profile labels
+    /// reflect the devices actually on the local tailnet.
+    pub(crate) fn refresh_tailnet_hosts(&mut self, cx: &mut Context<Self>) {
+        if self.settings.tailnet.loading {
+            return;
+        }
+        self.settings.tailnet.loading = true;
+        let loader = tailnet_hosts_loader();
+        let load_task = cx.background_executor().spawn(async move { loader() });
+        cx.spawn(async move |workspace, cx| {
+            let result = load_task.await;
+            if let Err(error) = workspace.update(cx, |workspace, cx| {
+                workspace.settings.tailnet.loading = false;
+                match result {
+                    Ok(hosts) => workspace.settings.tailnet.hosts = Some(hosts),
+                    // Which hosts belong to the tailnet does not change when
+                    // Tailscale is briefly unreachable or turned off.
+                    Err(error) => {
+                        tracing::debug!(?error, "tailnet membership unavailable for labels");
+                    }
+                }
+                cx.notify();
+            }) {
+                warn!(%error, "workspace closed before tailnet membership load completed");
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn set_settings_section(
         &mut self,
         section: SettingsSection,
@@ -474,6 +564,7 @@ impl crate::workspace::Workspace {
     ) {
         self.settings.section = section;
         if section == SettingsSection::Profiles {
+            self.refresh_tailnet_hosts(cx);
             self.settings.servers_detail_open = false;
             let profiles = cx.resources().profiles.profiles();
             if self
@@ -506,17 +597,42 @@ impl crate::workspace::Workspace {
         cx.notify();
     }
 
+    /// Reopen the current draft when it edits `profile_id` (`None` for a new
+    /// server) and holds unsaved edits. Going back to the compact list hides
+    /// the draft without discarding it.
+    fn resume_profile_draft(
+        &mut self,
+        profile_id: Option<ProfileId>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.settings.profile_editor.as_mut() else {
+            return false;
+        };
+        if editor.profile_id != profile_id || !editor.has_unsaved_edits() {
+            return false;
+        }
+        // Rebuilding the inputs moves focus into the editor on the next render.
+        editor.inputs.clear();
+        cx.notify();
+        true
+    }
+
     pub(crate) fn select_profile_in_settings(&mut self, id: ProfileId, cx: &mut Context<Self>) {
         self.settings.profile_filter_focused = false;
         self.settings.ssh_config_import_open = false;
         self.settings.servers_detail_open = true;
-        self.load_profile_editor(id, cx);
+        if !self.resume_profile_draft(Some(id), cx) {
+            self.load_profile_editor(id, cx);
+        }
     }
 
     pub(crate) fn start_new_profile(&mut self, cx: &mut Context<Self>) {
         self.settings.profile_filter_focused = false;
         self.settings.ssh_config_import_open = false;
         self.settings.servers_detail_open = true;
+        if self.resume_profile_draft(None, cx) {
+            return;
+        }
         self.settings.selected_profile_id = None;
         self.settings.profile_editor = Some(ProfileEditorState::blank());
         self.settings.editor_scroll = gpui_kit::ScrollHandle::new();

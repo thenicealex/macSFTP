@@ -11,7 +11,7 @@ pub use open_with::{
     open_with_application,
 };
 pub use ssh_config::{load_default_ssh_config, load_ssh_config_for_home, parse_ssh_config_reader};
-pub use tailscale::{load_tailscale_nodes, parse_tailscale_status};
+pub use tailscale::{load_tailnet_hosts, load_tailscale_nodes, parse_tailscale_status};
 
 use macsftp_core::{FileKind, LocalEntry, LocalPath, Timestamp, is_bidi_or_control};
 

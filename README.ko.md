@@ -30,6 +30,7 @@ macSFTP는 아직 프리릴리스 단계입니다. 로컬 사용을 위한 서�
 - 저장된 프로필과, 프로필 목록에 들어가지 않는 일회성 연결
 - `~/.ssh/config`에서 연결 폼을 한 번에 자동 채우기하거나 저장된 프로필로 가져오기
 - 비밀번호, 여러 단계의 keyboard-interactive, SSH agent, 개인 키 인증
+- Tailscale 기기 검색 및 tailnet ID를 사용한 Tailscale SSH 서버 로그인
 - Ed25519, ECDSA, RSA-SHA2 클라이언트 키. RSA 직접 서명은 AWS-LC 사용
 - 저장된 프로필 기반 단일 홉 점프 호스트와 명시적 OpenSSH 형식 `ProxyCommand`
 - OpenSSH 호환 호스트 키 검증(`known_hosts` 하위 집합)

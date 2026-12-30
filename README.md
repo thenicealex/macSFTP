@@ -29,6 +29,7 @@ macSFTP puts two independent file panes side by side in one window. Each pane ha
 - **Saved profiles and ad-hoc connections** — one-off connections appear in Recent but are never persisted
 - **SSH config import** — prefill host, user, port, jump host, and proxy command from `~/.ssh/config` in one click
 - **Authentication** — password, keyboard-interactive, SSH agent, and private keys (Ed25519, ECDSA, RSA-SHA2 via AWS-LC)
+- **Tailscale** — pick an online tailnet device when connecting; Tailscale SSH servers sign in with your tailnet identity
 - **Jump hosts and ProxyCommand** — saved-profile jump hosts or explicit `ProxyCommand` routes
 - **Host-key verification** — unknown hosts ask for a decision; a changed key blocks the connection; passwords and passphrases live in macOS Keychain
 

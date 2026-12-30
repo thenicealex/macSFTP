@@ -30,6 +30,7 @@ macSFTP はプレリリース段階です。ローカル利用向けの未署名
 - 保存済みプロファイルと、プロファイル一覧に入らない一時的な接続
 - `~/.ssh/config` から接続フォームをワンクリックで自動入力、または保存済みプロファイルとしてインポート
 - パスワード、複数ラウンドの keyboard-interactive、SSH agent、秘密鍵による認証
+- Tailscale デバイスの検出と、Tailscale SSH サーバーへの tailnet ID によるサインイン
 - Ed25519、ECDSA、RSA-SHA2 のクライアント鍵。RSA の直接署名には AWS-LC を使用
 - 保存済みプロファイルによるシングルホップのジャンプホストと、明示的な OpenSSH 形式の `ProxyCommand`
 - OpenSSH 互換のホスト鍵検証（`known_hosts` のサブセット）

@@ -869,23 +869,28 @@ impl crate::workspace::Workspace {
         }
         form.tailscale.loading = true;
         form.tailscale.error = None;
-        self.spawn_load_tailscale_nodes(cx, |workspace, result, _cx| {
-            let Some(form) = &mut workspace.connect_form_ui.form else {
-                return;
-            };
-            form.tailscale.loading = false;
-            form.tailscale.loaded = true;
-            match result {
-                Ok(entries) => {
-                    form.tailscale.entries = entries;
-                    form.tailscale.error = None;
-                }
-                Err(error) => {
-                    form.tailscale.entries.clear();
-                    form.tailscale.error = Some(error.to_string().into());
-                }
-            }
+        // Process-wide so a reopened form never reuses an earlier form's value.
+        static NEXT_TAILSCALE_LOAD_GENERATION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let generation =
+            NEXT_TAILSCALE_LOAD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        form.tailscale.load_generation = generation;
+        self.spawn_load_tailscale_nodes(cx, move |workspace, result, _cx| {
+            workspace.apply_connect_tailscale_result(generation, result);
         });
+    }
+
+    pub(crate) fn apply_connect_tailscale_result(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<macsftp_core::TailscaleNode>, macsftp_core::TailscaleLoadError>,
+    ) {
+        // A load started by an earlier, since-closed form must not land here.
+        if let Some(form) = &mut self.connect_form_ui.form
+            && form.tailscale.load_generation == generation
+        {
+            form.tailscale.apply_load_result(result);
+        }
     }
 
     /// Prefill Connect form endpoint fields from a selected Tailscale node.

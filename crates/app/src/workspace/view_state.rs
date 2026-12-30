@@ -618,6 +618,49 @@ pub(crate) struct TailscalePickerState {
     pub(crate) entries: Vec<macsftp_core::TailscaleNode>,
     pub(crate) error: Option<gpui_kit::SharedString>,
     pub(crate) selected_index: usize,
+    /// Identifies the load this form is waiting for.
+    pub(crate) load_generation: u64,
+}
+
+impl TailscalePickerState {
+    /// Apply a finished load, keeping the same device selected when it is
+    /// still listed.
+    pub(crate) fn apply_load_result(
+        &mut self,
+        result: Result<Vec<macsftp_core::TailscaleNode>, macsftp_core::TailscaleLoadError>,
+    ) {
+        self.loading = false;
+        self.loaded = true;
+        match result {
+            Ok(entries) => {
+                self.selected_index = self
+                    .entries
+                    .get(self.selected_index)
+                    .and_then(|selected| {
+                        entries
+                            .iter()
+                            .position(|node| node.address == selected.address)
+                    })
+                    .unwrap_or(0);
+                self.entries = entries;
+                self.error = None;
+            }
+            Err(error) => {
+                self.selected_index = 0;
+                self.entries.clear();
+                self.error = Some(error.to_string().into());
+            }
+        }
+    }
+}
+
+/// Tailnet membership used to label saved profiles. `hosts` stays `None`
+/// until a load succeeds, and labels fall back to address heuristics. A
+/// later failed refresh keeps the last known membership.
+#[derive(Debug, Default)]
+pub(crate) struct TailnetHostsState {
+    pub(crate) loading: bool,
+    pub(crate) hosts: Option<macsftp_core::TailnetHosts>,
 }
 
 /// Settings surface state (sidebar section, Profiles list, editor fields).
@@ -654,6 +697,8 @@ pub(crate) struct SettingsUi {
     pub(crate) ssh_config_import_open: bool,
     /// Loaded `~/.ssh/config` entries for Settings → Profiles import.
     pub(crate) ssh_config: SshConfigPickerState,
+    /// Shared by the Settings list and the Connect profile picker.
+    pub(crate) tailnet: TailnetHostsState,
     /// Selected host aliases in the Settings SSH config import panel.
     pub(crate) ssh_config_selected_aliases: std::collections::HashSet<String>,
     /// Inline error shown in the Settings SSH config import panel on save failure.
@@ -699,6 +744,7 @@ impl SettingsUi {
             profile_delete_confirm: None,
             ssh_config_import_open: false,
             ssh_config: SshConfigPickerState::default(),
+            tailnet: TailnetHostsState::default(),
             ssh_config_selected_aliases: std::collections::HashSet::new(),
             ssh_config_import_error: None,
             ssh_config_import_scroll: gpui_kit::ScrollHandle::new(),

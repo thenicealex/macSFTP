@@ -1136,11 +1136,12 @@ impl crate::workspace::Workspace {
             .map(|profile| {
                 let profile_id = profile.id;
                 let selected = selected_id == Some(profile_id) && !editing_new;
-                let full_label = profile_list_label(profile);
+                let tailnet = self.settings.tailnet.hosts.as_ref();
+                let full_label = profile_list_label(profile, tailnet);
                 let endpoint = format!("{}@{}", profile.username, profile.host);
                 let port = format!(":{}", profile.port);
                 let route_label = connection_route_label(&profile.route);
-                let transport_label = host_transport_label(&profile.host);
+                let transport_label = host_transport_label(&profile.host, tailnet);
                 let profile_name = div()
                     .truncate()
                     .text_role(

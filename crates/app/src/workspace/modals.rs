@@ -1494,6 +1494,7 @@ impl crate::workspace::Workspace {
                                 if form.profile_picker_open {
                                     form.ssh_config_picker_open = false;
                                     form.tailscale_picker_open = false;
+                                    workspace.refresh_tailnet_hosts(cx);
                                 }
                                 cx.notify();
                             }
@@ -1558,7 +1559,7 @@ impl crate::workspace::Workspace {
                 list_items = list_items.children(filtered.into_iter().map(|profile| {
                     let profile_id = profile.id;
                     let is_selected = selected_profile_id == Some(profile_id);
-                    let label = profile_list_label(profile);
+                    let label = profile_list_label(profile, self.settings.tailnet.hosts.as_ref());
                     div()
                         .id(("profile-picker-row", profile.id.0))
                         .px(px(12.0))
