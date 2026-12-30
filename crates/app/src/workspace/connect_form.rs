@@ -51,6 +51,13 @@ impl ConnectField {
     }
 }
 
+/// Read-only route summary for the connect form.
+pub(crate) struct ConnectRouteDisplay {
+    pub(crate) label: String,
+    pub(crate) detail: Option<String>,
+    pub(crate) proxy_warning: bool,
+}
+
 /// Connect form state. Secrets live in the input fields only while the
 /// form is open; submitting moves them into a zeroized
 /// `ConnectionSettings` and drops the form.
@@ -149,6 +156,56 @@ impl ConnectForm {
         form.fields.prefill_from_profile(profile);
         form.source_profile_id = Some(profile.id);
         form
+    }
+
+    /// Read-only route shown on the connect form. Saved profiles keep the
+    /// jump-host identity; a resolved jump only appears after credentials load.
+    pub(crate) fn route_display(
+        &self,
+        profiles: &[ConnectionProfile],
+    ) -> Option<ConnectRouteDisplay> {
+        if let Some(profile_id) = self.source_profile_id
+            && let Some(profile) = profiles.iter().find(|profile| profile.id == profile_id)
+        {
+            return match &profile.route {
+                macsftp_core::ConnectionRoute::Direct => None,
+                macsftp_core::ConnectionRoute::JumpHost { profile_id } => {
+                    let via = profiles
+                        .iter()
+                        .find(|profile| profile.id == *profile_id)
+                        .map(|profile| profile.name.clone())
+                        .unwrap_or_else(|| "another server".to_string());
+                    Some(ConnectRouteDisplay {
+                        label: format!("Jump Host · {via}"),
+                        detail: None,
+                        proxy_warning: false,
+                    })
+                }
+                macsftp_core::ConnectionRoute::ProxyCommand { command } => {
+                    Some(ConnectRouteDisplay {
+                        label: "ProxyCommand".to_string(),
+                        detail: Some(command.clone()),
+                        proxy_warning: true,
+                    })
+                }
+            };
+        }
+        match &self.route {
+            ResolvedConnectionRoute::Direct => None,
+            ResolvedConnectionRoute::JumpHost { settings } => Some(ConnectRouteDisplay {
+                label: format!(
+                    "Jump Host · {}@{}:{}",
+                    settings.username, settings.host, settings.port
+                ),
+                detail: None,
+                proxy_warning: false,
+            }),
+            ResolvedConnectionRoute::ProxyCommand { command } => Some(ConnectRouteDisplay {
+                label: "ProxyCommand".to_string(),
+                detail: Some(command.clone()),
+                proxy_warning: true,
+            }),
+        }
     }
 
     pub(crate) fn field_order(&self) -> &'static [ConnectField] {

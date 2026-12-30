@@ -16,6 +16,8 @@ mod remote_edit;
 pub use remote_edit::*;
 mod transfer_exclude;
 pub use transfer_exclude::*;
+mod connection_display;
+pub use connection_display::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct TabId(pub u64);
@@ -2654,6 +2656,7 @@ impl PaneTabState {
                 path,
                 entries: Vec::new(),
                 error: None,
+                is_loading: false,
             }),
             sort: FileSort::default(),
             show_hidden,
@@ -2719,7 +2722,21 @@ impl PaneTabState {
     /// Start a new background local directory read and return its generation.
     pub fn begin_local_read(&mut self) -> u64 {
         self.local_read_epoch = self.local_read_epoch.saturating_add(1);
+        if let Some(local) = self.local_mut() {
+            local.is_loading = true;
+        }
         self.local_read_epoch
+    }
+
+    /// Clear the loading flag when the matching local read finishes.
+    ///
+    /// A stale epoch leaves a newer in-flight read marked loading.
+    pub fn finish_local_read(&mut self, request_epoch: u64) {
+        if self.local_read_epoch == request_epoch
+            && let Some(local) = self.local_mut()
+        {
+            local.is_loading = false;
+        }
     }
 
     /// Whether a local Fs callback for `request_epoch` still applies to this tab.
@@ -2772,6 +2789,7 @@ impl PaneTabState {
             path,
             entries: Vec::new(),
             error: None,
+            is_loading: false,
         });
         self.title = title.into();
         self.show_hidden = show_hidden;
@@ -2891,6 +2909,9 @@ pub struct LocalPaneState {
     pub entries: Vec<LocalEntry>,
     /// Latest recoverable local Fs error for the current path.
     pub error: Option<UserFacingError>,
+    /// True while a directory read for this pane is still in flight.
+    /// The file list uses this so a first load is not shown as an empty folder.
+    pub is_loading: bool,
 }
 
 /// How a path change interacts with [`PaneNavHistory`].
@@ -7741,6 +7762,34 @@ mod tests {
         // Same epoch but navigated elsewhere does not apply.
         tab.local_mut().expect("local tab").path = Some(path_b.clone());
         assert!(!tab.accepts_local_result(second, &path_a));
+    }
+
+    #[test]
+    fn begin_local_read_marks_the_pane_loading_until_the_matching_read_finishes() {
+        let path = LocalPath::new("/tmp/loading");
+        let mut tab = PaneTabState::new_local(TabId(1), "t", Some(path), false);
+        assert!(
+            !tab.local().expect("local tab").is_loading,
+            "a fresh local pane is not loading"
+        );
+
+        let first = tab.begin_local_read();
+        assert!(
+            tab.local().expect("local tab").is_loading,
+            "starting a local read must mark the pane loading so the UI does not call it empty"
+        );
+
+        tab.finish_local_read(first.saturating_sub(1));
+        assert!(
+            tab.local().expect("local tab").is_loading,
+            "a stale finish must not clear a newer in-flight read"
+        );
+
+        tab.finish_local_read(first);
+        assert!(
+            !tab.local().expect("local tab").is_loading,
+            "the matching read must clear loading"
+        );
     }
 
     #[test]

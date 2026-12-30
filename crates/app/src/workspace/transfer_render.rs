@@ -537,10 +537,31 @@ impl crate::workspace::Workspace {
             content = content.children(rendered.into_iter().take(visible).map(|job| {
                 // An id per row lets a test see what the section actually
                 // built, which is the point of the page size.
-                div()
-                    .id(("transfer-row", job.id.0))
-                    .test_support()
-                    .child(self.render_transfer_job(&job, window, cx))
+                {
+                    let job_id = job.id;
+                    let waiting =
+                        matches!(job.state, TransferState::WaitingForConflictDecision { .. });
+                    let request_id = match job.state {
+                        TransferState::WaitingForConflictDecision { request_id, .. } => {
+                            Some(request_id)
+                        }
+                        _ => None,
+                    };
+                    div()
+                        .id(("transfer-row", job.id.0))
+                        .debug_selector(move || format!("transfer-state-{}", job_id.0))
+                        .test_support()
+                        .when(waiting, |row| {
+                            row.cursor_pointer().on_click(cx.listener(
+                                move |workspace, _event, window, cx| {
+                                    if let Some(request_id) = request_id {
+                                        workspace.reopen_transfer_conflict(request_id, window, cx);
+                                    }
+                                },
+                            ))
+                        })
+                        .child(self.render_transfer_job(&job, window, cx))
+                }
             }));
             if hidden > 0 {
                 content = content.child(
@@ -622,7 +643,10 @@ impl crate::workspace::Workspace {
             TransferState::Paused { .. } => ("Paused".into(), theme.colors.warning),
             TransferState::Cancelling => ("Cancelling…".into(), theme.colors.warning),
             TransferState::Completed => ("Complete".into(), theme.colors.success),
-            TransferState::Skipped => ("Skipped".into(), theme.colors.text_muted),
+            TransferState::Skipped => (
+                transfer_job_status_label(job, cx.transfers()).into(),
+                theme.colors.text_muted,
+            ),
             TransferState::Failed { .. } => ("Failed".into(), theme.colors.error),
         };
 
@@ -687,7 +711,7 @@ impl crate::workspace::Workspace {
                 .warnings
                 .last()
                 .map(|warning| warning.message.clone().into())
-                .unwrap_or_else(|| "Skipped".into()),
+                .unwrap_or_else(|| transfer_job_status_label(job, cx.transfers()).into()),
             TransferState::Failed { error, .. } => error.message.clone().into(),
             _ => "".into(),
         };
@@ -1055,10 +1079,104 @@ impl crate::workspace::Workspace {
                                         FontWeight::NORMAL
                                     })
                                     .child("Transfers"),
-                            ),
+                            )
+                            .when(!self.transfer_drawer.open, |btn| {
+                                btn.when_some(
+                                    collapsed_transfer_summary(
+                                        cx.transfers().pending_conflicts.len(),
+                                        failed_count,
+                                        active_count,
+                                        summary.paused,
+                                        summary.queued,
+                                    ),
+                                    |btn, summary_label| {
+                                        btn.child(
+                                            div()
+                                                .debug_selector(|| {
+                                                    "status-transfers-summary".into()
+                                                })
+                                                .text_color(if failed_count > 0 {
+                                                    theme.colors.error
+                                                } else if !cx
+                                                    .transfers()
+                                                    .pending_conflicts
+                                                    .is_empty()
+                                                {
+                                                    theme.colors.warning
+                                                } else {
+                                                    theme.colors.text_muted
+                                                })
+                                                .child(summary_label),
+                                        )
+                                    },
+                                )
+                            }),
                     ),
             )
     }
+}
+
+/// Status text for a transfer row. Cancelled plans mark unfinished jobs
+/// `Skipped` in the store; the drawer still has to say Cancelled so a user
+/// cancel is not confused with a conflict skip.
+pub(crate) fn transfer_job_status_label(
+    job: &TransferJob,
+    transfers: &macsftp_core::TransferStore,
+) -> &'static str {
+    match &job.state {
+        TransferState::Queued => "Waiting",
+        TransferState::Planning => "Preparing…",
+        TransferState::WaitingForConflictDecision { .. } => "Needs Your Choice",
+        TransferState::Paused { .. } => "Paused",
+        TransferState::Cancelling => "Cancelling…",
+        TransferState::Completed => "Complete",
+        TransferState::Skipped => {
+            let cancelled = transfers
+                .plan_id_for_job(job.id)
+                .and_then(|plan_id| transfers.find_plan(plan_id))
+                .is_some_and(|plan| {
+                    matches!(plan.state, macsftp_core::TransferPlanState::Cancelled)
+                });
+            if cancelled { "Cancelled" } else { "Skipped" }
+        }
+        TransferState::Failed { .. } => "Failed",
+        TransferState::Running { .. } => "Transferring…",
+    }
+}
+
+/// Compact text for the collapsed drawer: waiting choices first, then
+/// failures, then live work. Color is never the only signal.
+pub(crate) fn collapsed_transfer_summary(
+    waiting_count: usize,
+    failed_count: usize,
+    active_count: usize,
+    paused_count: usize,
+    queued_count: usize,
+) -> Option<SharedString> {
+    if waiting_count > 0 {
+        return Some(if waiting_count == 1 {
+            "Needs choice".into()
+        } else {
+            format!("{waiting_count} need choice").into()
+        });
+    }
+    let active_without_waiting = active_count.saturating_sub(waiting_count);
+    if failed_count > 0 && active_without_waiting > 0 {
+        return Some(format!("{active_without_waiting} active · {failed_count} failed").into());
+    }
+    if failed_count > 0 {
+        return Some(format!("{failed_count} failed").into());
+    }
+    if active_without_waiting > 0 {
+        return Some(format!("{active_without_waiting} active").into());
+    }
+    if paused_count > 0 {
+        return Some(format!("{paused_count} paused").into());
+    }
+    if queued_count > 0 {
+        return Some(format!("{queued_count} queued").into());
+    }
+    None
 }
 
 fn format_kbps_short(kbps: u64) -> String {

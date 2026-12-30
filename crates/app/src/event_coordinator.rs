@@ -1297,9 +1297,10 @@ pub fn present_orphaned_transfer_conflicts(cx: &mut App) {
     let pending = cx.transfers().pending_conflicts.clone();
     for conflict in pending {
         if windows.iter().any(|window| {
-            window
-                .read(cx)
-                .is_ok_and(|workspace| workspace.has_transfer_conflict_modal(conflict.id))
+            window.read(cx).is_ok_and(|workspace| {
+                workspace.has_transfer_conflict_modal(conflict.id)
+                    || workspace.has_deferred_transfer_conflict(conflict.id)
+            })
         }) {
             continue;
         }
@@ -1377,7 +1378,7 @@ fn active_workspace_window(cx: &App) -> Option<WorkspaceWindow> {
         .and_then(|window| WorkspaceWindow::from_handle(window, cx))
 }
 
-fn conflict_prompt(conflict: ConflictRequest) -> TransferConflictPrompt {
+pub(crate) fn conflict_prompt(conflict: ConflictRequest) -> TransferConflictPrompt {
     TransferConflictPrompt {
         request_id: conflict.id,
         plan_id: conflict.plan_id,

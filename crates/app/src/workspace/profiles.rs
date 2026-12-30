@@ -342,8 +342,13 @@ pub(crate) fn profile_matches_filter(profile: &ConnectionProfile, query: &str) -
 /// One-line label for the settings profile list.
 pub(crate) fn profile_list_label(profile: &ConnectionProfile) -> String {
     format!(
-        "{} · {}@{}:{}",
-        profile.name, profile.username, profile.host, profile.port
+        "{} · {}@{}:{} · {} · {}",
+        profile.name,
+        profile.username,
+        profile.host,
+        profile.port,
+        macsftp_core::connection_route_label(&profile.route),
+        macsftp_core::host_transport_label(&profile.host)
     )
 }
 
@@ -469,6 +474,7 @@ impl crate::workspace::Workspace {
     ) {
         self.settings.section = section;
         if section == SettingsSection::Profiles {
+            self.settings.servers_detail_open = false;
             let profiles = cx.resources().profiles.profiles();
             if self
                 .settings
@@ -503,15 +509,23 @@ impl crate::workspace::Workspace {
     pub(crate) fn select_profile_in_settings(&mut self, id: ProfileId, cx: &mut Context<Self>) {
         self.settings.profile_filter_focused = false;
         self.settings.ssh_config_import_open = false;
+        self.settings.servers_detail_open = true;
         self.load_profile_editor(id, cx);
     }
 
     pub(crate) fn start_new_profile(&mut self, cx: &mut Context<Self>) {
         self.settings.profile_filter_focused = false;
         self.settings.ssh_config_import_open = false;
+        self.settings.servers_detail_open = true;
         self.settings.selected_profile_id = None;
         self.settings.profile_editor = Some(ProfileEditorState::blank());
         self.settings.editor_scroll = gpui_kit::ScrollHandle::new();
+        cx.notify();
+    }
+
+    pub(crate) fn close_servers_detail(&mut self, cx: &mut Context<Self>) {
+        self.settings.servers_detail_open = false;
+        self.settings.ssh_config_import_open = false;
         cx.notify();
     }
 
@@ -522,6 +536,7 @@ impl crate::workspace::Workspace {
         let secret_present = profile_secret_present(profile.id, cx);
         self.settings.profile_filter_focused = false;
         self.settings.ssh_config_import_open = false;
+        self.settings.servers_detail_open = true;
         self.settings.selected_profile_id = Some(id);
         self.settings.profile_editor =
             Some(ProfileEditorState::from_profile(&profile, secret_present));
@@ -532,6 +547,7 @@ impl crate::workspace::Workspace {
     pub(crate) fn open_ssh_config_import(&mut self, cx: &mut Context<Self>) {
         self.settings.profile_filter_focused = false;
         self.settings.profile_editor = None;
+        self.settings.servers_detail_open = true;
         self.settings.ssh_config_import_open = true;
         self.settings.ssh_config_import_error = None;
         if !self.settings.ssh_config.loaded && !self.settings.ssh_config.loading {
@@ -543,6 +559,7 @@ impl crate::workspace::Workspace {
     pub(crate) fn close_ssh_config_import(&mut self, cx: &mut Context<Self>) {
         self.settings.ssh_config_import_open = false;
         self.settings.ssh_config_import_error = None;
+        self.settings.servers_detail_open = false;
         cx.notify();
     }
 

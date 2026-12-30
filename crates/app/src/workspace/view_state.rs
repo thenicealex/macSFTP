@@ -644,6 +644,8 @@ pub(crate) struct SettingsUi {
     pub(crate) new_rule_app: gpui_kit::Entity<gpui_kit::base::input::InputState>,
     /// Selected profile in Settings → Profiles (None when the list is empty).
     pub(crate) selected_profile_id: Option<macsftp_core::ProfileId>,
+    /// Compact Servers shows the list or the editor, not both. Wide layout ignores this.
+    pub(crate) servers_detail_open: bool,
     /// Draft for New / Edit profile in Settings → Profiles.
     pub(crate) profile_editor: Option<crate::workspace::profiles::ProfileEditorState>,
     /// Pending profile delete confirmation (Settings / Connect). View-local.
@@ -692,6 +694,7 @@ impl SettingsUi {
             new_rule_pattern,
             new_rule_app,
             selected_profile_id: None,
+            servers_detail_open: false,
             profile_editor: None,
             profile_delete_confirm: None,
             ssh_config_import_open: false,

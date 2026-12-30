@@ -9,13 +9,19 @@ use gpui_kit::{
     App, ClickEvent, Context, IntoElement, ParentElement, Styled, Window, WindowControlArea, div,
     prelude::*, px, rgb,
 };
-use macsftp_core::{AuthMethodKind, ConnectionRoute, is_bidi_or_control};
+use macsftp_core::{
+    AuthMethodKind, ConnectionRoute, connection_route_label, host_transport_label,
+    is_bidi_or_control,
+};
 use macsftp_storage::AppearancePreference;
 use macsftp_ui::{
     ActiveTheme, Appearance, IconName, InputState, TextFieldModel, TextRoleExt, Theme, empty_state,
     icon, icon_button, ordinary_text_field, plain_text_field, text_button, text_field,
     text_tooltip,
 };
+
+/// Below this width Settings → Servers shows either the list or the editor.
+pub(crate) const COMPACT_SETTINGS_MAX_WIDTH: f32 = 820.0;
 
 impl crate::workspace::Workspace {
     pub(crate) fn render_settings(
@@ -306,7 +312,6 @@ impl crate::workspace::Workspace {
             &self.workspace_focus,
             div()
                 .max_w(px(620.0))
-                .mx_auto()
                 .flex()
                 .flex_col()
                 .gap(px(24.0))
@@ -519,12 +524,6 @@ impl crate::workspace::Workspace {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_role(&theme, theme.typography.body_medium)
-                            .text_color(theme.colors.text)
-                            .child("Application or command"),
-                    )
-                    .child(
-                        div()
                             .id("settings-external-editor")
                             .on_click(cx.listener(|workspace, _event, window, cx| {
                                 workspace.focus_external_editor(window, cx);
@@ -550,7 +549,6 @@ impl crate::workspace::Workspace {
             &self.workspace_focus,
             div()
                 .max_w(px(620.0))
-                .mx_auto()
                 .flex()
                 .flex_col()
                 .gap(px(24.0))
@@ -1004,13 +1002,6 @@ impl crate::workspace::Workspace {
                                 )
                                 .child(
                                     div()
-                                        .flex_none()
-                                        .text_role(&theme, theme.typography.secondary)
-                                        .text_color(theme.colors.text_muted)
-                                        .child("→"),
-                                )
-                                .child(
-                                    div()
                                         .id(("editor-rule-app", index))
                                         .flex_1()
                                         .min_w_0()
@@ -1126,7 +1117,7 @@ impl crate::workspace::Workspace {
         // Below this window width the profile editor's detail pane leaves a
         // side-by-side field under ~240 pt, so labels stack above their fields
         // instead of squeezing the values.
-        let compact_editor = window.viewport_size().width < px(820.0);
+        let compact_editor = window.viewport_size().width < px(COMPACT_SETTINGS_MAX_WIDTH);
         let profiles = cx.resources().profiles.profiles().to_vec();
         let total_count = profiles.len();
         let filtered = self.filtered_profiles(&profiles);
@@ -1148,19 +1139,8 @@ impl crate::workspace::Workspace {
                 let full_label = profile_list_label(profile);
                 let endpoint = format!("{}@{}", profile.username, profile.host);
                 let port = format!(":{}", profile.port);
-                let hover_background = if selected {
-                    theme.colors.element_selected
-                } else {
-                    theme.colors.element_hover
-                };
-                let profile_icon = icon(
-                    IconName::Server,
-                    if selected {
-                        theme.colors.accent
-                    } else {
-                        theme.colors.text_muted
-                    },
-                );
+                let route_label = connection_route_label(&profile.route);
+                let transport_label = host_transport_label(&profile.host);
                 let profile_name = div()
                     .truncate()
                     .text_role(
@@ -1173,25 +1153,32 @@ impl crate::workspace::Workspace {
                     )
                     .text_color(theme.colors.text)
                     .child(profile.name.clone());
-                let profile_endpoint = div().flex_1().min_w_0().truncate().child(endpoint);
+                let profile_endpoint = div().min_w_0().truncate().child(endpoint);
                 let profile_port = div()
                     .flex_none()
                     .text_role(&theme, theme.typography.mono)
                     .text_color(theme.colors.text_muted)
                     .child(port);
                 let row = div()
-                    .h(px(44.0))
+                    .min_h(px(64.0))
                     .w_full()
                     .flex()
                     .items_center()
                     .gap_2p5()
-                    .px_2p5()
+                    .px(px(12.0))
+                    .py(px(10.0))
                     .cursor_pointer()
-                    .rounded(px(6.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(if selected {
+                        theme.colors.accent
+                    } else {
+                        theme.colors.border
+                    })
                     .bg(if selected {
                         theme.colors.element_selected
                     } else {
-                        gpui_kit::transparent_black()
+                        theme.colors.elevated_surface
                     });
                 let row = if selected {
                     row.id("settings-selected-profile-row")
@@ -1199,11 +1186,10 @@ impl crate::workspace::Workspace {
                     row.id(("settings-profile-row", profile_id.0))
                 };
                 row.tooltip(text_tooltip(full_label))
-                    .hover(move |style| style.bg(hover_background))
+                    .hover(|style| style.border_color(theme.colors.accent))
                     .on_click(cx.listener(move |workspace, _event, _window, cx| {
                         workspace.select_profile_in_settings(profile_id, cx);
                     }))
-                    .child(profile_icon)
                     .child(
                         div()
                             .flex()
@@ -1223,6 +1209,16 @@ impl crate::workspace::Workspace {
                                     .child(profile_endpoint)
                                     .child(profile_port),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(2.0))
+                            .flex_none()
+                            .child(server_tag(route_label, &theme))
+                            .child(server_tag(transport_label, &theme)),
                     )
                     .into_any_element()
             })
@@ -1251,7 +1247,7 @@ impl crate::workspace::Workspace {
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
+                .gap(px(8.0))
                 .min_h_0()
                 .children(list_rows)
                 .into_any_element()
@@ -1275,76 +1271,48 @@ impl crate::workspace::Workspace {
                 .into_any_element()
         };
 
-        let list_bg = match theme.appearance {
-            Appearance::Light => theme.colors.background,
-            Appearance::Dark => theme.colors.surface,
-        };
-        div()
+        let compact_servers = window.viewport_size().width < px(COMPACT_SETTINGS_MAX_WIDTH);
+        let show_detail = !compact_servers || self.settings.servers_detail_open;
+        let show_list = !compact_servers || !show_detail;
+        let list_bg = theme.colors.surface;
+        let list = div()
+            .when(compact_servers, |list| list.w_full().flex_1())
+            .when(!compact_servers, |list| {
+                list.w(px(460.0)).flex_none().border_r_1()
+            })
             .flex()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(12.0))
+            .bg(list_bg)
+            .border_color(theme.colors.border)
+            .track_focus(&self.workspace_focus)
+            .debug_selector(|| "settings-servers-list".into())
             .child(
                 div()
-                    .w(px(212.0))
-                    .flex_none()
                     .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(12.0))
-                    .bg(list_bg)
-                    .border_r_1()
-                    .border_color(theme.colors.border)
-                    .track_focus(&self.workspace_focus)
+                    .items_center()
+                    .gap_1p5()
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .id("settings-profile-filter")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .on_click(cx.listener(|workspace, _event, window, cx| {
-                                        workspace.focus_profile_filter(window, cx);
-                                    }))
-                                    .child(self.render_text_input(
-                                        TextInputTarget::ProfileFilter,
-                                        "settings-profile-filter-input",
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                icon_button("settings-new-profile", IconName::Plus, "Add Server")
-                                    .emphasis(true)
-                                    .on_click(cx.listener(|workspace, _event, _window, cx| {
-                                        workspace.start_new_profile(cx);
-                                    })),
-                            ),
+                            .id("settings-profile-filter")
+                            .flex_1()
+                            .min_w_0()
+                            .on_click(cx.listener(|workspace, _event, window, cx| {
+                                workspace.focus_profile_filter(window, cx);
+                            }))
+                            .child(self.render_text_input(
+                                TextInputTarget::ProfileFilter,
+                                "settings-profile-filter-input",
+                                cx,
+                            )),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(4.0))
-                            .child(
-                                div()
-                                    .text_role(&theme, theme.typography.label)
-                                    .text_color(theme.colors.text_muted)
-                                    .child("Servers"),
-                            )
-                            .child(
-                                div()
-                                    .text_role(&theme, theme.typography.mono)
-                                    .text_color(theme.colors.text_muted)
-                                    .child(if filter_active {
-                                        format!("{filtered_count} of {total_count}")
-                                    } else {
-                                        total_count.to_string()
-                                    }),
-                            ),
+                        icon_button("settings-new-profile", IconName::Plus, "Add Server")
+                            .emphasis(true)
+                            .on_click(cx.listener(|workspace, _event, _window, cx| {
+                                workspace.start_new_profile(cx);
+                            })),
                     )
                     .child(
                         text_button("settings-import-ssh-config", "Import SSH Config…").on_click(
@@ -1352,33 +1320,71 @@ impl crate::workspace::Workspace {
                                 workspace.open_ssh_config_import(cx);
                             }),
                         ),
-                    )
-                    .child(macsftp_ui::scroll_area(
-                        "settings-profile-list-scroll",
-                        div().flex().flex_col().gap_0p5().pr_1().child(list_body),
-                        &self.settings.profile_list_scroll,
-                        &self.settings.profile_list_scrollbar,
-                        window,
-                        cx,
-                    )),
+                    ),
             )
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .bg(settings_canvas_bg(&theme))
-                    .child(macsftp_ui::scroll_area(
-                        "settings-profile-editor-scroll",
-                        div().flex_none().w_full().p(px(24.0)).child(detail),
-                        &self.settings.editor_scroll,
-                        &self.settings.editor_scrollbar,
-                        window,
-                        cx,
-                    )),
+                    .items_center()
+                    .justify_between()
+                    .px(px(4.0))
+                    .child(
+                        div()
+                            .text_role(&theme, theme.typography.label)
+                            .text_color(theme.colors.text_muted)
+                            .child("Servers"),
+                    )
+                    .child(
+                        div()
+                            .text_role(&theme, theme.typography.mono)
+                            .text_color(theme.colors.text_muted)
+                            .child(if filter_active {
+                                format!("{filtered_count} of {total_count}")
+                            } else {
+                                total_count.to_string()
+                            }),
+                    ),
             )
+            .child(macsftp_ui::scroll_area(
+                "settings-profile-list-scroll",
+                div().flex().flex_col().gap(px(8.0)).pr_1().child(list_body),
+                &self.settings.profile_list_scroll,
+                &self.settings.profile_list_scrollbar,
+                window,
+                cx,
+            ));
+        let detail_pane = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .bg(settings_canvas_bg(&theme))
+            .debug_selector(|| "settings-servers-detail".into())
+            .when(compact_servers, |pane| {
+                pane.child(div().px(px(16.0)).pt(px(12.0)).flex().child(
+                    text_button("settings-servers-back", "Back to Servers").on_click(cx.listener(
+                        |workspace, _event, _window, cx| {
+                            workspace.close_servers_detail(cx);
+                        },
+                    )),
+                ))
+            })
+            .child(macsftp_ui::scroll_area(
+                "settings-profile-editor-scroll",
+                div().flex_none().w_full().p(px(24.0)).child(detail),
+                &self.settings.editor_scroll,
+                &self.settings.editor_scrollbar,
+                window,
+                cx,
+            ));
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .when(show_list, |body| body.child(list))
+            .when(show_detail, |body| body.child(detail_pane))
             .into_any_element()
     }
 
@@ -1588,7 +1594,6 @@ impl crate::workspace::Workspace {
             .gap_4()
             .w_full()
             .max_w(px(640.0))
-            .mx_auto()
             .child(
                 div()
                     .text_role(&theme, theme.typography.title)
@@ -2268,6 +2273,33 @@ fn appearance_preview_thumbnail(
                 .child(content),
         )
         .into_any_element()
+}
+
+fn server_tag(label: &'static str, theme: &Theme) -> gpui_kit::Div {
+    let (foreground, background) = server_tag_colors(label, theme.appearance);
+    div()
+        .px(px(5.0))
+        .rounded(px(4.0))
+        .bg(background)
+        .text_role(theme, theme.typography.label)
+        .text_color(foreground)
+        .child(label)
+}
+
+fn server_tag_colors(label: &str, appearance: Appearance) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+    let dark = appearance == Appearance::Dark;
+    match label {
+        "Jump Host" if dark => (rgb(0xbfdbfe).into(), rgb(0x1e3a5f).into()),
+        "Jump Host" => (rgb(0x1e3a8a).into(), rgb(0xdbe7fe).into()),
+        "ProxyCommand" if dark => (rgb(0xe9d5ff).into(), rgb(0x3b2760).into()),
+        "ProxyCommand" => (rgb(0x6b21a8).into(), rgb(0xf3e8ff).into()),
+        "SSH" if dark => (rgb(0x99f6e4).into(), rgb(0x134e4a).into()),
+        "SSH" => (rgb(0x115e59).into(), rgb(0xd5f5f0).into()),
+        "Tailscale" if dark => (rgb(0xfecdd3).into(), rgb(0x4c1d2a).into()),
+        "Tailscale" => (rgb(0x9f1239).into(), rgb(0xffe4ea).into()),
+        _ if dark => (rgb(0xd5d8de).into(), rgb(0x2a2d33).into()),
+        _ => (rgb(0x3d4450).into(), rgb(0xeceef1).into()),
+    }
 }
 
 /// A settings row pairing a label and optional description on the left with an

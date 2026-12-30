@@ -22,9 +22,13 @@ pub fn breadcrumb_segments(path: &str) -> Vec<(String, String)> {
 }
 
 /// Segments to render when the full trail is long: first, ellipsis, last two.
+/// A narrow pane keeps the root, an ellipsis, and the current directory.
 ///
 /// Returns indices into the full `segments` slice, or `None` for a non-clickable `…`.
-pub fn breadcrumb_display_indices(segment_count: usize) -> Vec<Option<usize>> {
+pub fn breadcrumb_display_indices(segment_count: usize, compact: bool) -> Vec<Option<usize>> {
+    if compact && segment_count > 2 {
+        return vec![Some(0), None, Some(segment_count - 1)];
+    }
     if segment_count <= 5 {
         return (0..segment_count).map(Some).collect();
     }
@@ -59,13 +63,17 @@ mod tests {
     #[test]
     fn breadcrumb_display_collapses_when_more_than_five() {
         assert_eq!(
-            breadcrumb_display_indices(5),
+            breadcrumb_display_indices(5, false),
             vec![Some(0), Some(1), Some(2), Some(3), Some(4)]
         );
         assert_eq!(
-            breadcrumb_display_indices(6),
+            breadcrumb_display_indices(6, false),
             vec![Some(0), None, Some(4), Some(5)]
         );
-        assert_eq!(breadcrumb_display_indices(1), vec![Some(0)]);
+        assert_eq!(breadcrumb_display_indices(1, false), vec![Some(0)]);
+        assert_eq!(
+            breadcrumb_display_indices(3, true),
+            vec![Some(0), None, Some(2)]
+        );
     }
 }

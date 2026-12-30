@@ -35,6 +35,16 @@ impl Workspace {
     }
 
     pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.top_overlay(cx),
+            Some(
+                crate::workspace::modals::OverlayKind::TransferConflict
+                    | crate::workspace::modals::OverlayKind::HostKeyTrust
+                    | crate::workspace::modals::OverlayKind::KeyboardInteractive
+            )
+        ) {
+            return;
+        }
         self.text_inputs.remove(&TextInputTarget::CommandPalette);
         self.palette.open = true;
         self.palette.input.clear();

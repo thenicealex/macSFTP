@@ -6,7 +6,7 @@ use gpui_kit::{
     px,
 };
 use macsftp_core::{
-    AppCommand, AppState, CommandDispatchError, ConnectCommand, ConnectionKey,
+    AppCommand, AppState, CommandDispatchError, ConflictRequestId, ConnectCommand, ConnectionKey,
     ConnectionPoolIdentity, ConnectionSettings, ConnectionState, EntryPath, LocalPath, PaneSlot,
     PaneTabState, PaneTarget, ProfileId, RemoteEventScope, RemotePath, RemoteSnapshot, TabId,
     WindowSessionId, is_bidi_or_control,
@@ -281,6 +281,9 @@ pub struct Workspace {
     /// dragging the divider between the panes.
     pane_split_ratio: f32,
     pane_split_drag: Option<view_state::PaneSplitDrag>,
+    /// Conflict sheets the user dismissed with Escape. The job stays waiting;
+    /// the orphan presenter must not immediately reopen a deferred prompt.
+    deferred_transfer_conflicts: std::collections::HashSet<ConflictRequestId>,
 
     /// Per-slot view state (filter, type-select, scroll handles, selection anchor).
     left: view_state::PaneUi,
@@ -391,6 +394,7 @@ impl Workspace {
             file_clipboard: view_state::FileClipboard::default(),
             pane_split_ratio: pane_split::DEFAULT_SPLIT_RATIO,
             pane_split_drag: None,
+            deferred_transfer_conflicts: std::collections::HashSet::new(),
             left: view_state::PaneUi::new(),
             right: view_state::PaneUi::new(),
             _appearance_subscription: appearance_subscription,
@@ -2103,6 +2107,7 @@ impl Render for Workspace {
                     return;
                 }
                 let slot = workspace.state.focused_slot;
+                workspace.pane_type_select_mut(slot).clear();
                 workspace.select_index(slot, 0, cx);
             }))
             .on_action(cx.listener(|workspace, _: &SelectLastEntry, _window, cx| {
@@ -2110,6 +2115,7 @@ impl Render for Workspace {
                     return;
                 }
                 let slot = workspace.state.focused_slot;
+                workspace.pane_type_select_mut(slot).clear();
                 let n = workspace.entry_count(slot);
                 if n > 0 {
                     workspace.select_index(slot, n - 1, cx);
@@ -2437,7 +2443,7 @@ mod panes;
 mod profiles;
 mod remote_edit;
 mod render;
-mod settings_render;
+pub(crate) mod settings_render;
 #[cfg(test)]
 mod tests;
 mod text_inputs;

@@ -10,9 +10,10 @@ use macsftp_core::{
     RemotePath, TabId, TransferState,
 };
 use macsftp_ui::{
-    ActiveTheme, Appearance, DragPreview, FileRowModel, IconName, TextRoleExt, connection_status,
-    empty_state, file_row, file_table_header, format_size_label, format_timestamp, icon,
-    icon_button, loading_state, tab, text_button, text_tooltip,
+    ActiveTheme, Appearance, DragPreview, FileListColumns, FileRowModel, IconName, TextRoleExt,
+    connection_status, empty_state, file_row, file_table_header, format_size_label,
+    format_timestamp, format_timestamp_date, icon, icon_button, loading_state, tab, text_button,
+    text_tooltip,
 };
 
 use crate::palette_commands::{keybinding_for, labeled_shortcut};
@@ -152,6 +153,7 @@ pub(crate) fn window_chrome_transfer_pill(
     paused_count: usize,
     queued_count: usize,
     failed_count: usize,
+    waiting_count: usize,
     speed_bps: Option<f64>,
     limit_badge: Option<SharedString>,
 ) -> Option<WindowTransferPill> {
@@ -163,17 +165,37 @@ pub(crate) fn window_chrome_transfer_pill(
         }
     };
 
-    if active_count > 0 {
-        let label = match speed_bps {
-            Some(bps) => format!(
-                "{} · {active_count} active",
-                crate::rate_sampler::format_speed(Some(bps))
-            ),
-            None => format!("{active_count} active"),
+    if waiting_count > 0 {
+        let label = if waiting_count == 1 {
+            "Needs choice".to_string()
+        } else {
+            format!("{waiting_count} need choice")
         };
         return Some(WindowTransferPill {
             label: label.into(),
-            tone: WindowTransferPillTone::Accent,
+            tone: WindowTransferPillTone::Warning,
+            tooltip: tooltip_with_limit(limit_badge.as_ref()),
+        });
+    }
+    let active_without_waiting = active_count.saturating_sub(waiting_count);
+    if active_without_waiting > 0 {
+        let mut label = match speed_bps {
+            Some(bps) => format!(
+                "{} · {active_without_waiting} active",
+                crate::rate_sampler::format_speed(Some(bps))
+            ),
+            None => format!("{active_without_waiting} active"),
+        };
+        if failed_count > 0 {
+            label.push_str(&format!(" · {failed_count} failed"));
+        }
+        return Some(WindowTransferPill {
+            label: label.into(),
+            tone: if failed_count > 0 {
+                WindowTransferPillTone::Error
+            } else {
+                WindowTransferPillTone::Accent
+            },
             tooltip: tooltip_with_limit(limit_badge.as_ref()),
         });
     }
@@ -306,6 +328,7 @@ impl crate::workspace::Workspace {
                 summary.paused,
                 summary.queued,
                 summary.failed,
+                cx.transfers().pending_conflicts.len(),
                 speed_bps,
                 limit_badge,
             )
@@ -959,6 +982,21 @@ impl crate::workspace::Workspace {
         let local_error = tab_state
             .and_then(|tab| tab.local())
             .and_then(|local| local.error.clone());
+        let is_local_loading = tab_state
+            .and_then(|tab| tab.local())
+            .is_some_and(|local| local.is_loading);
+        let remote_browsing = tab_state
+            .and_then(|tab| tab.remote())
+            .is_some_and(|remote| matches!(remote.connection, ConnectionState::Connected { .. }));
+        let show_file_chrome = match tab_state.map(|tab| &tab.target) {
+            Some(PaneTarget::Local(_)) => true,
+            Some(PaneTarget::Remote(_)) => remote_browsing,
+            _ => false,
+        };
+        let pane_width = window.viewport_size().width
+            * self.pane_split_weight(slot, window.viewport_size().width);
+        let file_columns = FileListColumns::for_pane_width(pane_width);
+        let compact_breadcrumb = pane_width < px(340.0);
         let inline_edit = self
             .modal_inputs
             .inline_edit
@@ -1172,7 +1210,8 @@ impl crate::workspace::Workspace {
                 match (path_label.as_deref(), pane_side, active_tab_id) {
                     (Some(path), Some(side), Some(tab_id)) => {
                         let segments = breadcrumb_segments(path);
-                        let display = breadcrumb_display_indices(segments.len());
+                        let display =
+                            breadcrumb_display_indices(segments.len(), compact_breadcrumb);
                         let display_len = display.len();
                         // Root label is already "/"; omit the separator after it so we
                         // never render "//Users".
@@ -1223,7 +1262,7 @@ impl crate::workspace::Workspace {
                                             .when(is_last, |seg| {
                                                 // Priority to the current directory:
                                                 // shrinks much slower than parent segments (§12.1).
-                                                seg.flex_shrink(1.0).min_w(px(32.0))
+                                                seg.flex_shrink(1.0).min_w(px(72.0))
                                             })
                                             .when(!is_last, |seg| {
                                                 seg.flex_shrink(3.0).min_w(px(16.0))
@@ -1378,7 +1417,7 @@ impl crate::workspace::Workspace {
 
         let target_host = tab_state.map(|tab| tab.title.clone()).unwrap_or_default();
         let connect_button = |id: String, label: &'static str| {
-            text_button(SharedString::from(id), label).on_click(cx.listener(
+            text_button(SharedString::from(id.clone()), label).on_click(cx.listener(
                 move |workspace, _event, window, cx| {
                     workspace.state.focused_slot = slot;
                     workspace.request_connect(window, cx);
@@ -1386,7 +1425,7 @@ impl crate::workspace::Workspace {
             ))
         };
         let edit_connection_button = |id: String| {
-            text_button(SharedString::from(id), "Edit Connection…").on_click(cx.listener(
+            text_button(SharedString::from(id.clone()), "Edit Connection…").on_click(cx.listener(
                 move |workspace, _event, window, cx| {
                     workspace.state.focused_slot = slot;
                     if let Some(tab_id) = active_tab_id {
@@ -1459,197 +1498,197 @@ impl crate::workspace::Workspace {
             let theme = cx.theme();
             let rows = recent_rows.clone();
             let surface = div().flex().flex_col().items_center().py_3().px_3().child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w_full()
-                        .max_w(px(340.0))
-                        .debug_selector(move || format!("pane-empty-card-{slot_tag}"))
-                        .when(title.is_some() || detail.is_some(), |container| {
-                            container.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap_1()
-                                    .mb_4()
-                                    .when_some(title, |container, title| {
-                                        container.child(
-                                            div()
-                                                .text_role(theme, theme.typography.title)
-                                                .text_color(theme.colors.text)
-                                                .child(title),
-                                        )
-                                    })
-                                    .when_some(detail, |container, detail| {
-                                        container.child(
-                                            div()
-                                                .text_role(theme, theme.typography.body)
-                                                .text_color(theme.colors.text_muted)
-                                                .text_center()
-                                                .child(detail),
-                                        )
-                                    }),
-                            )
-                        })
-                        .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .max_w(px(340.0))
+                    .debug_selector(move || format!("pane-empty-card-{slot_tag}"))
+                    .when(title.is_some() || detail.is_some(), |container| {
+                        container.child(
                             div()
                                 .flex()
-                                .flex_wrap()
+                                .flex_col()
                                 .items_center()
-                                .justify_center()
-                                .gap_2()
-                                .children(actions),
-                        )
-                        .when(!rows.is_empty(), |container| {
-                            let row_count = rows.len();
-                            container.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1p5()
-                                    .w_full()
-                                    .mt_4()
-                                    .child(
+                                .gap_1()
+                                .mb_4()
+                                .when_some(title, |container, title| {
+                                    container.child(
                                         div()
-                                            .px_1()
-                                            .text_role(theme, theme.typography.label)
-                                            .text_color(theme.colors.text_muted)
-                                            .child("Recent Connections"),
+                                            .text_role(theme, theme.typography.title)
+                                            .text_color(theme.colors.text)
+                                            .child(title),
                                     )
-                                    .child(
+                                })
+                                .when_some(detail, |container, detail| {
+                                    container.child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .w_full()
-                                            .rounded(px(8.0))
-                                            .border_1()
-                                            .border_color(theme.colors.border)
-                                            .bg(theme.colors.elevated_surface)
-                                            .overflow_hidden()
-                                            .children(rows.into_iter().enumerate().flat_map(
-                                                |(index, (id, primary, endpoint, full))| {
-                                                    let divider = (index + 1 < row_count).then(|| {
-                                                        div()
-                                                            .mx(px(12.0))
-                                                            .h(px(1.0))
-                                                            .bg(theme.colors.border)
-                                                            .opacity(0.45)
-                                                            .into_any_element()
-                                                    });
-                                                    let row = div()
-                                                        .id(SharedString::from(format!(
-                                                            "recent-{slot_tag}-{id}"
-                                                        )))
-                                                        .debug_selector(move || format!("recent-{slot_tag}-{id}"))
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .h(px(32.0))
-                                                        .px(px(12.0))
-                                                        .cursor_pointer()
-                                                        .tooltip(text_tooltip(full))
-                                                        .hover(|style| {
-                                                            style.bg(theme.colors.element_hover)
-                                                        })
-                                                        .active(|style| {
-                                                            style.bg(theme.colors.element_active)
-                                                        })
-                                                        .child(icon(
-                                                            IconName::Server,
-                                                            theme.colors.text_muted,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .truncate()
-                                                                .text_role(
-                                                                    theme,
-                                                                    theme.typography.body,
-                                                                )
-                                                                .text_color(theme.colors.text)
-                                                                .child(primary),
-                                                        )
-                                                        .when_some(endpoint, |row, endpoint| {
-                                                            row.child(
-                                                                div()
-                                                                    .flex_none()
-                                                                    .max_w(px(156.0))
-                                                                    .truncate()
-                                                                    .text_role(
-                                                                        theme,
-                                                                        theme.typography.secondary,
-                                                                    )
-                                                                    .text_color(
-                                                                        theme.colors.text_muted,
-                                                                    )
-                                                                    .child(endpoint),
-                                                            )
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |workspace, _event, window, cx| {
-                                                                workspace.state.focused_slot = slot;
-                                                                if let Some(tab_id) = active_tab_id
-                                                                {
-                                                                    workspace
-                                                                        .open_recent_connection_for_tab(
-                                                                            tab_id, id, window, cx,
-                                                                        );
-                                                                } else {
-                                                                    workspace
-                                                                        .open_recent_connection(
-                                                                            id, window, cx,
-                                                                        );
-                                                                }
-                                                            },
-                                                        ))
-                                                        .on_mouse_up(
-                                                            gpui_kit::MouseButton::Right,
-                                                            cx.listener(
-                                                                move |workspace,
-                                                                      event: &gpui_kit::MouseUpEvent,
-                                                                      window,
-                                                                      cx| {
-                                                                    cx.stop_propagation();
-                                                                    workspace.state.focused_slot = slot;
-                                                                    workspace.focus_pane(slot, window, cx);
-                                                                    workspace
-                                                                        .show_recent_context_menu(
-                                                                            id,
-                                                                            event.position,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                },
-                                                            ),
-                                                        )
-                                                        .into_any_element();
-                                                    std::iter::once(row).chain(divider)
-                                                },
-                                            )),
-                                    ),
-                            )
-                        }),
-                );
-            if recent_rows.is_empty() {
+                                            .text_role(theme, theme.typography.body)
+                                            .text_color(theme.colors.text_muted)
+                                            .text_center()
+                                            .child(detail),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .children(actions),
+                    ),
+            );
+            if rows.is_empty() {
                 surface.flex_1().justify_center().into_any_element()
             } else {
+                let row_count = rows.len();
+                let recents = div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w_full()
+                    .px_3()
+                    .pb_3()
+                    .child(
+                        div().flex().flex_col().w_full().max_w(px(340.0)).child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .w_full()
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(theme.colors.border)
+                                .bg(theme.colors.elevated_surface)
+                                .overflow_hidden()
+                                .children(rows.into_iter().enumerate().flat_map(
+                                    |(index, (id, primary, endpoint, full))| {
+                                        let divider = (index + 1 < row_count).then(|| {
+                                            div()
+                                                .mx(px(12.0))
+                                                .h(px(1.0))
+                                                .bg(theme.colors.border)
+                                                .opacity(0.45)
+                                                .into_any_element()
+                                        });
+                                        let row = div()
+                                                .id(SharedString::from(format!(
+                                                    "recent-{slot_tag}-{id}"
+                                                )))
+                                                .debug_selector(move || {
+                                                    format!("recent-{slot_tag}-{id}")
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .h(px(32.0))
+                                                .px(px(12.0))
+                                                .cursor_pointer()
+                                                .tooltip(text_tooltip(full))
+                                                .hover(|style| {
+                                                    style.bg(theme.colors.element_hover)
+                                                })
+                                                .active(|style| {
+                                                    style.bg(theme.colors.element_active)
+                                                })
+                                                .child(icon(
+                                                    IconName::Server,
+                                                    theme.colors.text_muted,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_role(theme, theme.typography.body)
+                                                        .text_color(theme.colors.text)
+                                                        .child(primary),
+                                                )
+                                                .when_some(endpoint, |row, endpoint| {
+                                                    row.child(
+                                                        div()
+                                                            .flex_none()
+                                                            .max_w(px(156.0))
+                                                            .truncate()
+                                                            .text_role(
+                                                                theme,
+                                                                theme.typography.secondary,
+                                                            )
+                                                            .text_color(theme.colors.text_muted)
+                                                            .child(endpoint),
+                                                    )
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |workspace, _event, window, cx| {
+                                                        workspace.state.focused_slot = slot;
+                                                        if let Some(tab_id) = active_tab_id {
+                                                            workspace
+                                                                .open_recent_connection_for_tab(
+                                                                    tab_id, id, window, cx,
+                                                                );
+                                                        } else {
+                                                            workspace.open_recent_connection(
+                                                                id, window, cx,
+                                                            );
+                                                        }
+                                                    },
+                                                ))
+                                                .on_mouse_up(
+                                                    gpui_kit::MouseButton::Right,
+                                                    cx.listener(
+                                                        move |workspace,
+                                                              event: &gpui_kit::MouseUpEvent,
+                                                              window,
+                                                              cx| {
+                                                            cx.stop_propagation();
+                                                            workspace.state.focused_slot = slot;
+                                                            workspace.focus_pane(slot, window, cx);
+                                                            workspace.show_recent_context_menu(
+                                                                id,
+                                                                event.position,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ),
+                                                )
+                                                .into_any_element();
+                                        std::iter::once(row).chain(divider)
+                                    },
+                                )),
+                        ),
+                    );
                 let pane_ui = self.pane_ui(slot);
-                macsftp_ui::scroll_area(
-                    SharedString::from(format!("pane-empty-{slot_tag}")),
-                    div()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .min_h_full()
-                        .child(surface.flex_none()),
-                    &pane_ui.empty_scroll,
-                    &pane_ui.empty_scrollbar,
-                    window,
-                    cx,
-                )
-                .into_any_element()
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(surface.flex_none())
+                    .child(
+                        div().flex().justify_center().w_full().px_3().child(
+                            div()
+                                .w_full()
+                                .max_w(px(340.0))
+                                .px_1()
+                                .pb_1p5()
+                                .text_role(theme, theme.typography.label)
+                                .text_color(theme.colors.text_muted)
+                                .child("Recent Connections"),
+                        ),
+                    )
+                    .child(macsftp_ui::scroll_area(
+                        SharedString::from(format!("pane-empty-{slot_tag}")),
+                        recents,
+                        &pane_ui.empty_scroll,
+                        &pane_ui.empty_scrollbar,
+                        window,
+                        cx,
+                    ))
+                    .into_any_element()
             }
         };
 
@@ -1884,18 +1923,33 @@ impl crate::workspace::Workspace {
                     window,
                     cx,
                 )),
-                ConnectionState::Failed { error } => Some(
-                    empty_state(
-                        error.title.clone(),
-                        vec![
-                            connect_button(format!("retry-connect-remote-{slot_tag}"), "Try Again")
-                                .primary(true),
-                            edit_connection_button(format!("edit-connection-failed-{slot_tag}")),
-                        ],
-                    )
-                    .detail(error.message.clone())
-                    .into_any_element(),
-                ),
+                ConnectionState::Failed { error } => Some({
+                    let retry_id = format!("retry-connect-remote-{slot_tag}");
+                    let edit_id = format!("edit-connection-failed-{slot_tag}");
+                    let mut actions = Vec::new();
+                    if error.retryable {
+                        actions.push(
+                            connect_button(retry_id.clone(), "Try Again")
+                                .primary(true)
+                                .debug_selector(retry_id),
+                        );
+                    }
+                    actions.push(
+                        edit_connection_button(edit_id.clone())
+                            .primary(!error.retryable)
+                            .debug_selector(edit_id),
+                    );
+                    let mut detail = error.message.clone();
+                    if let Some(extra) = error.detail.as_deref().filter(|text| !text.is_empty()) {
+                        if !detail.is_empty() {
+                            detail.push('\n');
+                        }
+                        detail.push_str(extra);
+                    }
+                    empty_state(error.title.clone(), actions)
+                        .detail(detail)
+                        .into_any_element()
+                }),
                 ConnectionState::Connected { .. } => remote_error.as_ref().map(|error| {
                     empty_state(
                         error.title.clone(),
@@ -1911,7 +1965,7 @@ impl crate::workspace::Workspace {
 
         let list: gpui_kit::AnyElement = if let Some(placeholder) = connection_placeholder {
             placeholder
-        } else if entry_count == 0 && is_remote_refreshing {
+        } else if entry_count == 0 && (is_remote_refreshing || is_local_loading) {
             loading_state("Loading files…", window, cx).into_any_element()
         } else if entry_count == 0 && !self.filter_query(slot).is_empty() {
             empty_state("No matching items", vec![]).into_any_element()
@@ -2015,7 +2069,11 @@ impl crate::workspace::Workspace {
                                                 || entry.name.starts_with('.'),
                                             selected: is_selected,
                                             size_label: format_size_label(entry.kind, entry.size),
-                                            modified_label: format_timestamp(entry.modified_at),
+                                            modified_label: if file_columns.compact_modified {
+                                                format_timestamp_date(entry.modified_at)
+                                            } else {
+                                                format_timestamp(entry.modified_at)
+                                            },
                                         },
                                         EntryPath::Local(entry.path.clone()),
                                         is_selected,
@@ -2041,7 +2099,11 @@ impl crate::workspace::Workspace {
                                             is_hidden: entry.name.starts_with('.'),
                                             selected: is_selected,
                                             size_label: format_size_label(entry.kind, entry.size),
-                                            modified_label: format_timestamp(entry.modified_at),
+                                            modified_label: if file_columns.compact_modified {
+                                                format_timestamp_date(entry.modified_at)
+                                            } else {
+                                                format_timestamp(entry.modified_at)
+                                            },
                                         },
                                         EntryPath::Remote(entry.path.clone()),
                                         is_selected,
@@ -2051,7 +2113,7 @@ impl crate::workspace::Workspace {
                             let workspace = workspace.clone();
                             let menu_workspace = workspace.clone();
                             Some(
-                                file_row((row_id_prefix, visible_index), model, cx)
+                                file_row((row_id_prefix, visible_index), model, file_columns, cx)
                                     .on_click(move |event, window, cx| {
                                         workspace.update(cx, |workspace, cx| {
                                             workspace.on_row_clicked(
@@ -2267,8 +2329,8 @@ impl crate::workspace::Workspace {
                 }
             }))
             .child(self.render_pane_tab_bar(slot, cx))
-            .when(!is_empty_target, |pane| {
-                pane.child(path_bar).child(file_table_header(slot_tag, &sort, cx, {
+            .when(show_file_chrome, |pane| {
+                pane.child(path_bar).child(file_table_header(slot_tag, &sort, file_columns, cx, {
                     let entity = cx.entity();
                     move |field, _window, cx| {
                         entity.update(cx, |workspace, cx| {
@@ -2277,7 +2339,7 @@ impl crate::workspace::Workspace {
                     }
                 }))
             })
-            .when(self.pane_filter(slot).is_active(), |pane| {
+            .when(show_file_chrome && self.pane_filter(slot).is_active(), |pane| {
                 let filter = self.pane_filter(slot);
                 let matched = entry_count;
                 let total_after_hidden = visible_counts.after_hidden;

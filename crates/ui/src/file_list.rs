@@ -16,6 +16,56 @@ use crate::theme::{ActiveTheme, TextRoleExt};
 /// the table stays aligned. The name column takes the remaining space.
 pub const SIZE_COLUMN_WIDTH: Pixels = px(80.0);
 pub const MODIFIED_COLUMN_WIDTH: Pixels = px(130.0);
+pub const MODIFIED_COLUMN_COMPACT_WIDTH: Pixels = px(88.0);
+pub const NAME_COLUMN_MIN_WIDTH: Pixels = px(96.0);
+
+/// Which trailing columns a pane can still show without crushing the name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileListColumns {
+    pub show_size: bool,
+    pub show_modified: bool,
+    pub compact_modified: bool,
+}
+
+impl FileListColumns {
+    pub const FULL: Self = Self {
+        show_size: true,
+        show_modified: true,
+        compact_modified: false,
+    };
+
+    pub fn for_pane_width(width: Pixels) -> Self {
+        if width < px(260.0) {
+            Self {
+                show_size: false,
+                show_modified: false,
+                compact_modified: false,
+            }
+        } else if width < px(320.0) {
+            Self {
+                show_size: true,
+                show_modified: false,
+                compact_modified: false,
+            }
+        } else if width < px(420.0) {
+            Self {
+                show_size: true,
+                show_modified: true,
+                compact_modified: true,
+            }
+        } else {
+            Self::FULL
+        }
+    }
+
+    pub fn modified_width(self) -> Pixels {
+        if self.compact_modified {
+            MODIFIED_COLUMN_COMPACT_WIDTH
+        } else {
+            MODIFIED_COLUMN_WIDTH
+        }
+    }
+}
 
 /// Presentational data for one file row. Derived from a
 /// `LocalEntry`/`RemoteEntry` snapshot by the caller.
@@ -33,6 +83,7 @@ pub struct FileRowModel {
 pub fn file_table_header(
     id_scope: impl Into<ElementId>,
     sort: &FileSort,
+    columns: FileListColumns,
     cx: &App,
     on_field: impl Fn(FileSortField, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -99,6 +150,7 @@ pub fn file_table_header(
                     move || format!("file-header-sort-name-{}", selector_scope)
                 })
                 .flex_1()
+                .min_w(NAME_COLUMN_MIN_WIDTH)
                 .pl(ICON_SIZE + px(10.0))
                 .py(px(2.0))
                 .rounded(theme.sizes.button_radius)
@@ -112,53 +164,64 @@ pub fn file_table_header(
                 .aria_label(a11y_label("Name", FileSortField::Name))
                 .test_support(),
         )
-        .child(
-            div()
-                .id(control_id("sort-size"))
-                .debug_selector({
-                    let selector_scope = id_scope.clone();
-                    move || format!("file-header-sort-size-{}", selector_scope)
-                })
-                .w(SIZE_COLUMN_WIDTH)
-                .flex_none()
-                .flex()
-                .justify_end()
-                .py(px(2.0))
-                .rounded(theme.sizes.button_radius)
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover_background).text_color(theme.colors.text))
-                .on_click(move |_event, window, cx| {
-                    size_handler(FileSortField::Size, window, cx);
-                })
-                .child(
-                    column_label("Size", FileSortField::Size)
-                        .debug_selector(|| "file-header-sort-size-label".into()),
-                )
-                .role(Role::Button)
-                .aria_label(a11y_label("Size", FileSortField::Size))
-                .test_support(),
-        )
-        .child(
-            div()
-                .id(control_id("sort-modified"))
-                .debug_selector({
-                    let selector_scope = id_scope.clone();
-                    move || format!("file-header-sort-modified-{}", selector_scope)
-                })
-                .w(MODIFIED_COLUMN_WIDTH)
-                .flex_none()
-                .py(px(2.0))
-                .rounded(theme.sizes.button_radius)
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover_background).text_color(theme.colors.text))
-                .on_click(move |_event, window, cx| {
-                    modified_handler(FileSortField::ModifiedAt, window, cx);
-                })
-                .child(column_label("Last Modified", FileSortField::ModifiedAt))
-                .role(Role::Button)
-                .aria_label(a11y_label("Last Modified", FileSortField::ModifiedAt))
-                .test_support(),
-        )
+        .when(columns.show_size, |header| {
+            header.child(
+                div()
+                    .id(control_id("sort-size"))
+                    .debug_selector({
+                        let selector_scope = id_scope.clone();
+                        move || format!("file-header-sort-size-{}", selector_scope)
+                    })
+                    .w(SIZE_COLUMN_WIDTH)
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .py(px(2.0))
+                    .rounded(theme.sizes.button_radius)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_background).text_color(theme.colors.text))
+                    .on_click(move |_event, window, cx| {
+                        size_handler(FileSortField::Size, window, cx);
+                    })
+                    .child(
+                        column_label("Size", FileSortField::Size)
+                            .debug_selector(|| "file-header-sort-size-label".into()),
+                    )
+                    .role(Role::Button)
+                    .aria_label(a11y_label("Size", FileSortField::Size))
+                    .test_support(),
+            )
+        })
+        .when(columns.show_modified, |header| {
+            header.child(
+                div()
+                    .id(control_id("sort-modified"))
+                    .debug_selector({
+                        let selector_scope = id_scope.clone();
+                        move || format!("file-header-sort-modified-{}", selector_scope)
+                    })
+                    .w(columns.modified_width())
+                    .flex_none()
+                    .py(px(2.0))
+                    .rounded(theme.sizes.button_radius)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_background).text_color(theme.colors.text))
+                    .on_click(move |_event, window, cx| {
+                        modified_handler(FileSortField::ModifiedAt, window, cx);
+                    })
+                    .child(column_label(
+                        if columns.compact_modified {
+                            "Modified"
+                        } else {
+                            "Last Modified"
+                        },
+                        FileSortField::ModifiedAt,
+                    ))
+                    .role(Role::Button)
+                    .aria_label(a11y_label("Last Modified", FileSortField::ModifiedAt))
+                    .test_support(),
+            )
+        })
 }
 
 /// VoiceOver summary for one row: name, kind, then the columns that exist.
@@ -200,6 +263,7 @@ fn readable_column(value: &SharedString) -> Option<&str> {
 pub fn file_row(
     id: impl Into<ElementId>,
     model: FileRowModel,
+    columns: FileListColumns,
     cx: &App,
 ) -> ObservedElement<Stateful<Div>> {
     let theme = cx.theme();
@@ -248,7 +312,7 @@ pub fn file_row(
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(NAME_COLUMN_MIN_WIDTH)
                 .truncate()
                 .text_role(
                     theme,
@@ -261,23 +325,28 @@ pub fn file_row(
                 .text_color(name_color)
                 .child(model.name),
         )
-        .child(
-            div()
-                .w(SIZE_COLUMN_WIDTH)
-                .flex_none()
-                .text_right()
-                .text_role(theme, theme.typography.mono)
-                .text_color(secondary_color)
-                .child(model.size_label),
-        )
-        .child(
-            div()
-                .w(MODIFIED_COLUMN_WIDTH)
-                .flex_none()
-                .text_role(theme, theme.typography.mono)
-                .text_color(secondary_color)
-                .child(model.modified_label),
-        )
+        .when(columns.show_size, |row| {
+            row.child(
+                div()
+                    .w(SIZE_COLUMN_WIDTH)
+                    .flex_none()
+                    .text_right()
+                    .text_role(theme, theme.typography.mono)
+                    .text_color(secondary_color)
+                    .child(model.size_label),
+            )
+        })
+        .when(columns.show_modified, |row| {
+            row.child(
+                div()
+                    .w(columns.modified_width())
+                    .flex_none()
+                    .truncate()
+                    .text_role(theme, theme.typography.mono)
+                    .text_color(secondary_color)
+                    .child(model.modified_label),
+            )
+        })
         .role(Role::ListItem)
         .aria_label(accessibility_label)
         .aria_selected(model.selected)
@@ -317,6 +386,20 @@ pub fn format_size_label(kind: FileKind, size: Option<u64>) -> SharedString {
     match kind {
         FileKind::Directory => SharedString::default(),
         _ => format_size(size),
+    }
+}
+
+/// UTC `YYYY-MM-DD` label for a compact modified column.
+pub fn format_timestamp_date(timestamp: Option<Timestamp>) -> SharedString {
+    let full = format_timestamp(timestamp);
+    if full.as_ref() == "—" {
+        full
+    } else {
+        full.as_ref()
+            .get(..10)
+            .unwrap_or(full.as_ref())
+            .to_string()
+            .into()
     }
 }
 
@@ -368,8 +451,8 @@ mod tests {
     use macsftp_core::Timestamp;
 
     use super::{
-        FileRowModel, file_row_accessibility_label, file_table_header, format_size,
-        format_size_label, format_timestamp,
+        FileListColumns, FileRowModel, file_row_accessibility_label, file_table_header,
+        format_size, format_size_label, format_timestamp, format_timestamp_date,
     };
     use gpui_kit::{IntoElement as _, ParentElement as _};
     use macsftp_core::FileKind;
@@ -387,11 +470,18 @@ mod tests {
             cx: &mut gpui_kit::Context<Self>,
         ) -> impl gpui_kit::IntoElement {
             gpui_kit::div().children([
-                file_table_header("left", &macsftp_core::FileSort::default(), cx, |_, _, _| {})
-                    .into_any_element(),
+                file_table_header(
+                    "left",
+                    &macsftp_core::FileSort::default(),
+                    FileListColumns::FULL,
+                    cx,
+                    |_, _, _| {},
+                )
+                .into_any_element(),
                 file_table_header(
                     "right",
                     &macsftp_core::FileSort::default(),
+                    FileListColumns::FULL,
                     cx,
                     |_, _, _| {},
                 )
@@ -406,7 +496,13 @@ mod tests {
             _window: &mut gpui_kit::Window,
             cx: &mut gpui_kit::Context<Self>,
         ) -> impl gpui_kit::IntoElement {
-            file_table_header("header-harness", &self.sort, cx, |_, _, _| {})
+            file_table_header(
+                "header-harness",
+                &self.sort,
+                FileListColumns::FULL,
+                cx,
+                |_, _, _| {},
+            )
         }
     }
 
@@ -483,6 +579,21 @@ mod tests {
             format_timestamp(Some(Timestamp::from_secs_since_epoch(1_782_909_000))).as_ref(),
             "2026-07-01 12:30"
         );
+        assert_eq!(
+            format_timestamp_date(Some(Timestamp::from_secs_since_epoch(1_782_909_000))).as_ref(),
+            "2026-07-01"
+        );
+    }
+
+    #[test]
+    fn narrow_panes_drop_date_then_columns_before_the_name() {
+        assert_eq!(
+            FileListColumns::for_pane_width(gpui_kit::px(480.0)),
+            FileListColumns::FULL
+        );
+        assert!(FileListColumns::for_pane_width(gpui_kit::px(360.0)).compact_modified);
+        assert!(!FileListColumns::for_pane_width(gpui_kit::px(300.0)).show_modified);
+        assert!(!FileListColumns::for_pane_width(gpui_kit::px(240.0)).show_size);
     }
 
     fn row(

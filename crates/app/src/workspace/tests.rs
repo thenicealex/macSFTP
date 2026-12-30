@@ -637,12 +637,17 @@ fn page_down_moves_by_ten_on_visible_list(cx: &mut TestAppContext) {
         workspace.select_index(PaneSlot::Left, 0, cx);
     });
 
+    cx.run_until_parked();
+    let visible_rows = cx
+        .debug_bounds("left-list-container-viewport")
+        .map(|viewport| ((viewport.size.height / px(28.0)).floor() as usize).max(1))
+        .expect("left list viewport");
     cx.dispatch_action(PageDown);
     workspace.read_with(&cx, |workspace, _cx| {
         assert_eq!(
             workspace.selected_index(PaneSlot::Left),
-            Some(10),
-            "page down steps PAGE_SIZE=10 on the visible list"
+            Some(visible_rows.min(14)),
+            "page down steps by the rows currently on screen"
         );
         let tab = workspace.left_tab().expect("active tab");
         assert_eq!(
@@ -1381,15 +1386,12 @@ fn compact_workspace_scrolls_recent_connections(cx: &mut TestAppContext) {
     let viewport = cx
         .debug_bounds("right-list-container-viewport")
         .expect("right viewport exists");
-    let card = cx
-        .debug_bounds("pane-empty-card-right")
-        .expect("recent connection card is visible");
-    // Overflowing content starts at the top edge (inside the card's own
-    // vertical padding): centering it would push the first row above the
-    // viewport, where neither scrolling nor clipping could bring it back.
+    let connect = cx
+        .debug_bounds("connect-remote-right")
+        .expect("Connect stays pinned above recent connections");
     assert!(
-        card.top() >= viewport.top() && card.top() <= viewport.top() + px(12.0),
-        "overflowing recent connections start at the viewport top: {card:?} in {viewport:?}"
+        connect.top() >= viewport.top() && connect.bottom() <= viewport.bottom(),
+        "Connect stays visible while recent connections overflow: {connect:?} in {viewport:?}"
     );
     let position = viewport.center();
     cx.simulate_event(ScrollEvent {
@@ -1428,16 +1430,21 @@ fn compact_workspace_centers_recent_connections_that_fit(cx: &mut TestAppContext
         let viewport = cx
             .debug_bounds("right-list-container-viewport")
             .expect("right viewport exists");
-        let card = cx
-            .debug_bounds("pane-empty-card-right")
-            .expect("recent connection card is visible");
+        let connect = cx
+            .debug_bounds("connect-remote-right")
+            .expect("Connect stays on the empty remote pane");
+        for selector in ["recent-right-1", "recent-right-2", "recent-right-3"] {
+            let row = cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} stays visible"));
+            assert!(
+                row.top() >= viewport.top() && row.bottom() <= viewport.bottom(),
+                "a short recent list stays fully visible: {row:?} in {viewport:?}"
+            );
+        }
         assert!(
-            card.size.height < viewport.size.height,
-            "fixture card must fit the viewport: {card:?} in {viewport:?}"
-        );
-        assert!(
-            (card.center().y - viewport.center().y).abs() < px(2.0),
-            "a card that fits is vertically centered: {card:?} in {viewport:?}"
+            connect.top() >= viewport.top() && connect.bottom() <= viewport.bottom(),
+            "Connect stays visible with a short recent list: {connect:?} in {viewport:?}"
         );
     }
 }
@@ -2127,6 +2134,60 @@ fn settings_profiles_section_lists_saved_profiles(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_servers_compact_opens_detail_and_returns_to_list(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let profile = macsftp_core::ConnectionProfile::new(
+            ProfileId(1),
+            "Work Server",
+            "box.example.ts.net",
+            "alex",
+            AuthMethod::Password {
+                secret_ref: macsftp_core::SecretRef::keychain_ref(ProfileId(1), "password"),
+            },
+        );
+        save_profile_fixture(cx, profile);
+        workspace.surface = WorkspaceSurface::Settings;
+        workspace.set_settings_section(SettingsSection::Profiles, cx);
+    });
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("settings-servers-list").is_some(),
+        "compact Servers starts on the list"
+    );
+    assert!(
+        cx.debug_bounds("settings-servers-detail").is_none(),
+        "compact Servers hides the editor until a server is opened"
+    );
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.select_profile_in_settings(ProfileId(1), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings-servers-detail").is_some(),
+        "opening a server shows the editor"
+    );
+    assert!(
+        cx.debug_bounds("settings-servers-list").is_none(),
+        "compact editor replaces the list"
+    );
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.close_servers_detail(cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings-servers-list").is_some(),
+        "Back returns to the server list"
+    );
+    assert!(cx.debug_bounds("settings-servers-detail").is_none());
+}
+
+#[gpui_kit::test]
 fn settings_profile_list_overflow_uses_custom_scrollbar(cx: &mut TestAppContext) {
     let (workspace, mut cx, _channels) = init_workspace(cx);
 
@@ -2294,6 +2355,7 @@ fn profile_editor_scrolls_at_minimum_window_size(cx: &mut TestAppContext) {
         workspace.surface = WorkspaceSurface::Settings;
         workspace.settings.section = SettingsSection::Profiles;
         workspace.settings.profile_editor = Some(editor);
+        workspace.settings.servers_detail_open = true;
         cx.notify();
     });
     cx.simulate_resize(size(px(720.0), px(480.0)));
@@ -10540,7 +10602,7 @@ fn regenerate_workspace_ux_evidence() {
         for _ in 0..4 {
             window.dispatch_event(
                 gpui_kit::PlatformInput::Scroll(ScrollEvent {
-                    position: point(px(540.0), px(180.0)),
+                    position: point(px(540.0), px(260.0)),
                     delta: ScrollDelta::Pixels(point(px(0.0), px(-120.0))),
                     ..Default::default()
                 }),
@@ -10552,9 +10614,9 @@ fn regenerate_workspace_ux_evidence() {
     cx.run_until_parked();
     capture(&mut cx, "light-recents-scroll-720x480.png");
 
-    // Capture 4 (light): a classified connection failure. The remote pane leads
-    // with the error title and keeps its message on a second line, next to the
-    // single-line empty state in the local pane.
+    // Capture 4 (light): a classified connection failure. The remote pane hides
+    // the path bar and file header, leads with the error title, and keeps its
+    // message on a second line next to the single-line empty state.
     cx.update(|cx| {
         workspace
             .downgrade()
@@ -10569,7 +10631,8 @@ fn regenerate_workspace_ux_evidence() {
                         "The server stopped responding",
                         "No answer for 30 seconds while listing /var/www. \
                          The network may have dropped.",
-                    ),
+                    )
+                    .with_retryable(true),
                 };
                 cx.notify();
             })
@@ -10983,6 +11046,43 @@ fn regenerate_workspace_ux_evidence() {
     cx.run_until_parked();
     cx.run_until_parked();
     capture(&mut cx, "light-connect-form-720x480.png");
+
+    // Capture 16b (light): a saved Jump Host server shows the read-only route
+    // on the Connect form so the user can see how the session will travel.
+    cx.update(|cx| {
+        workspace
+            .downgrade()
+            .update_in(cx, |workspace, window, cx| {
+                let jump = ConnectionProfile::new(
+                    ProfileId(1),
+                    "Bastion",
+                    "bastion.example.com",
+                    "jump",
+                    AuthMethod::SshAgent { socket_path: None },
+                );
+                save_profile_fixture(cx, jump);
+                let mut app = ConnectionProfile::new(
+                    ProfileId(2),
+                    "App",
+                    "app.example.com",
+                    "alex",
+                    AuthMethod::Password {
+                        secret_ref: macsftp_core::SecretRef::keychain_ref(ProfileId(2), "password"),
+                    },
+                );
+                app.route = macsftp_core::ConnectionRoute::JumpHost {
+                    profile_id: ProfileId(1),
+                };
+                save_profile_fixture(cx, app);
+                workspace.select_connect_profile(ProfileId(2), cx);
+                window.focus(&workspace.modal_focus, cx);
+                cx.notify();
+            })
+            .expect("workspace must be live");
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    capture(&mut cx, "light-connect-form-route-720x480.png");
 
     // Capture 17 (light): the delete confirmation. It shares the task-modal
     // padding, the 5px nested-list radius and the token-derived danger badge.
@@ -18715,35 +18815,45 @@ fn directory_search_arrow_keys_work_while_query_input_is_focused(cx: &mut TestAp
 fn window_chrome_transfer_pill_prioritizes_active_failed_paused_queued_and_limits() {
     use crate::workspace::render::{WindowTransferPillTone, window_chrome_transfer_pill};
 
-    assert!(window_chrome_transfer_pill(0, 0, 0, 0, None, None).is_none());
+    assert!(window_chrome_transfer_pill(0, 0, 0, 0, 0, None, None).is_none());
 
     let limit_only =
-        window_chrome_transfer_pill(0, 0, 0, 0, None, Some("↑ 500 KB/s".into())).expect("limit");
+        window_chrome_transfer_pill(0, 0, 0, 0, 0, None, Some("↑ 500 KB/s".into())).expect("limit");
     assert_eq!(limit_only.label.as_ref(), "↑ 500 KB/s");
     assert_eq!(limit_only.tone, WindowTransferPillTone::Accent);
+
+    let waiting = window_chrome_transfer_pill(1, 0, 0, 0, 1, None, None).expect("waiting");
+    assert_eq!(waiting.label.as_ref(), "Needs choice");
+    assert_eq!(waiting.tone, WindowTransferPillTone::Warning);
 
     let active = window_chrome_transfer_pill(
         2,
         1,
         3,
         1,
+        0,
         Some(2.0 * 1024.0 * 1024.0),
         Some("↓ 5 MB/s".into()),
     )
     .expect("active");
     assert!(active.label.contains("2 active"), "got {}", active.label);
-    assert_eq!(active.tone, WindowTransferPillTone::Accent);
+    assert!(
+        active.label.contains("1 failed"),
+        "failed work stays visible beside active work, got {}",
+        active.label
+    );
+    assert_eq!(active.tone, WindowTransferPillTone::Error);
     assert!(active.tooltip.contains("↓ 5 MB/s"));
 
-    let failed = window_chrome_transfer_pill(0, 1, 0, 2, None, None).expect("failed");
+    let failed = window_chrome_transfer_pill(0, 1, 0, 2, 0, None, None).expect("failed");
     assert_eq!(failed.label.as_ref(), "2 failed");
     assert_eq!(failed.tone, WindowTransferPillTone::Error);
 
-    let paused = window_chrome_transfer_pill(0, 1, 2, 0, None, None).expect("paused");
+    let paused = window_chrome_transfer_pill(0, 1, 2, 0, 0, None, None).expect("paused");
     assert_eq!(paused.label.as_ref(), "1 paused");
     assert_eq!(paused.tone, WindowTransferPillTone::Warning);
 
-    let queued = window_chrome_transfer_pill(0, 0, 3, 0, None, None).expect("queued");
+    let queued = window_chrome_transfer_pill(0, 0, 3, 0, 0, None, None).expect("queued");
     assert_eq!(queued.label.as_ref(), "3 queued");
     assert_eq!(queued.tone, WindowTransferPillTone::Accent);
 }
@@ -18878,4 +18988,681 @@ fn search_overlays_dismiss_on_scrim_click_and_stay_open_on_card_click(cx: &mut T
             "clicking empty scrim backdrop must close directory search modal"
         );
     });
+}
+
+#[gpui_kit::test]
+fn host_key_mismatch_pane_hides_retry_and_shows_fingerprints(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update(&mut cx, |workspace, cx| {
+        let tab = workspace
+            .right_tab_mut()
+            .expect("fixture has an active right tab");
+        tab.switch_to_remote("prod.example.com", false);
+        let mut error = UserFacingError::new(
+            ErrorCode::HostKeyMismatch,
+            "Server Identity Changed",
+            "The identity of prod.example.com:22 differs from the saved one.",
+        );
+        error.detail = Some(
+            "Expected SHA256:expected-fingerprint, got SHA256:actual-fingerprint.".to_string(),
+        );
+        tab.remote_mut().expect("remote").connection = ConnectionState::Failed { error };
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("retry-connect-remote-right").is_none(),
+        "a host-key mismatch must not offer Try Again"
+    );
+    assert!(
+        cx.debug_bounds("edit-connection-failed-right").is_some(),
+        "the mismatch pane must offer Edit Connection"
+    );
+    let detail = cx
+        .debug_bounds("empty-state-detail")
+        .expect("mismatch fingerprints must be visible");
+    let title = cx
+        .debug_bounds("empty-state-message")
+        .expect("mismatch title");
+    assert!(
+        title.bottom() <= detail.top(),
+        "fingerprints sit under the title: {title:?} {detail:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn failed_remote_pane_hides_file_chrome(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update(&mut cx, |workspace, cx| {
+        let tab = workspace
+            .right_tab_mut()
+            .expect("fixture has an active right tab");
+        tab.switch_to_remote("prod.example.com", false);
+        tab.remote_mut().expect("remote").connection = ConnectionState::Failed {
+            error: UserFacingError::new(
+                ErrorCode::NetworkTimeout,
+                "The server stopped responding",
+                "No answer for 30 seconds.",
+            )
+            .with_retryable(true),
+        };
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("file-header-sort-name-right").is_none(),
+        "a failed remote pane must not keep the file-table header"
+    );
+    assert!(
+        cx.debug_bounds("path-bar-separator-right-navigation-breadcrumb")
+            .is_none(),
+        "a failed remote pane must not keep the path bar"
+    );
+    assert!(
+        cx.debug_bounds("retry-connect-remote-right").is_some(),
+        "a retryable failure still offers Try Again"
+    );
+}
+
+#[gpui_kit::test]
+fn local_pane_shows_loading_instead_of_empty_folder(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    cx.run_until_parked();
+    workspace.update(&mut cx, |workspace, cx| {
+        let tab = workspace
+            .left_tab_mut()
+            .expect("fixture has an active left tab");
+        let local = tab.local_mut().expect("left tab starts local");
+        local.entries.clear();
+        local.error = None;
+        local.is_loading = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("loading-state-message").is_some(),
+        "an unfinished local read must show Loading files"
+    );
+    assert!(
+        cx.debug_bounds("empty-state-message").is_none(),
+        "an unfinished local read must not claim the folder is empty"
+    );
+}
+
+#[gpui_kit::test]
+fn connect_form_shows_jump_host_and_proxy_command_routes(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |_workspace, _window, cx| {
+        let jump = ConnectionProfile::new(
+            ProfileId(1),
+            "Bastion",
+            "bastion.example.com",
+            "jump",
+            AuthMethod::SshAgent { socket_path: None },
+        );
+        save_profile_fixture(cx, jump);
+        let mut app = ConnectionProfile::new(
+            ProfileId(2),
+            "App",
+            "app.example.com",
+            "alex",
+            AuthMethod::SshAgent { socket_path: None },
+        );
+        app.route = macsftp_core::ConnectionRoute::JumpHost {
+            profile_id: ProfileId(1),
+        };
+        save_profile_fixture(cx, app);
+        let mut proxied = ConnectionProfile::new(
+            ProfileId(3),
+            "Proxy",
+            "proxy.example.com",
+            "alex",
+            AuthMethod::SshAgent { socket_path: None },
+        );
+        proxied.route = macsftp_core::ConnectionRoute::ProxyCommand {
+            command: "ssh -W %h:%p bastion".into(),
+        };
+        save_profile_fixture(cx, proxied);
+    });
+
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_connect_form(window, cx);
+        workspace.select_connect_profile(ProfileId(2), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connect-route").is_some(),
+        "selecting a jump-host server must show the route on the connect form"
+    );
+
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.select_connect_profile(ProfileId(3), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connect-route").is_some(),
+        "selecting a ProxyCommand server must show the route on the connect form"
+    );
+    assert!(
+        cx.debug_bounds("connect-proxy-warning").is_some(),
+        "ProxyCommand must warn that the command runs on this Mac"
+    );
+}
+
+#[gpui_kit::test]
+fn collapsed_transfer_status_uses_text_not_color_alone(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let now = Timestamp::from_secs_since_epoch(1);
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.transfer_drawer.open = false;
+        cx.notify();
+    });
+    cx.update(|_window, cx| {
+        cx.apply_transfer_event(
+            &TransferEvent::PlanStarted(Box::new(TransferPlanSnapshot {
+                plan: macsftp_core::TransferPlan {
+                    id: TransferPlanId(40),
+                    root_job_id: TransferId(40),
+                    remote_connection_key: None,
+                    source_root: TransferEndpoint::Local(LocalPath::new("/tmp/wait.txt")),
+                    destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/wait.txt")),
+                    state: TransferPlanState::Queued,
+                    planned_count: 1,
+                    total_bytes: Some(10),
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::default(),
+                },
+                root_job: TransferJob {
+                    id: TransferId(40),
+                    direction: TransferDirection::Upload,
+                    source: TransferEndpoint::Local(LocalPath::new("/tmp/wait.txt")),
+                    destination: TransferEndpoint::Remote(RemotePath::new("/srv/wait.txt")),
+                    state: TransferState::WaitingForConflictDecision {
+                        plan_id: TransferPlanId(40),
+                        request_id: ConflictRequestId(40),
+                    },
+                    metadata_policy: macsftp_core::MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::default(),
+                    warnings: Vec::new(),
+                    created_at: now,
+                },
+            })),
+            now,
+        );
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("status-transfers-summary").is_some(),
+        "the collapsed status bar must spell out transfer state in text"
+    );
+    let pill = cx
+        .debug_bounds("window-transfer-pill")
+        .expect("collapsed chrome must show a transfer summary");
+    assert!(pill.size.width > px(0.0));
+}
+
+#[gpui_kit::test]
+fn cancelled_transfer_row_says_cancelled_not_skipped(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let now = Timestamp::from_secs_since_epoch(1);
+    cx.update(|_window, cx| {
+        cx.apply_transfer_event(
+            &TransferEvent::PlanStarted(Box::new(TransferPlanSnapshot {
+                plan: macsftp_core::TransferPlan {
+                    id: TransferPlanId(50),
+                    root_job_id: TransferId(50),
+                    remote_connection_key: None,
+                    source_root: TransferEndpoint::Local(LocalPath::new("/tmp/cancel.txt")),
+                    destination_root: TransferEndpoint::Remote(RemotePath::new("/srv/cancel.txt")),
+                    state: TransferPlanState::Queued,
+                    planned_count: 1,
+                    total_bytes: Some(10),
+                    child_jobs: Vec::new(),
+                    conflict_policy: ConflictPolicy::default(),
+                },
+                root_job: TransferJob {
+                    id: TransferId(50),
+                    direction: TransferDirection::Upload,
+                    source: TransferEndpoint::Local(LocalPath::new("/tmp/cancel.txt")),
+                    destination: TransferEndpoint::Remote(RemotePath::new("/srv/cancel.txt")),
+                    state: TransferState::Queued,
+                    metadata_policy: macsftp_core::MetadataPolicy::default(),
+                    conflict_policy: ConflictPolicy::default(),
+                    warnings: Vec::new(),
+                    created_at: now,
+                },
+            })),
+            now,
+        );
+        cx.apply_transfer_event(
+            &TransferEvent::PlanCancelled {
+                plan_id: TransferPlanId(50),
+            },
+            now,
+        );
+    });
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.transfer_drawer.open = true;
+        workspace.transfer_drawer.set_expanded(
+            crate::workspace::view_state::TransferSection::Completed,
+            true,
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |_workspace, cx| {
+        let job = cx
+            .transfers()
+            .find_job(TransferId(50))
+            .expect("cancelled job remains visible");
+        assert_eq!(job.state, TransferState::Skipped);
+        assert_eq!(
+            cx.transfers()
+                .find_plan(TransferPlanId(50))
+                .expect("plan")
+                .state,
+            TransferPlanState::Cancelled
+        );
+    });
+    assert!(
+        cx.debug_bounds("transfer-state-50").is_some(),
+        "the cancelled row must expose its state label"
+    );
+    workspace.read_with(&cx, |_workspace, cx| {
+        let job = cx
+            .transfers()
+            .find_job(TransferId(50))
+            .expect("cancelled job remains visible");
+        assert_eq!(
+            crate::workspace::transfer_render::transfer_job_status_label(job, cx.transfers()),
+            "Cancelled"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn escape_defers_transfer_conflict_without_cancelling_the_job(cx: &mut TestAppContext) {
+    let (workspace, mut cx, channels) = init_workspace(cx);
+    let prompt = TransferConflictPrompt {
+        request_id: ConflictRequestId(11),
+        plan_id: TransferPlanId(4),
+        transfer_id: TransferId(12),
+        source: TransferEndpoint::Local(LocalPath::new("/tmp/source.txt")),
+        destination: TransferEndpoint::Remote(RemotePath::new("/srv/existing.txt")),
+        source_size: Some(11),
+        source_modified_at: None,
+        destination_size: None,
+        destination_modified_at: None,
+    };
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        cx.apply_transfer_event(
+            &TransferEvent::Conflict(prompt.clone()),
+            Timestamp(std::time::SystemTime::now()),
+        );
+        workspace.present_transfer_conflict(prompt.clone(), window, cx);
+        workspace.cancel_active_modal(window, cx);
+    });
+    while channels.command_rx.try_recv().is_ok() {}
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(
+            !workspace.has_transfer_conflict_modal(prompt.request_id),
+            "Escape hides the conflict sheet"
+        );
+        assert!(
+            cx.transfers()
+                .pending_conflicts
+                .iter()
+                .any(|pending| pending.id == prompt.request_id),
+            "Escape must leave the job waiting for a choice"
+        );
+        assert_eq!(
+            workspace.top_overlay(cx),
+            None,
+            "a deferred conflict is not a blocking overlay"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn command_palette_cannot_cover_an_unresolved_transfer_conflict(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let prompt = TransferConflictPrompt {
+        request_id: ConflictRequestId(13),
+        plan_id: TransferPlanId(5),
+        transfer_id: TransferId(14),
+        source: TransferEndpoint::Local(LocalPath::new("/tmp/source.txt")),
+        destination: TransferEndpoint::Remote(RemotePath::new("/srv/existing.txt")),
+        source_size: Some(11),
+        source_modified_at: None,
+        destination_size: None,
+        destination_modified_at: None,
+    };
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.open_command_palette(window, cx);
+        assert!(workspace.palette.open);
+        workspace.present_transfer_conflict(prompt.clone(), window, cx);
+        workspace.open_command_palette(window, cx);
+    });
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, cx| {
+        assert!(
+            !workspace.palette.open,
+            "the command palette must not cover an unresolved conflict"
+        );
+        assert_eq!(
+            workspace.top_overlay(cx),
+            Some(crate::workspace::modals::OverlayKind::TransferConflict)
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn compact_launcher_keeps_connect_visible_while_recents_scroll(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update(&mut cx, |_workspace, cx| {
+        for index in 0..6 {
+            cx.resources_mut()
+                .recents
+                .upsert(macsftp_storage::RecentEntryInput {
+                    host: format!("recent-{index}.example.com"),
+                    port: 22,
+                    username: "operator".into(),
+                    profile_id: None,
+                    display_name: None,
+                    last_remote_path: None,
+                    last_connected_at: index,
+                })
+                .expect("seed recent connection fixture");
+        }
+        cx.notify();
+    });
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+
+    let viewport = cx
+        .debug_bounds("right-list-container-viewport")
+        .expect("right viewport exists");
+    let connect = cx
+        .debug_bounds("connect-remote-right")
+        .expect("Connect stays on the empty remote pane");
+    assert!(
+        connect.top() >= viewport.top() && connect.bottom() <= viewport.bottom(),
+        "Connect must stay inside the short pane: {connect:?} in {viewport:?}"
+    );
+
+    let position = viewport.center();
+    cx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let connect_after = cx
+        .debug_bounds("connect-remote-right")
+        .expect("Connect remains after scrolling recents");
+    assert!(
+        connect_after.top() >= viewport.top() && connect_after.bottom() <= viewport.bottom(),
+        "scrolling recent connections must not hide Connect: {connect_after:?} in {viewport:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn narrow_pane_keeps_the_name_column_readable(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let (fixture, base) = temp_local_fixture("narrow-name");
+    std::fs::write(fixture.join("quarterly-report.pdf"), b"x").expect("write file");
+    set_local_path_and_wait(&workspace, &mut cx, base);
+    workspace.update(&mut cx, |workspace, cx| {
+        workspace.pane_split_ratio = 0.20;
+        cx.notify();
+    });
+    cx.simulate_resize(size(px(1200.0), px(600.0)));
+    cx.run_until_parked();
+
+    let name = cx
+        .debug_bounds("file-header-sort-name-left")
+        .expect("name header");
+    assert!(
+        name.size.width >= px(96.0),
+        "a narrow pane must keep the name column readable: {name:?}"
+    );
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[gpui_kit::test]
+fn narrow_breadcrumb_keeps_the_current_directory_readable(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let left_id = workspace.left_tab().expect("left").id;
+        workspace.switch_tab_to_local(
+            left_id,
+            LocalPath::new("/tmp/macsftp-narrow-pane-long-segment-left"),
+            window,
+            cx,
+        );
+        workspace.pane_split_ratio = 0.20;
+        cx.notify();
+    });
+    cx.simulate_resize(size(px(1200.0), px(600.0)));
+    cx.run_until_parked();
+
+    let last = cx
+        .debug_bounds("breadcrumb-segment-left-2")
+        .or_else(|| cx.debug_bounds("breadcrumb-segment-left-1"))
+        .expect("current directory segment");
+    assert!(
+        last.size.width >= px(72.0),
+        "the current directory must stay readable in a narrow pane: {last:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn keyboard_selection_scrolls_just_into_view(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let (fixture, base) = temp_local_fixture("keyboard-scroll");
+    for index in 0..40 {
+        std::fs::write(fixture.join(format!("f{index:02}.txt")), b"x").expect("write file");
+    }
+    set_local_path_and_wait(&workspace, &mut cx, base);
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.select_index(PaneSlot::Left, 0, cx);
+    });
+    cx.run_until_parked();
+
+    for _ in 0..24 {
+        cx.dispatch_action(SelectNextEntry);
+        cx.run_until_parked();
+    }
+
+    workspace.read_with(&cx, |workspace, _| {
+        let selected = workspace
+            .selected_index(PaneSlot::Left)
+            .expect("keyboard selection");
+        let handle = workspace.scroll_handle(PaneSlot::Left);
+        let state = handle.0.borrow();
+        let scrolled = -state.base_handle.offset().y;
+        let viewport = state
+            .last_item_size
+            .expect("list viewport is measured")
+            .item
+            .height;
+        let row_height = px(28.0);
+        let item_top = row_height * selected as f32;
+        let item_bottom = item_top + row_height;
+        assert!(
+            scrolled > px(0.0),
+            "moving past the first screen must scroll the list: selected={selected} scrolled={scrolled:?}"
+        );
+        assert!(
+            item_top >= scrolled && item_bottom <= scrolled + viewport,
+            "the selected row must stay inside the viewport: selected={selected} scrolled={scrolled:?} viewport={viewport:?}"
+        );
+        assert!(
+            scrolled < item_top,
+            "the selected row must stay at the bottom edge, not jump to the top: selected={selected} scrolled={scrolled:?}"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[gpui_kit::test]
+fn page_down_moves_by_the_visible_row_count(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let (fixture, base) = temp_local_fixture("page-visible");
+    for index in 0..40 {
+        std::fs::write(fixture.join(format!("f{index:02}.txt")), b"x").expect("write file");
+    }
+    set_local_path_and_wait(&workspace, &mut cx, base);
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.select_index(PaneSlot::Left, 0, cx);
+    });
+    cx.run_until_parked();
+
+    let visible_rows = cx
+        .debug_bounds("left-list-container-viewport")
+        .map(|viewport| ((viewport.size.height / px(28.0)).floor() as usize).max(1))
+        .expect("left list viewport");
+    cx.dispatch_action(PageDown);
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.selected_index(PaneSlot::Left),
+            Some(visible_rows),
+            "page down steps by the rows currently on screen"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[gpui_kit::test]
+fn arrow_keys_end_type_select(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let (fixture, base) = temp_local_fixture("arrow-type-select");
+    std::fs::write(fixture.join("alpha.txt"), b"a").expect("write alpha");
+    std::fs::write(fixture.join("beta.txt"), b"b").expect("write beta");
+    set_local_path_and_wait(&workspace, &mut cx, base);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        workspace.focus_pane(PaneSlot::Left, window, cx);
+    });
+    type_letter(&mut cx, "b");
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.pane_type_select(PaneSlot::Left).prefix(),
+            "b",
+            "typing starts a type-select prefix"
+        );
+    });
+    cx.dispatch_action(SelectNextEntry);
+    workspace.read_with(&cx, |workspace, _| {
+        assert!(
+            workspace
+                .pane_type_select(PaneSlot::Left)
+                .prefix()
+                .is_empty(),
+            "arrow keys must end type-select"
+        );
+    });
+    let _ = std::fs::remove_dir_all(&fixture);
+}
+
+#[gpui_kit::test]
+fn compact_settings_escape_returns_to_the_server_list(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        let profile = macsftp_core::ConnectionProfile::new(
+            ProfileId(1),
+            "Work Server",
+            "box.example.com",
+            "alex",
+            AuthMethod::Password {
+                secret_ref: macsftp_core::SecretRef::keychain_ref(ProfileId(1), "password"),
+            },
+        );
+        save_profile_fixture(cx, profile);
+        workspace.surface = WorkspaceSurface::Settings;
+        workspace.set_settings_section(SettingsSection::Profiles, cx);
+    });
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.select_profile_in_settings(ProfileId(1), cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(CancelActiveModal);
+    cx.run_until_parked();
+
+    workspace.read_with(&cx, |workspace, _| {
+        assert_eq!(
+            workspace.surface,
+            WorkspaceSurface::Settings,
+            "Escape on a compact server editor returns to the list"
+        );
+    });
+    assert!(
+        cx.debug_bounds("settings-servers-list").is_some(),
+        "the compact server list is visible again"
+    );
+    assert!(cx.debug_bounds("settings-servers-detail").is_none());
+}
+
+#[gpui_kit::test]
+fn compact_settings_import_cancel_returns_to_the_server_list(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.surface = WorkspaceSurface::Settings;
+        workspace.set_settings_section(SettingsSection::Profiles, cx);
+        workspace.open_ssh_config_import(cx);
+    });
+    cx.simulate_resize(size(px(720.0), px(480.0)));
+    cx.run_until_parked();
+    workspace.update_in(&mut cx, |workspace, _window, cx| {
+        workspace.close_ssh_config_import(cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("settings-servers-list").is_some(),
+        "cancelling import returns to the compact server list"
+    );
+    assert!(cx.debug_bounds("settings-servers-detail").is_none());
+}
+
+#[gpui_kit::test]
+fn delete_confirm_lists_the_selected_file_names(cx: &mut TestAppContext) {
+    let (workspace, mut cx, _channels) = init_workspace(cx);
+    let (fixture, base) = temp_local_fixture("delete-names");
+    std::fs::write(fixture.join("alpha-report.pdf"), b"a").expect("file");
+    std::fs::write(fixture.join("beta-notes.txt"), b"b").expect("file");
+    set_local_path_and_wait(&workspace, &mut cx, base);
+    workspace.update_in(&mut cx, |workspace, window, cx| {
+        let paths: Vec<EntryPath> = workspace
+            .left_tab()
+            .expect("tab")
+            .local()
+            .expect("local")
+            .entries
+            .iter()
+            .map(|entry| EntryPath::Local(entry.path.clone()))
+            .collect();
+        if let Some(tab) = workspace.left_tab_mut() {
+            tab.selection.selected_paths = paths;
+        }
+        workspace.state.focused_slot = PaneSlot::Left;
+        workspace.request_delete_selection(window, cx);
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("delete-confirm-names").is_some(),
+        "the delete confirmation lists the files that will be removed"
+    );
+    let _ = std::fs::remove_dir_all(&fixture);
 }

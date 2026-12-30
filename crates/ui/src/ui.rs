@@ -13,8 +13,9 @@ pub use components::{
     text_tooltip,
 };
 pub use file_list::{
-    FileRowModel, MODIFIED_COLUMN_WIDTH, SIZE_COLUMN_WIDTH, file_row, file_table_header,
-    format_size, format_size_label, format_timestamp,
+    FileListColumns, FileRowModel, MODIFIED_COLUMN_COMPACT_WIDTH, MODIFIED_COLUMN_WIDTH,
+    NAME_COLUMN_MIN_WIDTH, SIZE_COLUMN_WIDTH, file_row, file_table_header, format_size,
+    format_size_label, format_timestamp, format_timestamp_date,
 };
 pub use icon::{ICON_SIZE, IconName, icon};
 pub use input::{

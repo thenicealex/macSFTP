@@ -457,7 +457,7 @@ impl crate::workspace::Workspace {
             tab.selection.selected_paths = vec![path];
         }
         self.scroll_handle(slot)
-            .scroll_to_item(visible_index, ScrollStrategy::Top);
+            .scroll_to_item(visible_index, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -466,6 +466,7 @@ impl crate::workspace::Workspace {
         if entry_count == 0 {
             return;
         }
+        self.pane_type_select_mut(slot).clear();
         let next_index = match self.selected_index(slot) {
             Some(current) => {
                 (current as isize + offset).clamp(0, entry_count as isize - 1) as usize
@@ -513,7 +514,7 @@ impl crate::workspace::Workspace {
             tab.selection.selected_paths = paths;
         }
         self.scroll_handle(slot)
-            .scroll_to_item(end, ScrollStrategy::Top);
+            .scroll_to_item(end, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -527,6 +528,7 @@ impl crate::workspace::Workspace {
         if entry_count == 0 {
             return;
         }
+        self.pane_type_select_mut(slot).clear();
         let current = self.selected_index(slot).unwrap_or(0);
         let edge = self.selection_edge_visible_index(slot).unwrap_or(current);
         let next = (edge as isize + offset).clamp(0, entry_count as isize - 1) as usize;
@@ -556,10 +558,21 @@ impl crate::workspace::Workspace {
         if entry_count == 0 {
             return;
         }
+        self.pane_type_select_mut(slot).clear();
         let current = self.selected_index(slot).unwrap_or(0);
-        let next = (current as isize + direction * PAGE_SIZE as isize)
+        let next = (current as isize + direction * self.visible_page_size(slot) as isize)
             .clamp(0, entry_count as isize - 1) as usize;
         self.select_index(slot, next, cx);
+    }
+
+    fn visible_page_size(&self, slot: PaneSlot) -> usize {
+        let row_height = px(28.0);
+        self.scroll_handle(slot)
+            .0
+            .borrow()
+            .last_item_size
+            .map(|size| ((size.item.height / row_height).floor() as usize).max(1))
+            .unwrap_or(PAGE_SIZE)
     }
 
     pub(crate) fn open_entry_at(
@@ -820,6 +833,7 @@ impl crate::workspace::Workspace {
                 if !tab.accepts_local_result(request_epoch, &path) {
                     return;
                 }
+                tab.finish_local_read(request_epoch);
                 let sort = tab.sort.clone();
                 match result {
                     Ok(mut entries) => {

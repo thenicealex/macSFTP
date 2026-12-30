@@ -35,6 +35,14 @@ struct DeleteConfirmPresentation {
     title: String,
     subtitle: String,
     icon: IconName,
+    names: Vec<String>,
+}
+
+fn delete_entry_name(entry: &FsEntryRef) -> String {
+    Path::new(entry.path.as_str())
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.path.as_str().to_string())
 }
 
 fn delete_confirm_presentation(
@@ -42,12 +50,9 @@ fn delete_confirm_presentation(
     location: DeleteLocation<'_>,
 ) -> DeleteConfirmPresentation {
     let count = entries.len();
+    let names: Vec<String> = entries.iter().map(delete_entry_name).collect();
     let title = if count == 1 {
-        let name = Path::new(entries[0].path.as_str())
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| entries[0].path.as_str().to_string());
-        format!("Delete \u{201C}{name}\u{201D}?")
+        format!("Delete \u{201C}{}\u{201D}?", names[0])
     } else {
         format!("Delete {count} items?")
     };
@@ -66,6 +71,7 @@ fn delete_confirm_presentation(
         title,
         subtitle,
         icon,
+        names,
     }
 }
 
@@ -1728,7 +1734,9 @@ impl crate::workspace::Workspace {
         let presentation =
             delete_confirm_presentation(&state.entries, self.delete_confirm_location(&state.scope));
 
-        let card = native_modal_card(&theme, 292.0)
+        let names = presentation.names.clone();
+        let show_name_list = names.len() > 1;
+        let card = native_modal_card(&theme, 360.0)
             .items_center()
             .key_context("DeleteConfirmModal")
             .track_focus(&self.modal_focus)
@@ -1752,7 +1760,6 @@ impl crate::workspace::Workspace {
                     .mt(px(14.0))
                     .w_full()
                     .text_center()
-                    .truncate()
                     .text_role(&theme, theme.typography.title)
                     .font_weight(FontWeight::BOLD)
                     .text_color(theme.colors.text)
@@ -1763,11 +1770,35 @@ impl crate::workspace::Workspace {
                     .mt(px(6.0))
                     .w_full()
                     .text_center()
-                    .truncate()
                     .text_role(&theme, theme.typography.body)
                     .text_color(theme.colors.text_muted)
                     .child(presentation.subtitle),
             )
+            .when(show_name_list, |card| {
+                card.child(
+                    div()
+                        .id("delete-confirm-names")
+                        .debug_selector(|| "delete-confirm-names".into())
+                        .mt(px(12.0))
+                        .w_full()
+                        .max_h(px(132.0))
+                        .overflow_y_scroll()
+                        .rounded(theme.sizes.button_radius)
+                        .bg(theme.colors.surface)
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(names.into_iter().map(|name| {
+                            div()
+                                .w_full()
+                                .text_role(&theme, theme.typography.secondary)
+                                .text_color(theme.colors.text)
+                                .child(name)
+                        })),
+                )
+            })
             .child(
                 div()
                     .mt(px(20.0))
@@ -1989,6 +2020,9 @@ mod delete_confirm_presentation_tests {
         assert_eq!(presentation.title, "Delete 10 items?");
         assert_eq!(presentation.subtitle, "Permanent on this Mac.");
         assert_eq!(presentation.icon, IconName::File);
+        assert_eq!(presentation.names.len(), 10);
+        assert_eq!(presentation.names[0], "item-0");
+        assert_eq!(presentation.names[9], "item-9");
     }
 
     #[test]

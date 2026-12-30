@@ -16,24 +16,25 @@ The dark-maximized and light form-focus captures remain the original 2026-10-11 
 | [Dark, 720×480](dark-720x480.jpg) | Theme colors, centered queue guidance and the outward focus ring on the Base connection button |
 | [Dark, maximized](dark-wide.jpg) | Resizing retains balanced pane layout and drawer height |
 | [Light focus, 720×480](light-focus-720x480.jpg) | Connection shortcut opens the form; Tab moves to Port with a visible focus ring |
-| [Recent connections, 720×480](light-recents-scroll-720x480.jpg) | The shared scrollbar reaches the last of six recent connections without clipping the final row |
-| [Failed connection, 720×480](light-failed-connection-720x480.jpg) | A classified error leads with its title and keeps the message on a muted second line |
+| [Recent connections, 720×480](light-recents-scroll-720x480.jpg) | Connect, Tailscale, Local Files and Servers stay pinned while the recent list scrolls to the last of six rows |
+| [Failed connection, 720×480](light-failed-connection-720x480.jpg) | A classified error hides the path bar and file header, leads with its title, and keeps the message on a muted second line |
 | [Command palette, 720×480](light-palette-720x480.jpg) | The scrim token dims the workspace behind the elevated palette card |
 | [Two tabs, 720×480](light-two-tabs-720x480.jpg) | The inactive tab hides its close button; the active tab keeps it |
 | [Type-select, 720×480](light-type-select-720x480.jpg) | Typing `b` jumps the selection to the first match; the list stays complete and the filter bar stays hidden |
 | [Settings General, 720×480](light-settings-general-720x480.jpg) | Three sections in the sidebar; the behavior switches and the start of the transfer preferences stay visible while the form scrolls instead of clipping |
 | [Settings Editor, 720×480](dark-settings-editor-720x480.jpg) | The editor page owns the external-editor field and association rules; dark theme tokens apply to the whole surface |
-| [Settings Saved Connections, 720×480](light-settings-saved-connections-720x480.jpg) | The profile list and its selected editor share one surface; at the minimum window the editor stacks labels above its fields, and no credential value is rendered |
+| [Settings Saved Connections, 720×480](light-settings-saved-connections-720x480.jpg) | At the minimum window Servers opens on the card list; each card shows the route and SSH or Tailscale, and no credential value is rendered |
 | [Settings General, dark, 720×480](dark-settings-general-720x480.jpg) | The same switches keep their track/knob contrast on the dark surface |
-| [Settings General, 1024×720](light-settings-general-1024x720.jpg) | The 640pt form stays centered in the remaining pane; sections keep 16.25px gaps and single controls sit outside cards |
-| [Settings General, 1280×800](light-settings-general-1280x800.jpg) | The form measure does not stretch with the window; the sidebar keeps its 176px width |
-| [Settings General, 1440×900](light-settings-general-1440x900.jpg) | Extra width becomes outer margin; title, description, and content keep their grouping |
+| [Settings General, 1024×720](light-settings-general-1024x720.jpg) | The 620pt form stays left-aligned beside the sidebar; sections keep 16.25px gaps and single controls sit outside cards |
+| [Settings General, 1280×800](light-settings-general-1280x800.jpg) | The form measure does not stretch with the window; extra width stays on the right |
+| [Settings General, 1440×900](light-settings-general-1440x900.jpg) | Extra width stays on the right; title and content keep their grouping |
 | [Workspace, 1280×800](light-1280x800.jpg) | The shell keeps its fixed chrome and splits the width between the panes; recent rows stay aligned with the Name column |
-| [Saved Connections, 1280×800](light-settings-saved-connections-1280x800.jpg) | Above 820pt the editor returns to its 112px label column beside the fields; the 640pt form stays centered in the detail pane |
-| [Saved Connections, long values, 720×480](light-settings-saved-connections-long-720x480.jpg) | A long name and endpoint truncate in the list; the compact editor stacks labels above fields so the host and username keep the detail width |
+| [Saved Connections, 1280×800](light-settings-saved-connections-1280x800.jpg) | Above 820pt the list and editor share the surface; the editor returns to its 112px label column beside the fields |
+| [Saved Connections, long values, 720×480](light-settings-saved-connections-long-720x480.jpg) | Opening a server replaces the list; the compact editor stacks labels above fields so the host and username keep the detail width, and Back to Servers returns to the list |
 | [Editor, long rule, 720×480](light-settings-editor-long-720x480.jpg) | A long pattern and app name ellipsize inside the rule row, keeping **Remove** in place; the full values are available as tooltips |
 | [Connect form, 720×480](light-connect-form-720x480.jpg) | The masked password field matches the ordinary fields — height, 5px radius, control type and 3px focus ring — and renders bullets |
-| [Delete confirmation, 720×480](light-delete-confirm-720x480.jpg) | The task modal pads 13px; the name list takes the 5px control radius; the danger badge is the error token at 15% |
+| [Connect form route, 720×480](light-connect-form-route-720x480.jpg) | Selecting a Jump Host server shows the read-only route; Cancel and Connect stay visible at the minimum window |
+| [Delete confirmation, 720×480](light-delete-confirm-720x480.jpg) | The confirmation lists the selected names; the title wraps instead of truncating a long name |
 | [Keyboard-interactive, dark, 720×480](dark-keyboard-interactive-720x480.jpg) | Masked and echoed sign-in fields share the input contract on the dark surface |
 
 Refresh the headless captures with (the test writes PNGs because the renderer hands back RGBA; the committed files are JPEG):
@@ -50,7 +51,8 @@ for name in light-720x480 dark-720x480 light-recents-scroll-720x480 \
     light-1280x800 light-settings-saved-connections-1280x800 \
     light-settings-saved-connections-long-720x480 \
     light-settings-editor-long-720x480 \
-    light-connect-form-720x480 light-delete-confirm-720x480 \
+    light-connect-form-720x480 light-connect-form-route-720x480 \
+    light-delete-confirm-720x480 \
     dark-keyboard-interactive-720x480; do
     sips -s format jpeg -s formatOptions high "$name.png" --out "$name.jpg" && rm "$name.png"
 done
@@ -68,4 +70,8 @@ The 2026-10-28 adaptation pass added long-value evidence at the minimum window: 
 
 The 2026-10-28 polish pass made the components agree with the documented system: the connect form's password and passphrase fields now use the same 19.5px input as every other field (5px radius, 11.375px control type, 3px focus ring) instead of a 26px mono field with no ring; the delete confirmation and keyboard-interactive prompts pad 13px like the other task modals; the profile picker starts at the field column (96px label + 6.5px gap) and its rows take the 5px control radius; the delete name list uses that radius and its danger badge is the error token at 15% instead of a fixed red; the transfer progress rail starts under its title, and the status-bar dot is 8px like the tab dot. Three captures were added for the connect form and the two prompts.
 
-Validation: `bash scripts/check.sh` (839 tests plus 2 ignored across the workspace, including 45 UI tests), Clippy with `-D warnings`, formatting, architecture isolation and sensitive-log checks passed. These captures document disconnected workspace behavior; live SFTP and active-transfer visuals were outside this layout change.
+The 2026-12-30 recovery pass refreshed every capture: a failed remote pane no longer keeps the path bar or file header, and a Jump Host server shows its route on the Connect form without clipping Cancel or Connect at 720×480. Host-key mismatch fingerprints, local Loading files, collapsed transfer text, and conflict Escape deferral are covered by UI tests rather than extra captures.
+
+The same day's second pass pins Connect, Tailscale, Local Files and Servers above the recent list, so scrolling six connections at 720×480 no longer hides Connect. Narrow panes keep the current directory readable and drop the time column before the name. Keyboard selection scrolls the selected row just into view, Page Up/Down steps by the visible rows, and arrow keys end type-select. Compact Settings Escape and import Cancel return to the server list. The delete confirmation lists the selected names. Compact Settings return, keyboard scrolling and the narrow name column are covered by UI tests.
+
+Validation: `bash scripts/check.sh` (1193 tests plus 2 ignored across the workspace), Clippy with `-D warnings`, formatting, architecture isolation and sensitive-log checks passed. These captures document disconnected workspace behavior; live SFTP and active-transfer visuals were outside this layout change.

@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Settings layout exploration</title>
+    <link rel="stylesheet" href="../../tokens.css" />
+    <link rel="stylesheet" href="../../preview.css" />
+    <link rel="stylesheet" href="settings.css" />
+  </head>
+  <body class="settings-lab">
+    <header class="toolbar">
+      <h1>Settings layout</h1>
+      <div class="toolbar-actions">
+        <a class="chip" href="../../index.html">Catalog</a>
+        <button class="chip" type="button" data-viewport-toggle="compact" aria-pressed="true">720×480</button>
+        <button class="chip" type="button" data-viewport-toggle="wide" aria-pressed="false">Wide</button>
+        <button class="chip" type="button" data-theme-toggle aria-pressed="false">Light</button>
+      </div>
+    </header>
+
+    <div class="settings-stage">
+      <div class="window-frame" data-window-frame data-viewport="compact">
+        <div class="settings-app">
+          <div class="settings-titlebar">
+            <h1>Settings</h1>
+            <div class="spacer"></div>
+            <button class="set-button" type="button">Done</button>
+          </div>
+
+          <div class="settings-body">
+            <nav class="settings-nav" aria-label="Settings sections">
+              <button type="button" data-section="general" aria-current="page">
+                <span class="nav-icon" aria-hidden="true"></span>
+                General
+              </button>
+              <button type="button" data-section="editor" aria-current="false">
+                <span class="nav-icon" aria-hidden="true"></span>
+                Editor
+              </button>
+              <button type="button" data-section="servers" aria-current="false">
+                <span class="nav-icon" aria-hidden="true"></span>
+                Servers
+              </button>
+            </nav>
+
+            <div class="settings-main">
+              <section class="set-scroll" data-panel="general">
+                <div class="set-column">
+                  <h2>General</h2>
+
+                  <div class="group">
+                    <h3>Appearance</h3>
+                    <div class="card">
+                      <div class="row theme-row">
+                        <div class="row-copy"><strong>Theme</strong></div>
+                        <div class="theme-tiles">
+                          <button class="theme-tile" type="button" aria-pressed="true">
+                            <span class="theme-preview auto"></span>
+                            Auto
+                          </button>
+                          <button class="theme-tile" type="button" aria-pressed="false">
+                            <span class="theme-preview light"></span>
+                            Light
+                          </button>
+                          <button class="theme-tile" type="button" aria-pressed="false">
+                            <span class="theme-preview dark"></span>
+                            Dark
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="group">
+                    <h3>Behavior</h3>
+                    <div class="card">
+                      <div class="row">
+                        <div class="row-copy"><strong>Confirm before delete</strong></div>
+                        <button class="switch" type="button" aria-pressed="true" aria-label="Confirm before delete"><i></i></button>
+                      </div>
+                      <div class="row">
+                        <div class="row-copy"><strong>Show hidden local files</strong></div>
+                        <button class="switch" type="button" aria-pressed="false" aria-label="Show hidden local files"><i></i></button>
+                      </div>
+                      <div class="row">
+                        <div class="row-copy"><strong>Show hidden server files</strong></div>
+                        <button class="switch" type="button" aria-pressed="false" aria-label="Show hidden server files"><i></i></button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="group">
+                    <h3>Transfers</h3>
+                    <div class="card">
+                      <div class="row">
+                        <div class="row-copy"><strong>Preserve modification time</strong></div>
+                        <button class="switch" type="button" aria-pressed="true" aria-label="Preserve modification time"><i></i></button>
+                      </div>
+                      <div class="row">
+                        <div class="row-copy"><strong>Preserve permissions</strong></div>
+                        <button class="switch" type="button" aria-pressed="true" aria-label="Preserve permissions"><i></i></button>
+                      </div>
+                      <div class="row">
+                        <div class="row-copy">
+                          <strong>Notify on background transfers</strong>
+                          <span>Show a notification when a transfer finishes, fails, or needs attention.</span>
+                        </div>
+                        <button class="switch" type="button" aria-pressed="true" aria-label="Notify on background transfers"><i></i></button>
+                      </div>
+                      <div class="row">
+                        <div class="row-copy">
+                          <strong>Upload speed limit (KB/s)</strong>
+                          <span>Leave blank or 0 for unlimited.</span>
+                        </div>
+                        <input class="set-field" type="text" inputmode="numeric" aria-label="Upload speed limit" />
+                      </div>
+                      <div class="row">
+                        <div class="row-copy">
+                          <strong>Download speed limit (KB/s)</strong>
+                          <span>Leave blank or 0 for unlimited.</span>
+                        </div>
+                        <input class="set-field" type="text" inputmode="numeric" aria-label="Download speed limit" />
+                      </div>
+                      <div class="chips" aria-label="Excluded from folder transfers">
+                        <span class="chip-rule">.DS_Store</span>
+                        <span class="chip-rule">node_modules</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="group">
+                    <h3>Diagnostics</h3>
+                    <div class="card">
+                      <div class="row">
+                        <div class="row-copy"><strong>Diagnostic logs</strong></div>
+                        <button class="set-button" type="button">Show Logs</button>
+                      </div>
+                      <div class="row">
+                        <div class="row-copy"><strong>Version details</strong></div>
+                        <button class="set-button" type="button">Copy Version Info</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="set-scroll" data-panel="editor" hidden>
+                <div class="set-column">
+                  <h2>Editor</h2>
+                  <div class="group">
+                    <h3>Default Editor</h3>
+                    <div class="card">
+                      <div class="editor-default">
+                        <input id="external-editor" class="set-field wide" type="text" placeholder="Default app" aria-label="Default editor" />
+                      </div>
+                    </div>
+                  </div>
+                  <div class="group">
+                    <h3>File Associations</h3>
+                    <div class="card">
+                      <div class="rule-list" data-rule-list></div>
+                      <div class="empty-rules" data-rule-empty hidden>No file associations configured.</div>
+                      <div class="rule-add">
+                        <input class="set-field" type="text" placeholder="*.rs" aria-label="Filename pattern" data-rule-pattern />
+                        <input class="set-field" type="text" placeholder="Visual Studio Code" aria-label="Editor name" data-rule-app />
+                        <button class="set-button primary" type="button" data-rule-add>Add Rule</button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="servers" data-panel="servers" data-servers data-view="list" hidden>
+                <div class="servers-list">
+                  <div class="servers-list-head">
+                    <input class="set-field" type="search" placeholder="Filter servers" aria-label="Filter servers" />
+                    <button class="set-button" type="button" aria-label="Add Server">+</button>
+                    <button class="set-button" type="button">Import SSH Config…</button>
+                  </div>
+                  <div class="servers-meta"><span>Servers</span><span>4</span></div>
+                  <button
+                    class="server-row"
+                    type="button"
+                    data-server="production"
+                    data-name="Production"
+                    data-host="prod.example.com"
+                    data-user="deploy"
+                    aria-current="true"
+                    aria-label="Production, deploy@prod.example.com:22, Direct, SSH"
+                  >
+                    <span class="server-copy">
+                      <strong>Production</strong>
+                      <span>deploy@prod.example.com:22</span>
+                    </span>
+                    <span class="server-tags">
+                      <span class="server-tag" data-kind="direct">Direct</span>
+                      <span class="server-tag" data-kind="ssh">SSH</span>
+                    </span>
+                  </button>
+                  <button
+                    class="server-row"
+                    type="button"
+                    data-server="staging"
+                    data-name="Staging"
+                    data-host="staging.example.com"
+                    data-user="alex"
+                    aria-current="false"
+                    aria-label="Staging, alex@staging.example.com:22, Direct, Tailscale"
+                  >
+                    <span class="server-copy">
+                      <strong>Staging</strong>
+                      <span>alex@staging.example.com:22</span>
+                    </span>
+                    <span class="server-tags">
+                      <span class="server-tag" data-kind="direct">Direct</span>
+                      <span class="server-tag" data-kind="tailscale">Tailscale</span>
+                    </span>
+                  </button>
+                  <button
+                    class="server-row"
+                    type="button"
+                    data-server="bastion"
+                    data-name="Bastion"
+                    data-host="db.internal"
+                    data-user="ops"
+                    aria-current="false"
+                    aria-label="Bastion, ops@db.internal:22, Jump Host, SSH"
+                  >
+                    <span class="server-copy">
+                      <strong>Bastion</strong>
+                      <span>ops@db.internal:22</span>
+                    </span>
+                    <span class="server-tags">
+                      <span class="server-tag" data-kind="jump">Jump Host</span>
+                      <span class="server-tag" data-kind="ssh">SSH</span>
+                    </span>
+                  </button>
+                  <button
+                    class="server-row"
+                    type="button"
+                    data-server="lab"
+                    data-name="Lab"
+                    data-host="lab.example.com"
+                    data-user="ci"
+                    aria-current="false"
+                    aria-label="Lab, ci@lab.example.com:22, ProxyCommand, Tailscale"
+                  >
+                    <span class="server-copy">
+                      <strong>Lab</strong>
+                      <span>ci@lab.example.com:22</span>
+                    </span>
+                    <span class="server-tags">
+                      <span class="server-tag" data-kind="proxy">ProxyCommand</span>
+                      <span class="server-tag" data-kind="tailscale">Tailscale</span>
+                    </span>
+                  </button>
+                </div>
+
+                <div class="servers-editor">
+                  <div class="back-row">
+                    <button class="set-button" type="button" data-servers-back>Back to Servers</button>
+                  </div>
+                  <div class="set-column">
+                    <h2 data-server-title>Edit Server</h2>
+                    <div class="group">
+                      <h3>Server Details</h3>
+                      <div class="card">
+                        <div class="field-stack">
+                          <label for="server-name">Server Name</label>
+                          <input id="server-name" class="set-field wide" data-server-name type="text" value="Production" />
+                        </div>
+                        <div class="field-stack">
+                          <label for="server-host">Server Address</label>
+                          <input id="server-host" class="set-field wide" data-server-host type="text" value="prod.example.com" />
+                        </div>
+                        <div class="field-stack">
+                          <label for="server-port">Port</label>
+                          <input id="server-port" class="set-field wide" type="text" value="22" />
+                        </div>
+                        <div class="field-stack">
+                          <label for="server-user">Username</label>
+                          <input id="server-user" class="set-field wide" data-server-user type="text" value="deploy" />
+                        </div>
+                      </div>
+                    </div>
+                    <div class="group">
+                      <h3>Authentication</h3>
+                      <div class="card">
+                        <div class="field-stack">
+                          <label>Sign-In Method</label>
+                          <div class="segment">
+                            <button type="button" aria-pressed="true">Password</button>
+                            <button type="button" aria-pressed="false">Key File</button>
+                            <button type="button" aria-pressed="false">Server Prompts</button>
+                            <button type="button" aria-pressed="false">SSH Agent</button>
+                          </div>
+                        </div>
+                        <div class="field-stack">
+                          <label for="server-password">Password</label>
+                          <input id="server-password" class="set-field wide" type="password" placeholder="leave blank to keep" />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script src="../../preview.js"></script>
+    <script src="settings.js"></script>
+  </body>
+</html>

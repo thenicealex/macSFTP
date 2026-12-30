@@ -555,6 +555,12 @@ impl crate::workspace::Workspace {
         if self.has_transfer_conflict_modal(prompt.request_id) {
             return;
         }
+        self.deferred_transfer_conflicts.remove(&prompt.request_id);
+        if self.palette.open {
+            self.palette.open = false;
+            self.palette.input.clear();
+            self.palette.selected = 0;
+        }
         let request_id = prompt.request_id;
         let default_rename = copy_name(&prompt.destination);
         self.state
@@ -782,9 +788,49 @@ impl crate::workspace::Workspace {
         ) {
             return;
         }
+        self.deferred_transfer_conflicts.remove(&prompt.request_id);
         self.remove_conflict_modal(prompt.request_id, cx);
         self.restore_focus_after_modal(window, cx);
         cx.notify();
+    }
+
+    /// Hide the conflict sheet without deciding. The job stays waiting, and
+    /// the user can reopen the same request from the transfer row.
+    pub(crate) fn defer_transfer_conflict(
+        &mut self,
+        request_id: ConflictRequestId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state
+            .modals
+            .active
+            .retain(|modal| modal.request_id() != Some(ModalRequestId::Conflict(request_id)));
+        self.deferred_transfer_conflicts.insert(request_id);
+        self.modal_inputs.conflict_rename_error = None;
+        self.modal_inputs.conflict_rename_expanded = false;
+        self.restore_focus_after_modal(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn has_deferred_transfer_conflict(&self, request_id: ConflictRequestId) -> bool {
+        self.deferred_transfer_conflicts.contains(&request_id)
+    }
+
+    pub(crate) fn reopen_transfer_conflict(
+        &mut self,
+        request_id: ConflictRequestId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conflict) = cx.transfers().find_conflict(request_id).cloned() else {
+            return;
+        };
+        self.present_transfer_conflict(
+            crate::event_coordinator::conflict_prompt(conflict),
+            window,
+            cx,
+        );
     }
     pub(crate) fn submit_transfer_rename(
         &mut self,
@@ -831,7 +877,7 @@ impl crate::workspace::Workspace {
                 window.focus(&self.modal_focus, cx);
                 cx.notify();
             } else {
-                self.resolve_transfer_conflict(&prompt, ConflictDecision::CancelJob, window, cx);
+                self.defer_transfer_conflict(prompt.request_id, window, cx);
             }
         } else if keystroke.key == "enter" && !keystroke.modifiers.modified() {
             cx.stop_propagation();
@@ -941,7 +987,18 @@ impl crate::workspace::Workspace {
             OverlayKind::GoToPath => self.close_go_to_path(window, cx),
             OverlayKind::About => self.close_about(window, cx),
             OverlayKind::ProfileDeleteConfirm => self.cancel_delete_profile(window, cx),
-            OverlayKind::SettingsSurface => self.leave_settings(window, cx),
+            OverlayKind::SettingsSurface => {
+                let compact = window.viewport_size().width
+                    < px(crate::workspace::settings_render::COMPACT_SETTINGS_MAX_WIDTH);
+                if compact
+                    && self.settings.section == SettingsSection::Profiles
+                    && self.settings.servers_detail_open
+                {
+                    self.close_servers_detail(cx);
+                } else {
+                    self.leave_settings(window, cx);
+                }
+            }
             OverlayKind::EditConflict => {
                 if let Some(id) = self.active_edit_conflict_session(cx) {
                     self.resolve_edit_conflict(
@@ -1005,12 +1062,7 @@ impl crate::workspace::Workspace {
                     window.focus(&self.modal_focus, cx);
                     cx.notify();
                 } else if let Some(prompt) = self.active_transfer_conflict_prompt().cloned() {
-                    self.resolve_transfer_conflict(
-                        &prompt,
-                        ConflictDecision::CancelJob,
-                        window,
-                        cx,
-                    );
+                    self.defer_transfer_conflict(prompt.request_id, window, cx);
                 }
             }
         }
@@ -2056,6 +2108,58 @@ impl crate::workspace::Workspace {
                 }))
                 .child(label)
         };
+
+        if let Some(route) = form.route_display(&profiles) {
+            let mut route_block = div()
+                .id("connect-route")
+                .debug_selector(|| "connect-route".to_string())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(96.0))
+                                .flex_none()
+                                .text_role(&theme, theme.typography.label)
+                                .text_color(theme.colors.text_muted)
+                                .child("Route"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_role(&theme, theme.typography.body)
+                                .text_color(theme.colors.text)
+                                .child(route.label),
+                        ),
+                );
+            if let Some(detail) = route.detail {
+                route_block = route_block.child(
+                    div()
+                        .pl(px(104.0))
+                        .text_role(&theme, theme.typography.mono)
+                        .text_color(theme.colors.text_muted)
+                        .child(detail),
+                );
+            }
+            if route.proxy_warning {
+                route_block = route_block.child(
+                    div()
+                        .id("connect-proxy-warning")
+                        .debug_selector(|| "connect-proxy-warning".to_string())
+                        .pl(px(104.0))
+                        .text_role(&theme, theme.typography.secondary)
+                        .text_color(theme.colors.warning)
+                        .child("This command runs on this Mac. Do not put a password in it."),
+                );
+            }
+            card = card.child(route_block);
+        }
 
         card = card
             .child(

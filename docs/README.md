@@ -24,6 +24,8 @@
 | [`../CHANGELOG.md`](../CHANGELOG.md) | 已发布及未发布的用户可见、安全和兼容性变化 |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | 开发、验证、架构边界和文档同步要求 |
 | [`../SECURITY.md`](../SECURITY.md) | 漏洞报告方式和必须保持的安全边界 |
+| [`../DESIGN.md`](../DESIGN.md) | 视觉 token 与设计方向；`prototypes/tokens.css` 是它的 HTML 预览副本 |
+| [`../prototypes/`](../prototypes/) | 尚未定稿的静态 HTML 界面探索；确认后的外观以 GPUI 实现和视觉证据为准 |
 
 ## 维护规则
 

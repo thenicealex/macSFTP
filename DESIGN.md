@@ -70,12 +70,13 @@ sizes:
 
 ## Direction: Precision Developer Workbench
 
-macSFTP uses a high-contrast, restrained developer-tool aesthetic across both the native GPUI app (`crates/ui`, `crates/app`) and the product website (`website/`):
+macSFTP uses a high-contrast, restrained developer-tool aesthetic across the native GPUI app (`crates/ui`, `crates/app`), the product website (`website/`), and the static UI explorations in `prototypes/` (`prototypes/tokens.css` is a preview copy of these tokens):
 
 - **Stepped neutral surfaces**: Dark mode uses Carbon Zinc (`#111214` canvas, `#17191c` chrome, `#1f2226` elevated overlays, `#282b30` hairlines); Light mode uses Architectural Stone (`#fcfcfd` canvas, `#f3f4f6` chrome, `#ffffff` elevated overlays, `#e2e4e8` hairlines).
 - **Single calibrated accent**: Cobalt (`#3b82f6` dark / `#2563eb` light) is reserved for primary actions, focus indicators, folders, active sorting, and 2px left selection bars.
 - **Hairlines over heavy chrome**: Regions separate with 1px borders or subtle surface tint; modal metadata blocks use `surface` fill without nested card borders.
 - **Fixed-meaning status colors**: `error`, `warning`, `success`, and `info` never change semantic role and always pair with text or shape.
+- **Server card labels**: Settings server cards mark route and transport with text plus a tinted chip. Direct is neutral, Jump Host blue, ProxyCommand purple, SSH teal, and Tailscale rose. These chips are category labels, not status.
 
 ## Motion & Accessibility
 

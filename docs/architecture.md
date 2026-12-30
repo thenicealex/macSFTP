@@ -240,9 +240,9 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - 两个 pane 之间有可拖动的分隔条：分栏以比例存储（不是像素），窗口改变尺寸后两侧保持同样的相对平衡；拖动 1:1 跟随指针，任一侧不得小于内容区的 20%，**并且不得窄于 300pt**——20% 在 720pt 窗口下只有 142pt，装不下路径栏的四组控件。窗口窄到两个 pane 都达不到 300pt 时退回 50/50，而不是把一侧压扁。pane 的 flex 三属性必须与 `flex_1()` 同义（grow 带比例、shrink 1、basis 0），否则长路径会挤动另一个 pane。
 - 拖拽的锚点是分隔条**自身**在窗口中的位置，不是指针位置：指针可能落在分隔条盒内的任何一点，用指针当锚点会让分隔条在第一次移动时跳到指针一侧。位移量按指针自抓取点起的行程计算。
 - transfer drawer 默认位于底部，可以折叠，不能遮挡主文件列表；折叠后 status bar 仍须简要提示 active 或 failed transfer。
-- 空文件夹、加载和无匹配状态填满列表 viewport 后居中；`Empty` 与未连接的远端 pane 居中显示入口及说明，最近连接列表保持靠上以便扫描，并用各栏独立的 scrollbar（`PaneUi::empty_scroll`）保证短窗口中仍可访问全部入口。
+- 空文件夹、加载和无匹配状态填满列表 viewport 后居中；`Empty` 与未连接的远端 pane 把 Connect / Local Files / Servers 钉在入口区，最近连接单独滚动。短窗口里滚动最近连接不得把 Connect 滚出视野；各栏独立的 scrollbar（`PaneUi::empty_scroll`）只作用于最近连接列表。
 - 调整 pane 或窗口尺寸时，双栏 Tab Bar（横向滚动 + 固定右侧 `+` 按钮）、路径栏、表头、滚动区域和空状态布局必须保持完整且零溢出。
-- 路径栏按功能成组：导航（后退、前进、上级、刷新）、面包屑、文件操作（复制路径、隐藏文件切换 `eye.svg` / `eye_off.svg`、新建文件夹、删除）、方向传输（左栏 `→`、右栏 `←`，覆盖全部四种可用双栏组合：`Local ↔ Remote` 显示 Upload/Download、`Local ↔ Local` 显示 `"Copy to Right/Left Pane"`、双侧已连接 `Remote ↔ Remote` 显示 `"Transfer to Right/Left Pane"`；未连接或 `Empty` 组合禁用并给出清晰 tooltip）；组间用 1px 竖线分隔，图标命中区保持冻结的 26×22，窄 pane（含 300pt 分栏边界与 720×480 窗口）下优先保证面包屑末段（当前目录）可见。
+- 路径栏按功能成组：导航（后退、前进、上级、刷新）、面包屑、文件操作（复制路径、隐藏文件切换 `eye.svg` / `eye_off.svg`、新建文件夹、删除）、方向传输（左栏 `→`、右栏 `←`，覆盖全部四种可用双栏组合：`Local ↔ Remote` 显示 Upload/Download、`Local ↔ Local` 显示 `"Copy to Right/Left Pane"`、双侧已连接 `Remote ↔ Remote` 显示 `"Transfer to Right/Left Pane"`；未连接或 `Empty` 组合禁用并给出清晰 tooltip）；组间用 1px 竖线分隔，图标命中区保持冻结的 26×22，窄 pane（含 300pt 分栏边界与 720×480 窗口）下优先保证面包屑末段（当前目录）可见，必要时收成 `/ … / 当前目录`，末段至少保留 72pt。
 - 空状态只提供下一步操作（如 `Open Connection`、`Choose Local Folder`、`Retry`），不含长篇功能说明。
 - 文件列表、传输列表、tab、路径栏和状态栏保持紧凑；组件高度稳定，hover、loading、progress 不引发布局变化。
 - 状态栏消息是单次动作的瞬时结果，必须过期（`StatusLine::LIFETIME`，6s）：`show_status` 在写入时启动一次性 timer，到点用 generation guard 清除自己的那条，更晚的消息不能被更早的 timer 清掉。后台目录读取只允许退役自己设置的 "Loading files on your Mac…" 行，不得清除用户在加载期间得到的其它消息。
@@ -266,7 +266,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 - 文件列表必须虚拟化，10k entries 不创建长期 row entity；表头显示排序状态；selection 绑定稳定 id/path，禁止绑定 row index。
 - 表头遵循 macOS Sonoma / Sequoia 原生表格规范：表头标签采用 Medium 字重，当前排序列高亮突出（Semibold 字重与系统强调色排序指示箭头），各列支持圆角悬浮背景反馈。
 - 文件行遵循 macOS 原生列表规范：行选中与悬浮采用圆角嵌入式胶囊（inset pill，5px 圆角，内嵌 4px 边距与表头对齐线精确匹配），选中行采用系统强调色浅透明高亮背景且文件名呈现 Medium 字重，未选中行支持即时微弱圆角悬浮背景；文件大小与修改时间列采用等宽字体保持列内严格对齐。
-- 键盘导航覆盖上/下、page up/down、home/end、shift 多选和 enter 默认动作；directory、file、symlink 和 hidden row 有可区分但克制的 icon 或 marker；hover action 易于发现但不改变列宽或 row 高度。
+- 键盘导航覆盖上/下、page up/down、home/end、shift 多选和 enter 默认动作；directory、file、symlink 和 hidden row 有可区分但克制的 icon 或 marker；hover action 易于发现但不改变列宽或 row 高度。方向键把选中行刚好滚进视野，不把已可见的行钉到顶部；Page Down / Page Up 按当前列表可见行数翻页。方向键、翻页、Home / End 结束 type-select。窄 pane 先把修改时间收成日期，再隐藏修改时间列，必要时再隐藏大小列，文件名列保持至少 96pt。
 - 聚焦的 pane 里键入字母是 Finder 式 type-select：前缀累积约 1 秒（连续按键继续同一前缀；超时、导航、切 tab、Escape 后重置），跳到第一个匹配项并滚动到它，从当前 selection 之后扫描并在末尾回绕，所以重复按同一字母会依次跳过匹配项；前缀匹配不到时退回最后键入的字符、不改变 selection。列表不缩小、不出现筛选栏。筛选只保留显式入口：⌘F（Filter Files）、菜单/palette 命令或筛选字段本身，筛选栏出现后键入才进入筛选。
 - ⌘C / ⌘V 作用于文件，采用 Finder 语义：⌘C 记住当前 pane 的选区（同时把路径写入系统剪贴板，方便粘到终端），⌘V 在**另一侧** pane 粘贴即触发对应的上传、下载、本地复制（`LocalCopy`）或远端流式中转（`RemoteTransfer`）。同一个 tab 内粘贴不做搬动并给出清晰状态提示；需要同目录复制时可在对侧打开同一路径。
 - Enter 打开选中项、F2 重命名，不采用 Finder 的 Return=重命名：行内编辑需要 macOS 完整键盘访问的路径，且会让 Enter 的语义随 selection 状态漂移；重命名另有 File 菜单项与 palette 命令，F2 不是唯一入口。
@@ -279,7 +279,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 ### 12.4 安全决策显式
 
 - Host key unknown modal 必须展示 host、port、key type、fingerprint、known_hosts 写入目标和主操作。
-- Host key mismatch 必须阻断连接，主操作只能是取消或查看详情，不得把“继续连接”作为默认操作。
+- Host key mismatch 必须阻断连接，主操作只能是取消或查看详情，不得把“继续连接”作为默认操作。失败栏展示完整 expected / actual 指纹，不可重试错误不提供 Try Again。
 - 所有安全 modal 绑定 request id 和 session epoch；modal 过期后确认按钮必须失效。
 - 密码、passphrase、私钥完整路径不得出现在 UI 错误、日志预览、tooltip 或复制文本中；credential modal 不得在标题或说明中暴露 secret 值。
 
@@ -304,7 +304,7 @@ Profile 更新由 `ProfileStore` 协调：校验请求和 route → 写入或读
 
 ### 12.6 远端 pane 状态
 
-remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Connecting`（显示目标 host 和可取消操作）、`AwaitingHostKey`（保留列表上下文，由 modal 提供安全决策）、`LoadingDirectory`（保留旧列表时标记 refreshing，首次加载可以显示 skeleton 或 spinner）、`Loaded`（列表、排序、selection、路径）和 `Error`（可理解的错误信息和恢复操作）。
+remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Connecting`（显示目标 host 和可取消操作）、`AwaitingHostKey`（保留列表上下文，由 modal 提供安全决策）、`LoadingDirectory`（保留旧列表时标记 refreshing，首次加载可以显示 skeleton 或 spinner）、`Loaded`（列表、排序、selection、路径）和 `Error`（可理解的错误信息和恢复操作）。未连接、连接中、等待 host key 或失败时隐藏路径栏、表头和文件操作，避免看起来像空文件夹。本地目录首次读取尚未返回时显示 Loading files，不得显示空文件夹。
 
 ### 12.7 Tab 设计
 
@@ -328,11 +328,11 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - conflict 不是错误；等待用户决策时 row 状态必须是 `WaitingForConflictDecision`，不能显示为 failed。
 - 面板默认展开 160px，保留手动调整、最小高度和全局队列所有权；面板内提供收起按钮，底部常驻 Transfers 入口，不改变传输执行或连接安全语义。
 - 空队列提示在可用空间居中，采用双行层级（ lead 提示与次级说明）；面板高度至少 90px 时显示上传/下载说明，更小高度隐藏说明并裁切内容，保留调整入口。
-- 底部状态栏（Status Bar）提供 7px 语义圆点与连接状态文字、1px 竖线分隔的选中项计数，以及常驻的 Transfers 抽屉切换按钮。
+- 底部状态栏（Status Bar）提供 7px 语义圆点与连接状态文字、1px 竖线分隔的选中项计数，以及常驻的 Transfers 抽屉切换按钮。抽屉收起时，顶栏摘要和状态栏 Transfers 入口必须用文字写出 `Needs choice`、`N active`、`N failed`，不能只靠颜色。用户取消的任务显示 Cancelled，冲突跳过仍显示 Skipped。
 
 ### 12.9 Modal 与 Popover
 
-- modal 只用于 host key、credential、transfer conflict、edit conflict、destructive confirm 和 error details；必须有标题、简短说明、主操作、取消/关闭操作和 request 绑定。`OverlayKind::ALL` 覆盖含 `EditConflict` 在内的全部阻塞浮层；阻塞浮层显示期间必须拦截 Workspace 级 tab/pane 导航快捷键以防穿透。
+- modal 只用于 host key、credential、transfer conflict、edit conflict、destructive confirm 和 error details；必须有标题、简短说明、主操作、取消/关闭操作和 request 绑定。删除确认在多选时列出将删除的文件名；单选长文件名完整换行显示，不得截成省略号。`OverlayKind::ALL` 覆盖含 `EditConflict` 在内的全部阻塞浮层；阻塞浮层显示期间必须拦截 Workspace 级 tab/pane 导航快捷键以防穿透。
 - 双栏并发 modal（HostKey、KeyboardInteractive、EditConflict）按优先级解析可见顶层：当前聚焦栏活动 tab 优先，其次对侧活动 tab；后台 tab 入队的 modal 只有真正成为当前可见 `top_overlay()` 时才抢占 `modal_focus`，所有 modal 关闭/提交均收敛到统一 `restore_focus_after_modal` 焦点恢复栈（队列非空时把焦点移到下一个顶层浮层，清空后才还给当前 `focused_slot`）。
 - 面向具体 tab 的浮层（`ConnectForm`、`GoToPathUi`、`InlineEdit`、`DeleteConfirmState`、`ChmodModal`、`DirectorySearchModal`、`LargeEditConfirm`、`LargeCompareConfirm`、`LargePreviewConfirm`）打开时捕获不可变 `target_tab_id`（大文件对比绑定涉事远端 tab），提交时显式按目标 tab 寻址并刷新远端 epoch，禁止读取隐式活动 tab。
 - 递归目录搜索（`SearchDirectory` / `⌘⇧F`，同步出现在 View 菜单、Command Palette 与本地/远端背景右键菜单）：统一支持本地（GPUI 后台线程 `search_local_directory`）与远端（独立 SFTP 通道 `AppCommand::SearchRemoteDir`，流式 `RemoteSearchBatch` 不阻塞主浏览 actor）。采用迭代 BFS、严格跳过符号链接防死循环，受深度（16）/命中数（500）/扫描目录数（5,000）三重上限保护；取消、关闭弹窗、发起新搜索或关闭/断连 tab 时立即中止任务并释放通道；点击结果可直接进入目录或导航至父目录并在加载完成后自动选中目标文件。
@@ -341,13 +341,13 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - 轻量只读预览（`QuickLookSelection` / `⌘Y` / 文件列表内无活跃 type-select 前缀时的 `Space`，同步出现在 File 菜单、Command Palette 与普通文件右键菜单）：本地单文件零下载直启 `/usr/bin/qlmanage -p`；远端单文件落地于与 `edits_dir`/`comparisons_dir` 物理隔离的 `previews_dir/<run-id>/<request-id>/<name>`（不进入 `RemoteEditLifecycle`，跳过 `com.apple.quarantine`）；远端文件超过 `PREVIEW_SIZE_WARN_THRESHOLD`（20 MiB）时经 `LargePreviewConfirm` 确认；最新请求优先，被覆盖或失败的旧预览下载自动静默清理，成功启动后由启动与退出统一清理 `previews_dir`。
 - modal 卡片统一采用 `theme.sizes.modal_radius`（10px）圆角与 `theme.shadow_modal()`，主标题采用 SEMIBOLD 字重突出视觉层级；卡片内部详情面板（指纹、冲突比对等）采用 `surface` 底色与小圆角区分，不在卡片内嵌套带边框的子卡片。
 - 主操作位于固定位置，具有危险性时使用危险语义色。
-- transfer conflict modal 显示源、目标、大小、mtime、决策选项和 apply-to-all 作用域。
+- transfer conflict modal 显示源、目标、大小、mtime、决策选项和 apply-to-all 作用域。Escape 只收起这张表并保持任务等待选择，不取消传输；等待中的传输行可以重新打开同一请求。未决冲突期间 command palette 不能打开，也不能盖在冲突框上面。
 - popover 用于简短选择或详情，不得包含必须完成的阻塞决策；普通错误、加载状态和传输进度不得使用 modal。
 
 ### 12.10 Settings、About 与 Profile UI
 
 - Settings 使用主窗口内的独立 surface，不创建第二个窗口、不使用阻塞 modal；关闭后恢复原 tab、pane、selection 和 transfer drawer 状态。
-- Settings 可通过 `macSFTP > Settings…`、`⌘,` 和 `OpenSettings` action 打开，并通过 Done 或 Escape 返回工作区。
+- Settings 可通过 `macSFTP > Settings…`、`⌘,` 和 `OpenSettings` action 打开，并通过 Done 或 Escape 返回工作区。窗口窄于 820pt 时，Servers 编辑页或导入页上的 Escape 先回到服务器列表，与 Back to Servers 相同；列表上的 Escape 才离开 Settings。离开 Settings 仍丢弃未保存草稿。
 - Settings 固定为三个分类：General（外观、行为、传输偏好、诊断）、Editor（外部编辑器与关联规则）、Servers（Profile 管理）；不按单项设置拆分更多分类。
 - 外观选择立即预览；`System` 跟随窗口 appearance，固定为 Light 或 Dark 时不被系统外观变化覆盖。
 - General 中的 `Confirm before delete` 是删除 modal 里 “Don’t ask again” 的唯一恢复入口；`Show hidden local files` 与 `Show hidden server files` 分别读写 `show_local_hidden_files` / `show_remote_hidden_files`（加载旧版 `config.json` 时兼容迁移 `show_hidden_files`），作为新建或切换到 `Local`/`Remote` tab 时的初始默认值；工作区路径栏按钮、右键菜单、View 菜单和 `⌘⇧.` 只切换当前活动 tab 的 `show_hidden`，不反向覆盖全局 `config.json`；本地隐藏判定覆盖点文件与 macOS `UF_HIDDEN` 标志（`LocalEntry::is_hidden`）。
@@ -355,8 +355,12 @@ remote pane 必须覆盖：`Disconnected`（提供连接或重新连接）、`Co
 - 配置保存失败必须在 Settings 内行内展示，且每个分类都要能看到该错误，不能使用 toast，也不能静默丢弃错误。
 - 离散配置写入统一经过 `Workspace::finish_config_change`：成功后清除错误并 `refresh_windows()`，让其他窗口的开关和菜单不保留旧快照；失败时写入同一行内错误。调用点不得各自复制 `match` 和错误文案；高频的编辑器输入通过同一错误收口，但不强制跨窗口重绘。
 - 文件表头的排序列使用嵌入的 `arrow_up.svg` / `arrow_down.svg` 图标，不用文本箭头；排序按钮的无障碍 label 必须保留方向和列名。
-- Settings → Servers 是创建、编辑和删除保存 Profile 的唯一入口；Connect modal 只能选择已有 Profile 或填写临时连接，`Manage Servers…` 关闭 Connect 并进入 Settings。
-- Profile 列表使用紧凑双行条目：名称是主层级，`username@host` 是可截断的次层级，port 独立显示；选中、hover 和焦点不能改变条目高度或挤压地址文本。
+- Settings → Servers 是创建、编辑和删除保存 Profile 的唯一入口；Connect modal 只能选择已有 Profile 或填写临时连接，`Manage Servers…` 关闭 Connect 并进入 Settings。选中带 Jump Host 或 ProxyCommand 的服务器后，Connect 表单只读展示该路由；ProxyCommand 必须写明命令在本机执行，并且不要把密码写进命令。
+- General 与 Editor 表单左对齐到侧栏，最大宽度 620pt，多出来的宽度留在右侧；不随窗口居中拉伸。
+- Editor 页只保留 Default Editor 输入和 File Associations 列表，不放说明段落，规则行不使用箭头。`editor_rules` 默认仍为空。
+- Profile 列表使用卡片：名称是主层级，`username@host` 是可截断的次层级，port 独立显示；卡片右侧同时标出 route（Direct、Jump Host、ProxyCommand）和通道（SSH 或 Tailscale）。选中、hover 和焦点不能改变卡片高度或挤压地址文本。
+- 已保存 Profile 不记录当初是否从 Tailscale 设备列表填入。通道按 host 推断：`*.ts.net`、`100.64.0.0/10` 或 `fd7a:115c:a1e0::/48` 显示 Tailscale，其余显示 SSH。
+- Servers 列表顶栏同一行放置筛选、添加和 `Import SSH Config…`。窗口窄于 820pt 时先显示列表，打开服务器、新建或导入后再显示编辑页，并用 Back to Servers 返回；更宽时列表和编辑页并排，列表宽 460pt，以便顶栏放下筛选、添加和 Import SSH Config…。
 - Profile editor 明确显示认证与 route 字段；密码和 passphrase 输入遮罩，保存失败不得清空用户仍可修正的草稿。
 - About 是非阻塞浮层，只显示图标、应用名、从构建元数据派生的版本、简短说明和复制版本信息操作，不含设置功能或营销内容。
 

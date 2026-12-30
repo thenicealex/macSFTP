@@ -173,6 +173,7 @@ pub struct TextButton {
     label: SharedString,
     primary: bool,
     danger: bool,
+    debug_selector: Option<SharedString>,
     on_click: Option<ClickHandler>,
 }
 
@@ -182,6 +183,7 @@ pub fn text_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
         label: label.into(),
         primary: false,
         danger: false,
+        debug_selector: None,
         on_click: None,
     }
 }
@@ -196,6 +198,12 @@ impl TextButton {
     /// Destructive action styling (e.g. Delete confirm).
     pub fn danger(mut self, danger: bool) -> Self {
         self.danger = danger;
+        self
+    }
+
+    /// Name this button for headless layout tests.
+    pub fn debug_selector(mut self, selector: impl Into<SharedString>) -> Self {
+        self.debug_selector = Some(selector.into());
         self
     }
 
@@ -257,6 +265,9 @@ impl RenderOnce for TextButton {
                 }
             })
             .accessibility_label(self.label.clone())
+            .when_some(self.debug_selector, |button, selector| {
+                button.debug_selector(move || selector.to_string())
+            })
             .when_some(self.on_click, |button, handler| {
                 button.on_click(move |event, window, cx| handler(event, window, cx))
             })
@@ -431,7 +442,11 @@ pub fn loading_state(
             icon_with_size(IconName::Refresh, theme.colors.accent, LOADING_GLYPH_SIZE)
                 .with_transformation(Transformation::rotate(radians(spin_angle(window, cx)))),
         )
-        .child(message.into())
+        .child(
+            div()
+                .debug_selector(|| "loading-state-message".into())
+                .child(message.into()),
+        )
 }
 
 /// The busy glyph's angle for this frame. The two-frame track is rebuilt per
